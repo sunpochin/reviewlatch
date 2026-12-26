@@ -27,7 +27,7 @@ export function revision(s = snapshot()) {
 }
 export function fakeGitHub(
   s = snapshot(),
-  options: { reviewComments?: Record<string, unknown>[] } = {},
+  options: { reviewComments?: Record<string, unknown>[]; issueComments?: Record<string, unknown>[] } = {},
 ): { run: Runner; calls: string[][] } {
   const calls: string[][] = [];
   const run: Runner = (args) => {
@@ -45,7 +45,7 @@ export function fakeGitHub(
     }
     if (endpoint.includes('/reviews?')) return [s.reviews.map((r, idx) => ({ id: idx + 1, user: { login: r.login }, state: r.state, commit_id: r.commit, body: r.body, submitted_at: r.at }))];
     if (endpoint.includes(`/pulls/${s.number}/comments?`)) return [options.reviewComments ?? []];
-    if (endpoint.includes('/comments?')) return [[]];
+    if (endpoint.includes('/comments?')) return [options.issueComments ?? []];
     if (endpoint.includes('/check-runs?')) return [{ check_runs: s.checks.filter((c) => c.appId !== null).map((c) => ({ name: c.name, status: 'completed', conclusion: c.state.toLowerCase(), app: { id: c.appId } })) }];
     if (endpoint.includes('/statuses?')) return [s.checks.filter((c) => c.appId === null).map((c) => ({ context: c.name, state: c.state.toLowerCase() }))];
     if (endpoint.includes('/pulls?')) return [s.dependents.map((number) => ({ number }))];

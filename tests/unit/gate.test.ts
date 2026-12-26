@@ -1,6 +1,6 @@
 /* 檔案用途：驗證放行與失效邊界；所在層：單元測試；主要關聯：gate.ts。 */
 import { describe, expect, test } from 'bun:test';
-import { completedCodexSummary, evaluate, isCleanGeminiReview, isGeminiReview, reviewedCommit } from '../../src/gate.ts';
+import { completedCodexSummary, evaluate, isCleanGeminiReview, isGeminiFailure, isGeminiReview, reviewedCommit } from '../../src/gate.ts';
 import { parsePolicy } from '../../src/policy.ts';
 import { parseSnapshot } from '../../src/model.ts';
 import { HEAD, policy, snapshot } from '../fixtures.ts';
@@ -130,6 +130,81 @@ describe('review evidence', () => {
       { ...s.reviews[0]!, inlineCommentCount: 2 },
     ];
     expect(evaluate(sameTimestampTie, p).ready).toBe(false);
+
+    // 較新的無標題失敗／配額審查必須作廢先前的乾淨審查（fail closed）。
+    const newerHeadinglessFailure = snapshot();
+    newerHeadinglessFailure.reviews = [
+      { ...s.reviews[0]! },
+      {
+        login: 'gemini-code-assist[bot]',
+        state: 'COMMENTED',
+        commit: HEAD,
+        body: 'Unable to complete code review.',
+        at: '2026-01-02T00:05:00.000Z',
+        inlineCommentCount: 0,
+      },
+    ];
+    expect(isGeminiFailure('Unable to complete code review.')).toBe(true);
+    expect(evaluate(newerHeadinglessFailure, p).ready).toBe(false);
+
+    const newerHeadinglessQuota = snapshot();
+    newerHeadinglessQuota.reviews = [
+      { ...s.reviews[0]! },
+      {
+        login: 'gemini-code-assist[bot]',
+        state: 'COMMENTED',
+        commit: HEAD,
+        body: 'You have reached your daily quota limit.',
+        at: '2026-01-02T00:05:00.000Z',
+        inlineCommentCount: 0,
+      },
+    ];
+    expect(evaluate(newerHeadinglessQuota, p).ready).toBe(false);
+
+    // 同時刻一筆乾淨審查與一筆無標題失敗審查必須 fail closed。
+    const sameTimestampFailureTie = snapshot();
+    sameTimestampFailureTie.reviews = [
+      { ...s.reviews[0]! },
+      {
+        login: 'gemini-code-assist[bot]',
+        state: 'COMMENTED',
+        commit: HEAD,
+        body: 'Unable to complete code review.',
+        at: '2026-01-02T00:00:00.000Z',
+        inlineCommentCount: 0,
+      },
+    ];
+    expect(evaluate(sameTimestampFailureTie, p).ready).toBe(false);
+
+    // 單純非失敗回覆（無 ## Code Review 且 inlineCommentCount === 0）不得作廢先前乾淨審查。
+    const benignReplyAfterClean = snapshot();
+    benignReplyAfterClean.reviews = [
+      { ...s.reviews[0]! },
+      {
+        login: 'gemini-code-assist[bot]',
+        state: 'COMMENTED',
+        commit: HEAD,
+        body: 'Thanks for the update!',
+        at: '2026-01-02T00:05:00.000Z',
+        inlineCommentCount: 0,
+      },
+    ];
+    expect(evaluate(benignReplyAfterClean, p).ready).toBe(true);
+
+    // 先前失敗審查後，若於更晚時間取得最新乾淨 ## Code Review（0 行內意見），仍可通過。
+    const cleanAfterFailure = snapshot();
+    cleanAfterFailure.reviews = [
+      {
+        login: 'gemini-code-assist[bot]',
+        state: 'COMMENTED',
+        commit: HEAD,
+        body: 'Unable to complete code review.',
+        at: '2026-01-01T23:55:00.000Z',
+        inlineCommentCount: 0,
+      },
+      { ...s.reviews[0]! },
+    ];
+    expect(evaluate(cleanAfterFailure, p).ready).toBe(true);
 
     // 舊 commit、改過 base 分支、未受信任帳號或作者自審皆不可通過。
     const staleCommit = snapshot();

@@ -4,7 +4,7 @@
 */
 import { spawnSync } from 'node:child_process';
 import { array, boolean, InputError, integer, isPlainObject, object, parseIsoInstant, parseSnapshot, repository, sha, type Snapshot } from './model.ts';
-import { completedCodexSummary, isCodexSummary, reviewedCommit, sameRevision } from './gate.ts';
+import { completedCodexSummary, isCodexSummary, isGeminiFailure, reviewedCommit, sameRevision } from './gate.ts';
 import type { Policy } from './policy.ts';
 
 export type Runner = (args: string[]) => unknown;
@@ -263,6 +263,13 @@ export function collectSnapshot(run: Runner, repo: string, number: number, polic
     }
     return baseReview;
   });
+  const parseCommentTime = (raw: unknown): number | null => {
+    if (raw === undefined || raw === null) return null;
+    if (typeof raw !== 'string') throw new OperationError('github');
+    const parsed = parseIsoInstant(raw, { allowSubMsNonZero: true });
+    if (parsed === null) throw new OperationError('github');
+    return parsed;
+  };
   if (policy.review.kind === 'codex') {
     const resolved = new Map<string, string>();
     for (const comment of restPages(run, `${endpoint}/issues/${number}/comments?per_page=100`)) {
@@ -274,13 +281,6 @@ export function collectSnapshot(run: Runner, repo: string, number: number, polic
         || typeof comment.body !== 'string'
       ) continue;
       if (isCodexSummary(comment.body)) {
-        const parseCommentTime = (raw: unknown): number | null => {
-          if (raw === undefined || raw === null) return null;
-          if (typeof raw !== 'string') throw new OperationError('github');
-          const parsed = parseIsoInstant(raw, { allowSubMsNonZero: true });
-          if (parsed === null) throw new OperationError('github');
-          return parsed;
-        };
         const updatedInstant = parseCommentTime(comment.updated_at);
         const createdInstant = parseCommentTime(comment.created_at);
         const refInstant = updatedInstant ?? createdInstant;
@@ -304,6 +304,30 @@ export function collectSnapshot(run: Runner, repo: string, number: number, polic
       // 縮寫必須由 GitHub 解析成唯一完整 SHA，不能靠字首碰巧相同就放行。
       if (!resolved.has(short)) resolved.set(short, sha(object(run([`${endpoint}/commits/${short}`]), 'commit').sha, 'commit.sha'));
       if (resolved.get(short) === head) reviews.push({ login, state: 'COMMENTED', commit: head, body: comment.body, at: comment.created_at });
+    }
+  } else if (policy.review.kind === 'gemini') {
+    // Gemini 配額耗盡或失敗通知可能發在 PR issue comments；須採計成最新失效紀錄以覆寫先前乾淨審查（fail closed）。
+    for (const comment of restPages(run, `${endpoint}/issues/${number}/comments?per_page=100`)) {
+      const login = object(comment.user, 'comment.user').login;
+      if (
+        typeof login !== 'string'
+        || !/^[a-zA-Z0-9][a-zA-Z0-9-]*(?:\[[bB][oO][tT]\])?$/.test(login)
+        || !policy.review.logins.includes(login.toLowerCase())
+        || typeof comment.body !== 'string'
+      ) continue;
+      if (!isGeminiFailure(comment.body)) continue;
+      const updatedInstant = parseCommentTime(comment.updated_at);
+      const createdInstant = parseCommentTime(comment.created_at);
+      const refInstant = updatedInstant ?? createdInstant;
+      if (refInstant === null) throw new OperationError('github');
+      reviews.push({
+        login,
+        state: 'COMMENTED',
+        commit: head,
+        body: comment.body,
+        at: new Date(refInstant).toISOString(),
+        inlineCommentCount: 0,
+      });
     }
   }
   const threads = connection(run, repo, number, 'reviewThreads', 'id isResolved path');

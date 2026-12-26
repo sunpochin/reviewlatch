@@ -279,11 +279,17 @@ export function isGeminiReview(body: string): boolean {
   return /^## Code Review(?:\n|$)/.test(normalized);
 }
 
+// 檢查 Gemini 留言是否包含配額耗盡或審查失敗訊息；不論是否帶有 ## Code Review 標題皆須納入訊號以作廢舊證據。
+export function isGeminiFailure(body: string): boolean {
+  if (typeof body !== 'string') return false;
+  return GEMINI_FAILURE_PATTERN.test(stripInvisible(body));
+}
+
 // 嚴格 fail closed：Gemini 審查必須是當前 HEAD 上帶有 0 則行內留言的 ## Code Review，且不含配額／失敗訊息；未記錄 inlineCommentCount 一律視為未驗證。
 export function isCleanGeminiReview(review: Review): boolean {
   if (review.state !== 'COMMENTED' && review.state !== 'APPROVED') return false;
   if (!isGeminiReview(review.body)) return false;
-  if (GEMINI_FAILURE_PATTERN.test(stripInvisible(review.body))) return false;
+  if (isGeminiFailure(review.body)) return false;
   return review.inlineCommentCount === 0;
 }
 
@@ -317,9 +323,11 @@ export function currentReviewers(snapshot: Snapshot, policy: Policy): string[] {
     const isInvalidCodex = isCodexSum && !completedCodexSummary(r.body);
     const isGeminiSignal =
       policy.review.kind === 'gemini' &&
-      (isGeminiReview(r.body) || (typeof r.inlineCommentCount === 'number' && r.inlineCommentCount > 0));
+      (isGeminiReview(r.body) ||
+        isGeminiFailure(r.body) ||
+        (typeof r.inlineCommentCount === 'number' && r.inlineCommentCount > 0));
     const isInvalidGemini = isGeminiSignal && !isCleanGeminiReview(r);
-    // 一般 COMMENTED 不撤銷人工 approval；在 codex／gemini 模式下，未攜帶對應 bot 審查訊號的單純回覆留言不覆寫既有審查紀錄，但無效／含行內意見的 bot 審查必須覆寫。
+    // 一般 COMMENTED 不撤銷人工 approval；在 codex／gemini 模式下，未攜帶對應 bot 審查訊號的單純回覆留言不覆寫既有審查紀錄，但無效／含行內意見／無標題的失敗或配額錯誤 bot 審查必須覆寫。
     if (
       r.state === 'COMMENTED' &&
       (policy.review.kind === 'approval' ||

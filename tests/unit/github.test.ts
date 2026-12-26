@@ -1,6 +1,8 @@
 /* 檔案用途：驗證分頁、來源與競態；所在層：adapter 測試；主要關聯：github.ts。 */
 import { expect, test } from 'bun:test';
+import { evaluate } from '../../src/gate.ts';
 import { collectSnapshot, isInvalidLineRejection, publishStatus, type Runner } from '../../src/github.ts';
+import { parsePolicy } from '../../src/policy.ts';
 import { object } from '../../src/model.ts';
 import { HEAD, fakeGitHub, policy, snapshot } from '../fixtures.ts';
 
@@ -149,4 +151,46 @@ test('gemini mode fails closed when trusted review id or inline comment review i
     reviewComments: [{ id: 103, user: { login: 'gemini-code-assist[bot]' } }],
   });
   expect(() => collectSnapshot(missingCommentReviewIdFake.run, 'example/project', 7, p)).toThrow('github');
+});
+test('gemini mode invalidates earlier clean review when trusted issue comment reports failure or quota', () => {
+  const p = parsePolicy({ ...policy(), review: { kind: 'gemini', logins: ['gemini-code-assist[bot]'], minimum: 1 } });
+  const s = snapshot();
+  s.reviews = [{
+    login: 'gemini-code-assist[bot]',
+    state: 'COMMENTED',
+    commit: HEAD,
+    body: '## Code Review\n\nNo feedback.',
+    at: '2026-01-02T00:00:00.000Z',
+  }];
+
+  // 來自受信任帳號的較新 issue comment 配額／失敗訊息，必須透過 collectSnapshot + evaluate 作廢先前乾淨審查。
+  const trustedFailureFake = fakeGitHub(s, {
+    issueComments: [{
+      user: { login: 'gemini-code-assist[bot]' },
+      body: 'You have reached your daily quota limit.',
+      created_at: '2026-01-02T00:05:00.000Z',
+      updated_at: '2026-01-02T00:05:00.000Z',
+    }],
+  });
+  const collected = collectSnapshot(trustedFailureFake.run, 'example/project', 7, p);
+  expect(evaluate(collected, p).ready).toBe(false);
+
+  // 非受信任帳號在 issue comment 張貼失敗字眼不得影響審查結果。
+  const untrustedFailureFake = fakeGitHub(s, {
+    issueComments: [{
+      user: { login: 'untrusted-example' },
+      body: 'You have reached your daily quota limit.',
+      created_at: '2026-01-02T00:05:00.000Z',
+    }],
+  });
+  expect(evaluate(collectSnapshot(untrustedFailureFake.run, 'example/project', 7, p), p).ready).toBe(true);
+
+  // 受信任帳號的失敗 issue comment 缺少合法時間戳時必須 fail closed 拋出 github 錯誤。
+  const missingTimeFake = fakeGitHub(s, {
+    issueComments: [{
+      user: { login: 'gemini-code-assist[bot]' },
+      body: 'Unable to complete code review.',
+    }],
+  });
+  expect(() => collectSnapshot(missingTimeFake.run, 'example/project', 7, p)).toThrow('github');
 });

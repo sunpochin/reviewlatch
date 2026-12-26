@@ -15,7 +15,7 @@ from urllib.parse import urlparse
 ALLOWED_MODELS = {"inherit", "pro", "flash", "flash_lite"}
 ALLOWED_REVIEW_VENDORS = {"codex", "claude", "gemini", "alternate", "self"}
 ALLOWED_FIXER_VENDORS = {"gemini", "claude", "codex", "unknown"}
-DEFAULT_CROSS_VENDOR_ORDER = ["codex", "claude", "alternate", "self"]
+DEFAULT_CROSS_VENDOR_ORDER = ["codex", "claude", "gemini", "alternate", "self"]
 # 使用 \Z 而非 $，避免 Python re.match 放行尾端換行字元（例如 "main\n"）。
 SHA_RE = re.compile(r"^[0-9a-f]{40}\Z")
 REPO_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9-]*/[a-zA-Z0-9][a-zA-Z0-9_.-]*\Z")
@@ -164,6 +164,78 @@ if cross_vendor_review and not effective_vendor_order:
     raise ValueError(f"cross_vendor_order has no eligible reviewer after excluding fixer_vendor={fixer_vendor!r}")
 
 
+def build_review_prompt(
+    *,
+    active_pr: int,
+    q_repo: str,
+    q_wt: str,
+    q_cfg: str,
+    q_cli: str,
+    q_base: str,
+    base_ref: str,
+    head_sha: str,
+    merge_base_sha: str,
+    round_idx: int,
+    max_rounds: int,
+    payload_path: str,
+    high_risk: bool,
+    previous_comment_url: str | None,
+    cross_vendor_review: bool,
+    effective_vendor_order: list[str],
+    fixer_vendor: str,
+) -> str:
+    """組合獨立審查 subagent 提示詞；確保跨廠商複審與 fail-closed 規則皆在 payload 寫入與 finish 之前執行。"""
+    prev_line = f'  "previousCommentUrl": {json.dumps(previous_comment_url)},' if previous_comment_url else ""
+    q_payload = shlex.quote(payload_path)
+    cross_vendor_block = ""
+    if cross_vendor_review:
+        order_desc = " -> ".join(effective_vendor_order)
+        has_self = "self" in effective_vendor_order
+        if has_self:
+            fallback_tail = f"allowing fallback to clean-context self review per `{order_desc}` if external entries fail"
+            fail_closed_rule = ""
+            post_action_prefix = "Write"
+        else:
+            fallback_tail = f"failing closed without self-review fallback if all entries in `{order_desc}` fail"
+            fail_closed_rule = (
+                '\n   - If all configured entries fail, STOP immediately without writing `payload_path` or calling `review-post`; '
+                'return `REVIEW_SCHEMA` JSON via `finish` with `summary_url=""` and record the failure reason in `summary`.'
+            )
+            post_action_prefix = (
+                'Unless Step 4 failed closed without a reviewer (in which case skip payload creation and `review-post`, '
+                'and return `REVIEW_SCHEMA` JSON via `finish` with `summary_url=""`), write'
+            )
+        # 將跨廠商唯讀複審排在寫入 payload 與 review-post --execute 之前，避免 subagent 執行完 finish 後直接跳過。
+        # Claude CLI 未提供 OS 級 sandbox，故以 --disallowedTools 禁用 Bash 與寫入工具並透過 stdin 傳入 diff。
+        cross_vendor_block = f"""
+4. Cross-vendor second opinion is ENABLED (`{order_desc}`, excluding fixer vendor `{fixer_vendor}`):
+   - Obtain a strictly READ-ONLY independent review following `{order_desc}` (never edit files, commit, push, or trigger GitHub bot mention comments):
+     - `codex` (OpenAI GPT): run `codex exec -C {q_wt} --sandbox read-only --ephemeral "Review PR #{active_pr} diff {merge_base_sha}..{head_sha} against AGENTS.md and list blocking P0/P1/impactClass vs non-impact P2/P3 findings."` (or `codex exec -C {q_wt} --sandbox read-only --ephemeral review --base origin/{q_base}`).
+     - `claude` (Anthropic Claude): run `cd {q_wt} && git diff {merge_base_sha}..{head_sha} | claude -p --permission-mode plan --no-session-persistence --disallowedTools Edit,Write,NotebookEdit,Bash --strict-mcp-config "Review PR #{active_pr} diff from stdin against AGENTS.md and list blocking P0/P1/impactClass vs non-impact P2/P3 findings."`.
+     - `gemini` / `alternate` / `self`: perform the full clean-context review in this zero-history reviewer context (or another model tier).
+   - If a vendor fails due to quota/rate limit (`429`, `quota`, `rate limit`, `usage limit`, `capacity`, `credit balance`) or CLI unavailability, immediately fall back to the next entry in `{order_desc}` ({fallback_tail}).{fail_closed_rule}
+   - Record the actual reviewer vendor/model in `ReviewRoundPayload.reviewerModel`, any fallback reason in `ReviewRoundPayload.limitations`, and echo both in `REVIEW_SCHEMA.summary` (never add `summary` to `payload_path` and never include `@codex` anywhere)."""
+        classify_step_num = 5
+        no_mention_step_num = 6
+        post_step_num = 7
+    else:
+        post_action_prefix = "Write"
+        classify_step_num = 4
+        no_mention_step_num = 5
+        post_step_num = 6
+
+    return f"""Independent clean-context PR review (Round {round_idx}/{max_rounds}) for PR #{active_pr} ({q_repo}).
+You have NO prior implementation context. Act as an adversarial read-only reviewer in {q_wt}.
+1. Read AGENTS.md and {q_cfg}.
+2. Verify `git -C {q_wt} rev-parse HEAD` equals `{head_sha}`.
+3. Inspect `git -C {q_wt} diff {merge_base_sha}..{head_sha}` and changed files completely.{cross_vendor_block}
+{classify_step_num}. Classify findings strictly as P0/P1/impactClass (blocking) vs non-impact P2/P3 (non-blocking).
+{no_mention_step_num}. Never include "@codex" anywhere in any field.
+{post_step_num}. {post_action_prefix} payload JSON to `{payload_path}` matching ReviewRoundPayload schema (`prNumber={active_pr}`, `round={round_idx}`, `maxRounds={max_rounds}`, `baseRef={json.dumps(base_ref)}`, `reviewerContext="workflow-agent"`, {prev_line} `highRiskNotice={json.dumps(high_risk)}`) and post via:
+   `cd {q_wt} && bun --no-env-file {q_cli} review-post --input {q_payload} --repo {q_repo} --execute --json`
+   Do NOT modify repo files, resolve threads, or merge. Return REVIEW_SCHEMA JSON via finish."""
+
+
 PREPARE_SCHEMA = {
     "type": "object",
     "required": ["pr_number", "pr_url", "branch", "head_sha", "merge_base_sha", "high_risk", "summary"],
@@ -285,44 +357,26 @@ async def run_loop(scope):
     try:
         for round_idx in range(1, max_rounds + 1):
             phase(f"Round {round_idx}: Independent Review")
-            prev_line = f'  "previousCommentUrl": {json.dumps(previous_comment_url)},' if previous_comment_url else ""
             payload_path = os.path.join(payload_dir, f"agy-review-pr{active_pr}-r{round_idx}.json")
-            q_payload = shlex.quote(payload_path)
-            cross_vendor_block = ""
-            post_step_num = 6
-            if cross_vendor_review:
-                order_desc = " -> ".join(effective_vendor_order)
-                fallback_tail = (
-                    f"ending with clean-context self review if earlier entries in `{order_desc}` fail"
-                    if "self" in effective_vendor_order
-                    else f"failing closed without self-review fallback if all entries in `{order_desc}` fail"
-                )
-                # 將跨廠商唯讀複審排在寫入 payload 與 review-post --execute 之前，避免 subagent 執行完 finish 后直接跳過。
-                cross_vendor_block = f"""
-4. Cross-vendor second opinion is ENABLED (`{order_desc}`, excluding fixer vendor `{fixer_vendor}`):
-   - Obtain a strictly READ-ONLY independent review following `{order_desc}` (never edit files, commit, push, or trigger GitHub bot mention comments):
-     - `codex` (OpenAI GPT): run `codex exec -C {q_wt} --sandbox read-only --ephemeral "Review PR #{active_pr} diff {merge_base_sha}..{head_sha} against AGENTS.md and list blocking P0/P1/impactClass vs non-impact P2/P3 findings."` (or `codex exec -C {q_wt} --sandbox read-only --ephemeral review --base {q_base}`).
-     - `claude` (Anthropic Claude): run `cd {q_wt} && claude -p --permission-mode plan --no-session-persistence --disallowedTools Edit,Write,NotebookEdit --strict-mcp-config "Review PR #{active_pr} diff {merge_base_sha}..{head_sha} in {q_wt} against AGENTS.md and list blocking P0/P1/impactClass vs non-impact P2/P3 findings."`.
-     - `gemini` / `alternate` / `self`: perform the full clean-context review in this zero-history reviewer context (or another model tier).
-   - If a vendor fails due to quota/rate limit (`429`, `quota`, `rate limit`, `usage limit`, `capacity`, `credit balance`) or CLI unavailability, immediately fall back to the next entry in `{order_desc}` ({fallback_tail}).
-   - Record the actual reviewer vendor/model in `ReviewRoundPayload.reviewerModel`, any fallback reason in `ReviewRoundPayload.limitations`, and echo both in `REVIEW_SCHEMA.summary` (never add `summary` to `payload_path` and never include `@codex` anywhere)."""
-                classify_step_num = 5
-                no_mention_step_num = 6
-                post_step_num = 7
-            else:
-                classify_step_num = 4
-                no_mention_step_num = 5
-                post_step_num = 6
-            review_prompt = f"""Independent clean-context PR review (Round {round_idx}/{max_rounds}) for PR #{active_pr} ({q_repo}).
-You have NO prior implementation context. Act as an adversarial read-only reviewer in {q_wt}.
-1. Read AGENTS.md and {q_cfg}.
-2. Verify `git -C {q_wt} rev-parse HEAD` equals `{head_sha}`.
-3. Inspect `git -C {q_wt} diff {merge_base_sha}..{head_sha}` and changed files completely.{cross_vendor_block}
-{classify_step_num}. Classify findings strictly as P0/P1/impactClass (blocking) vs non-impact P2/P3 (non-blocking).
-{no_mention_step_num}. Never include "@codex" anywhere in any field.
-{post_step_num}. Write payload JSON to `{payload_path}` matching ReviewRoundPayload schema (`prNumber={active_pr}`, `round={round_idx}`, `maxRounds={max_rounds}`, `baseRef={json.dumps(base_ref)}`, `reviewerContext="workflow-agent"`, {prev_line} `highRiskNotice={json.dumps(high_risk)}`) and post via:
-   `cd {q_wt} && bun --no-env-file {q_cli} review-post --input {q_payload} --repo {q_repo} --execute --json`
-   Do NOT modify repo files, resolve threads, or merge. Return REVIEW_SCHEMA JSON via finish."""
+            review_prompt = build_review_prompt(
+                active_pr=active_pr,
+                q_repo=q_repo,
+                q_wt=q_wt,
+                q_cfg=q_cfg,
+                q_cli=q_cli,
+                q_base=q_base,
+                base_ref=base_ref,
+                head_sha=head_sha,
+                merge_base_sha=merge_base_sha,
+                round_idx=round_idx,
+                max_rounds=max_rounds,
+                payload_path=payload_path,
+                high_risk=high_risk,
+                previous_comment_url=previous_comment_url,
+                cross_vendor_review=cross_vendor_review,
+                effective_vendor_order=effective_vendor_order,
+                fixer_vendor=fixer_vendor,
+            )
 
             rev = await agent(
                 review_prompt,

@@ -651,8 +651,8 @@ test('collectMergedHistory fails closed on post-merge edited bot comments and un
   expect(auditHistory([preMergedSnap!], codexPolicy).pullRequests[0]?.clean).toBe(true);
 
   // 4) 同名檢查同時出現舊 SUCCESS 與缺 started_at 的 queued 重跑（無論 API 回傳順序為何）皆必須保留 UNKNOWN 並擋下。
-  const successRun = { id: 1, name: 'test', status: 'completed', conclusion: 'success', started_at: '2026-12-20T11:00:00Z', completed_at: '2026-12-20T11:10:00Z', app: { id: 15368 } };
-  const queuedRun = { id: 2, name: 'test', status: 'queued', conclusion: null, started_at: null, completed_at: null, app: { id: 15368 } };
+  const successRun = { id: 1, name: 'test', status: 'completed', conclusion: 'success', started_at: '2026-12-20T11:00:00Z', completed_at: '2026-12-20T11:10:00Z', app: { id: 15368 }, check_suite: { id: 901 } };
+  const queuedRun = { id: 2, name: 'test', status: 'queued', conclusion: null, started_at: null, completed_at: null, app: { id: 15368 }, check_suite: { id: 901 } };
   for (const checkRuns of [[successRun, queuedRun], [queuedRun, successRun]]) {
     const [ambiguousSnap] = collectMergedHistory(
       makeRunner({
@@ -665,6 +665,35 @@ test('collectMergedHistory fails closed on post-merge edited bot comments and un
     expect(ambiguousSnap!.checks).toEqual([{ name: 'test', state: 'UNKNOWN', appId: 15368 }]);
     expect(auditHistory([ambiguousSnap!], codexPolicy).pullRequests[0]?.findings).toEqual([{ code: 'checkFailed', detail: 'test' }]);
   }
+
+  // 5) 同時刻/同 id（或皆缺 id）的 FAILURE 與 SUCCESS 衝突，以及不同 check_suite 的同名檢查，不得被後者 SUCCESS 洗白。
+  const failTie = { name: 'test', status: 'completed', conclusion: 'failure', started_at: '2026-12-20T11:00:00Z', completed_at: '2026-12-20T11:05:00Z', app: { id: 15368 }, check_suite: { id: 901 } };
+  const passTie = { name: 'test', status: 'completed', conclusion: 'success', started_at: '2026-12-20T11:00:00Z', completed_at: '2026-12-20T11:05:00Z', app: { id: 15368 }, check_suite: { id: 901 } };
+  const [tieSnap] = collectMergedHistory(
+    makeRunner({
+      issueComments: [{ user: { login: 'bot-example[bot]' }, body: validBody, created_at: '2026-12-20T11:25:00Z', updated_at: '2026-12-20T11:35:00Z' }],
+      checkRuns: [failTie, passTie],
+    }),
+    'example/project',
+    { limit: 1, policy: codexPolicy },
+  );
+  expect(tieSnap!.checks).toEqual([{ name: 'test', state: 'UNKNOWN', appId: 15368 }]);
+
+  const suiteFail = { id: 10, name: 'test', status: 'completed', conclusion: 'failure', started_at: '2026-12-20T11:00:00Z', completed_at: '2026-12-20T11:05:00Z', app: { id: 15368 }, check_suite: { id: 901 } };
+  const suitePass = { id: 11, name: 'test', status: 'completed', conclusion: 'success', started_at: '2026-12-20T11:10:00Z', completed_at: '2026-12-20T11:15:00Z', app: { id: 15368 }, check_suite: { id: 902 } };
+  const [suiteSnap] = collectMergedHistory(
+    makeRunner({
+      issueComments: [{ user: { login: 'bot-example[bot]' }, body: validBody, created_at: '2026-12-20T11:25:00Z', updated_at: '2026-12-20T11:35:00Z' }],
+      checkRuns: [suiteFail, suitePass],
+    }),
+    'example/project',
+    { limit: 1, policy: codexPolicy },
+  );
+  expect(suiteSnap!.checks).toEqual([
+    { name: 'test', state: 'FAILURE', appId: 15368 },
+    { name: 'test', state: 'SUCCESS', appId: 15368 },
+  ]);
+  expect(auditHistory([suiteSnap!], codexPolicy).pullRequests[0]?.findings).toEqual([{ code: 'checkFailed', detail: 'test' }]);
 });
 
 test('collectMergedHistory fails closed on repo mismatch, duplicate PRs, bad dates, non-MERGED state, and invalid limits', () => {

@@ -240,12 +240,23 @@ function collectHistoricalCheckRuns(
   checks: Record<string, unknown>[],
   asOfInstant: number,
 ): Array<{ name: string; state: string; appId: number }> {
-  // 歷史審計改以 filter=all 收集，並按 (name, appId) 保留合併時刻（asOfInstant）前最後一次啟動的執行紀錄，
-  // 防止合併後補跑 CI 覆蓋合併當時的未完成或失敗狀態。
-  const byCheckKey = new Map<string, { name: string; state: string; appId: number; startedInstant: number | null; id: number }>();
+  // 歷史審計改以 filter=all 收集，並按 (appId, check_suite.id, name) 保留合併時刻（asOfInstant）前最後一次啟動的執行紀錄，
+  // 防止合併後補跑 CI 覆蓋合併當時的未完成或失敗狀態；不同 check_suite 各自保留，避免同 app 同名工作流互相遮蔽。
+  const byCheckKey = new Map<string, {
+    name: string;
+    state: string;
+    appId: number;
+    startedInstant: number | null;
+    id: number | null;
+    conflicted: boolean;
+  }>();
   for (const c of checks) {
     const name = nonBlankString(c.name, 'check.name');
     const appId = integer(object(c.app, 'check.app').id, 'check.app.id');
+    const suiteRaw = c.check_suite;
+    const suiteId = suiteRaw !== undefined && suiteRaw !== null
+      ? String(integer(object(suiteRaw, 'check.check_suite').id, 'check.check_suite.id'))
+      : 'no-suite';
     const statusUpper = asciiStateUpper(c.status);
     const startedInstant = parseOptionalGitHubInstant(c.started_at);
     const completedInstant = parseOptionalGitHubInstant(c.completed_at);
@@ -264,23 +275,39 @@ function collectHistoricalCheckRuns(
       throw new OperationError('github');
     }
 
-    const id = c.id === undefined || c.id === null ? 0 : integer(c.id, 'check.id');
-    const key = `${appId}:${name}`;
+    const id = c.id === undefined || c.id === null ? null : integer(c.id, 'check.id');
+    const key = `${appId}:${suiteId}:${name}`;
     const prev = byCheckKey.get(key);
     if (!prev) {
-      byCheckKey.set(key, { name, state, appId, startedInstant, id });
+      byCheckKey.set(key, { name, state, appId, startedInstant, id, conflicted: false });
       continue;
     }
-    // 與 src/checks.ts 一致：只要同名檢查有任何一筆缺少 started_at（例如 queued 重跑），就無法確認時間先後，必須保留 UNKNOWN 失敗關閉，不能讓舊 SUCCESS 蓋過等待中或未知的重跑。
+    // 同組只要任一筆缺 started_at 就無法排序；若同時間同 id（或 id 存在性不一致）且結果衝突也必須 fail closed 為 UNKNOWN。
     if (startedInstant === null || prev.startedInstant === null) {
-      byCheckKey.set(key, { name, state: 'UNKNOWN', appId, startedInstant: null, id: Math.max(prev.id, id) });
+      byCheckKey.set(key, { name, state: 'UNKNOWN', appId, startedInstant: null, id: prev.id ?? id, conflicted: true });
       continue;
     }
-    if (startedInstant > prev.startedInstant || (startedInstant === prev.startedInstant && id >= prev.id)) {
-      byCheckKey.set(key, { name, state, appId, startedInstant, id });
+    if (startedInstant > prev.startedInstant) {
+      byCheckKey.set(key, { name, state, appId, startedInstant, id, conflicted: false });
+    } else if (startedInstant === prev.startedInstant) {
+      if ((id === null) !== (prev.id === null) && state !== prev.state) {
+        byCheckKey.set(key, { name, state: 'UNKNOWN', appId, startedInstant, id: prev.id ?? id, conflicted: true });
+      } else if (id !== null && prev.id !== null) {
+        if (id > prev.id) {
+          byCheckKey.set(key, { name, state, appId, startedInstant, id, conflicted: false });
+        } else if (id === prev.id && state !== prev.state) {
+          byCheckKey.set(key, { name, state: 'UNKNOWN', appId, startedInstant, id, conflicted: true });
+        }
+      } else if (state !== prev.state) {
+        byCheckKey.set(key, { name, state: 'UNKNOWN', appId, startedInstant, id: null, conflicted: true });
+      }
     }
   }
-  return [...byCheckKey.values()].map(({ name, state, appId }) => ({ name, state, appId }));
+  return [...byCheckKey.values()].map(({ name, state, appId, conflicted }) => ({
+    name,
+    state: conflicted ? 'UNKNOWN' : state,
+    appId,
+  }));
 }
 
 function collectSnapshotInternal(

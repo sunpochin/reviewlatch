@@ -2,8 +2,8 @@
 /*
 檔案用途：可獨立安裝的命令列入口；所在層：CLI；主要關聯：policy、github、delivery、history、review-loop、review-post、threads-write、i18n。
 */
-import { lstatSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import { evaluate } from './gate.ts';
 import {
   collectMergedHistory,
@@ -201,7 +201,7 @@ export function parseArgs(argv: string[]): Args | null {
     const isLive = result.number > 0 && Boolean(result.repo) && result.snapshot === undefined && result.comments === undefined;
     const isOffline = result.snapshot !== undefined && result.number === 0 && !result.repo;
     if (!isLive && !isOffline) throw new InputError('handoffPlanMode');
-    if (result.anchorOut !== undefined && result.anchorOut === result.promptOut) {
+    if (result.anchorOut !== undefined && result.promptOut !== undefined && resolve(result.anchorOut) === resolve(result.promptOut)) {
       throw new InputError('handoffPlanOut');
     }
     return result;
@@ -276,9 +276,10 @@ function jsonFile(path: string): unknown {
 
 function writeRegularFileSafe(path: string, content: string, field: string): void {
   if (Buffer.byteLength(content, 'utf8') > MAX_BODY_FILE_BYTES) throw new InputError(field);
+  // 允許 macOS /tmp 等合法目錄符號連結（以 statSync 解析父目錄），但對目標檔案本身以 lstat + O_NOFOLLOW 原子拒收符號連結。
   let dirStat;
-  try { dirStat = lstatSync(dirname(path)); } catch { throw new InputError(field); }
-  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) throw new InputError(field);
+  try { dirStat = statSync(dirname(path)); } catch { throw new InputError(field); }
+  if (!dirStat.isDirectory()) throw new InputError(field);
   let existingStat: ReturnType<typeof lstatSync> | null = null;
   try {
     existingStat = lstatSync(path);
@@ -289,10 +290,19 @@ function writeRegularFileSafe(path: string, content: string, field: string): voi
   if (existingStat && (existingStat.isSymbolicLink() || !existingStat.isFile())) {
     throw new InputError(field);
   }
+  let fd: number | null = null;
   try {
-    writeFileSync(path, content, { encoding: 'utf8', mode: 0o600 });
-  } catch {
+    const nofollow = typeof constants.O_NOFOLLOW === 'number' ? constants.O_NOFOLLOW : 0;
+    fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | nofollow, 0o600);
+    if (!fstatSync(fd).isFile()) throw new InputError(field);
+    writeFileSync(fd, content, 'utf8');
+  } catch (err) {
+    if (err instanceof InputError) throw err;
     throw new InputError(field);
+  } finally {
+    if (fd !== null) {
+      try { closeSync(fd); } catch { /* 關閉檔案描述符失敗不遮蓋主結果 */ }
+    }
   }
 }
 

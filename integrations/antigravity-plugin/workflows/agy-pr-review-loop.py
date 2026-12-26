@@ -79,10 +79,14 @@ def is_valid_github_https_url(value) -> bool:
     if not isinstance(value, str) or not value or any(ch.isspace() or ord(ch) < 32 for ch in value):
         return False
     parsed = urlparse(value)
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
     return (
         parsed.scheme == "https"
         and (parsed.hostname or "").lower() == "github.com"
-        and parsed.port is None
+        and port is None
         and not parsed.username
         and not parsed.password
     )
@@ -193,6 +197,9 @@ def resolve_resume_plan(
 
     stop_reason = observed_stop_reason.strip()
     if stop_reason == "awaiting_delivery_gate":
+        # 唯有確認遠端確實存在 >=1 輪有效收據與合法 GitHub 留言 URL，才允許將 awaiting_delivery_gate 判為 clean。
+        if observed_completed_rounds < 1 or not is_valid_github_https_url(latest_review_comment_url.strip()):
+            return {"terminal_status": "needs_owner_decision", "run_pending_fix_round": None, "first_review_round": None, "previous_comment_url": None}
         return {"terminal_status": "clean", "run_pending_fix_round": None, "first_review_round": None, "previous_comment_url": None}
     if stop_reason == "stop_loss":
         return {"terminal_status": "stop_loss_reached", "run_pending_fix_round": None, "first_review_round": None, "previous_comment_url": None}

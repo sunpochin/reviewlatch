@@ -289,7 +289,17 @@ test('collectMergedHistory handles UPDATED_AT DESC pagination, stops early safel
       return [s.reviews.map((r) => ({ user: { login: r.login }, state: r.state, commit_id: r.commit, body: r.body, submitted_at: r.at }))];
     }
     if (endpoint.includes('/check-runs?')) {
-      return [{ check_runs: [{ name: 'test', status: 'completed', conclusion: 'success', app: { id: 15368 } }] }];
+      return [{
+        check_runs: [{
+          id: 1,
+          name: 'test',
+          status: 'completed',
+          conclusion: 'success',
+          started_at: '2026-01-01T00:00:00Z',
+          completed_at: '2026-01-01T00:05:00Z',
+          app: { id: 15368 },
+        }],
+      }];
     }
     if (endpoint.includes('/statuses?')) return [[]];
     if (endpoint.includes('/pulls?state=open')) throw new Error('Should skip open dependent PR lookup for merged history');
@@ -381,7 +391,17 @@ test('collectMergedHistory uses minimum page updatedAt for early-stop and preser
       }]];
     }
     if (endpoint.includes('/check-runs?')) {
-      return [{ check_runs: [{ name: 'test', status: 'completed', conclusion: 'success', app: { id: 15368 } }] }];
+      return [{
+        check_runs: [{
+          id: 1,
+          name: 'test',
+          status: 'completed',
+          conclusion: 'success',
+          started_at: '2026-10-05T09:50:00Z',
+          completed_at: '2026-10-05T09:55:00Z',
+          app: { id: 15368 },
+        }],
+      }];
     }
     if (endpoint.includes('/statuses?')) return [[]];
     throw new Error(`Unexpected endpoint: ${endpoint}`);
@@ -392,6 +412,131 @@ test('collectMergedHistory uses minimum page updatedAt for early-stop and preser
   expect(snaps.map((s) => s.number)).toEqual([21, 19]);
   const report = auditHistory(snaps, codexPol);
   expect(report.pullRequests[0]?.findings).toEqual([{ code: 'staleReview' }]);
+});
+
+test('collectMergedHistory evaluates checks, statuses, reviews, and threads as of mergedAt so post-merge reruns cannot hide gaps', () => {
+  const mergedAt = '2026-12-20T12:00:00Z';
+  const run = (args: string[]) => {
+    const endpoint = args[0]!;
+    if (endpoint === 'graphql') {
+      const query = args.find((a) => a.startsWith('query='))!;
+      if (query.includes('pullRequests(states:[MERGED]')) {
+        return {
+          data: {
+            repository: {
+              nameWithOwner: 'example/project',
+              pullRequests: {
+                nodes: [{ id: 'PR_50', number: 50, mergedAt, updatedAt: '2026-12-26T12:00:00Z' }],
+                pageInfo: { hasNextPage: false, endCursor: null },
+              },
+            },
+          },
+        };
+      }
+      if (query.includes('reviewThreads(')) {
+        return {
+          data: {
+            repository: {
+              pullRequest: {
+                reviewThreads: {
+                  nodes: [
+                    { id: 'T_PRE', isResolved: true, path: 'src/a.ts', comments: { nodes: [{ createdAt: '2026-12-20T10:00:00Z' }] } },
+                    { id: 'T_POST', isResolved: false, path: 'src/b.ts', comments: { nodes: [{ createdAt: '2026-12-21T10:00:00Z' }] } },
+                  ],
+                  pageInfo: { hasNextPage: false, endCursor: null },
+                },
+              },
+            },
+          },
+        };
+      }
+      if (query.includes('timelineItems(')) {
+        return { data: { repository: { pullRequest: { timelineItems: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } } } };
+      }
+      return {
+        data: {
+          repository: {
+            nameWithOwner: 'example/project',
+            pullRequest: {
+              number: 50,
+              author: { login: 'author-example' },
+              state: 'MERGED',
+              isDraft: false,
+              isCrossRepository: false,
+              headRefOid: HEAD,
+              headRefName: 'feature/post-merge-rerun',
+              baseRefOid: BASE,
+              baseRefName: 'main',
+              mergeable: 'UNKNOWN',
+              mergeStateStatus: 'UNKNOWN',
+            },
+          },
+        },
+      };
+    }
+    if (endpoint.includes('/reviews?')) {
+      return [[
+        { user: { login: 'reviewer-example' }, state: 'APPROVED', commit_id: HEAD, body: '', submitted_at: '2026-12-21T00:00:00Z' },
+      ]];
+    }
+    if (endpoint.includes('/check-runs?')) {
+      expect(endpoint).toContain('filter=all');
+      return [{
+        check_runs: [
+          {
+            id: 10,
+            name: 'test',
+            status: 'completed',
+            conclusion: 'failure',
+            started_at: '2026-12-20T11:00:00Z',
+            completed_at: '2026-12-20T11:10:00Z',
+            app: { id: 15368 },
+          },
+          {
+            id: 11,
+            name: 'test',
+            status: 'completed',
+            conclusion: 'success',
+            started_at: '2026-12-21T09:00:00Z',
+            completed_at: '2026-12-21T09:05:00Z',
+            app: { id: 15368 },
+          },
+          {
+            id: 12,
+            name: 'lint',
+            status: 'completed',
+            conclusion: 'success',
+            started_at: '2026-12-20T11:55:00Z',
+            completed_at: '2026-12-20T12:05:00Z',
+            app: { id: 15368 },
+          },
+        ],
+      }];
+    }
+    if (endpoint.includes('/statuses?')) {
+      return [[
+        { context: 'legacy/ci', state: 'success', created_at: '2026-12-21T09:00:00Z', id: 2 },
+        { context: 'legacy/ci', state: 'failure', created_at: '2026-12-20T11:00:00Z', id: 1 },
+      ]];
+    }
+    throw new Error(`Unexpected endpoint: ${endpoint}`);
+  };
+
+  const [snap] = collectMergedHistory(run, 'example/project', { limit: 1 });
+  expect(snap!.reviews).toEqual([]);
+  expect(snap!.threads.map((t) => t.id)).toEqual(['T_PRE']);
+  expect(snap!.checks).toEqual([
+    { name: 'test', state: 'FAILURE', appId: 15368 },
+    { name: 'lint', state: 'PENDING', appId: 15368 },
+    { name: 'legacy/ci', state: 'FAILURE', appId: null },
+  ]);
+  const report = auditHistory([snap!]);
+  expect(report.pullRequests[0]?.findings.map((f) => f.code)).toEqual([
+    'unreviewedHead',
+    'checkFailed',
+    'checkFailed',
+    'checkFailed',
+  ]);
 });
 
 test('collectMergedHistory fails closed on repo mismatch, duplicate PRs, bad dates, non-MERGED state, and invalid limits', () => {

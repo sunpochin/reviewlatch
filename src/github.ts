@@ -167,20 +167,28 @@ function connection(run: Runner, repo: string, number: number, name: string, sel
   }
   throw new OperationError('github');
 }
-function dedupClassicStatuses(statuses: Record<string, unknown>[]): Array<{ name: string; state: string; appId: null }> {
+function dedupClassicStatuses(
+  statuses: Record<string, unknown>[],
+  asOfInstant?: number,
+): Array<{ name: string; state: string; appId: null }> {
   const byContext = new Map<string, { state: string; instant: number | null; id: number | null; conflicted: boolean }>();
   for (const status of statuses) {
     if (typeof status.context !== 'string' || !status.context.trim() || typeof status.state !== 'string') {
       throw new OperationError('github');
     }
     const context = status.context;
-    const state = asciiStateUpper(status.state);
+    const rawState = asciiStateUpper(status.state);
     const id = status.id === undefined || status.id === null ? null : integer(status.id, 'status.id');
     const hasCreated = status.created_at !== undefined && status.created_at !== null;
     const instant = hasCreated
       ? (typeof status.created_at === 'string' ? parseIsoInstant(status.created_at, { allowSubMsNonZero: true }) : null)
       : null;
     if (hasCreated && instant === null) throw new OperationError('github');
+    // 歷史審計模式下忽略合併後才建立的傳統 status，缺時間戳則 fail closed 記為 UNKNOWN。
+    if (asOfInstant !== undefined) {
+      if (instant !== null && instant > asOfInstant) continue;
+    }
+    const state = asOfInstant !== undefined && instant === null ? 'UNKNOWN' : rawState;
     const prev = byContext.get(context);
     if (!prev) {
       byContext.set(context, { state, instant, id, conflicted: false });
@@ -220,19 +228,73 @@ function truncateCodePoints(value: string, maxUtf16Len: number): string {
   }
   return result;
 }
+function parseOptionalGitHubInstant(raw: unknown): number | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'string') throw new OperationError('github');
+  const parsed = parseIsoInstant(raw, { allowSubMsNonZero: true });
+  if (parsed === null) throw new OperationError('github');
+  return parsed;
+}
+
+function collectHistoricalCheckRuns(
+  checks: Record<string, unknown>[],
+  asOfInstant: number,
+): Array<{ name: string; state: string; appId: number }> {
+  // 歷史審計改以 filter=all 收集，並按 (name, appId) 保留合併時刻（asOfInstant）前最後一次啟動的執行紀錄，
+  // 防止合併後補跑 CI 覆蓋合併當時的未完成或失敗狀態。
+  const byCheckKey = new Map<string, { name: string; state: string; appId: number; startedInstant: number; id: number }>();
+  for (const c of checks) {
+    const name = nonBlankString(c.name, 'check.name');
+    const appId = integer(object(c.app, 'check.app').id, 'check.app.id');
+    const statusUpper = asciiStateUpper(c.status);
+    const startedInstant = parseOptionalGitHubInstant(c.started_at);
+    const completedInstant = parseOptionalGitHubInstant(c.completed_at);
+    if (startedInstant !== null && startedInstant > asOfInstant) continue;
+
+    let state: string;
+    if (startedInstant === null || (statusUpper === 'COMPLETED' && completedInstant === null)) {
+      state = 'UNKNOWN';
+    } else if (completedInstant === null || completedInstant > asOfInstant) {
+      state = 'PENDING';
+    } else if (statusUpper === 'COMPLETED') {
+      state = asciiStateUpper(c.conclusion);
+    } else if (REST_CHECK_PENDING_STATUSES.has(statusUpper)) {
+      state = 'PENDING';
+    } else {
+      throw new OperationError('github');
+    }
+
+    const id = c.id === undefined || c.id === null ? 0 : integer(c.id, 'check.id');
+    const orderInstant = startedInstant ?? -1;
+    const key = `${appId}:${name}`;
+    const prev = byCheckKey.get(key);
+    if (!prev || orderInstant > prev.startedInstant || (orderInstant === prev.startedInstant && id >= prev.id)) {
+      byCheckKey.set(key, { name, state, appId, startedInstant: orderInstant, id });
+    }
+  }
+  return [...byCheckKey.values()].map(({ name, state, appId }) => ({ name, state, appId }));
+}
+
 function collectSnapshotInternal(
   run: Runner,
   repo: string,
   number: number,
   policy: Policy | null,
-  options: { includeDependents: boolean; retainHistoricalCodexSummaries?: boolean },
+  options: { includeDependents: boolean; retainHistoricalCodexSummaries?: boolean; asOfInstant?: number },
 ): Snapshot {
   const first = readRevision(run, repo, number);
   const head = sha(first.headRefOid, 'headRefOid');
   const firstCrossRepo = boolean(first.isCrossRepository, 'isCrossRepository');
   const endpoint = `repos/${repository(repo)}`;
+  const asOfInstant = options.asOfInstant;
   const reviews = restPages(run, `${endpoint}/pulls/${number}/reviews?per_page=100`)
-    .filter((r) => r.state !== 'PENDING')
+    .filter((r) => {
+      if (r.state === 'PENDING') return false;
+      if (asOfInstant === undefined) return true;
+      const submittedInstant = parseOptionalGitHubInstant(r.submitted_at);
+      if (submittedInstant === null) throw new OperationError('github');
+      return submittedInstant <= asOfInstant;
+    })
     .map((r) => ({ login: object(r.user, 'review.user').login, state: r.state,
       commit: r.commit_id, body: r.body ?? '', at: r.submitted_at }));
   if (policy !== null && policy.review.kind === 'codex') {
@@ -245,22 +307,22 @@ function collectSnapshotInternal(
         || !policy.review.logins.includes(login.toLowerCase())
         || typeof comment.body !== 'string'
       ) continue;
+      const updatedInstant = parseOptionalGitHubInstant(comment.updated_at);
+      const createdInstant = parseOptionalGitHubInstant(comment.created_at);
+      if (asOfInstant !== undefined) {
+        if (createdInstant === null) throw new OperationError('github');
+        if (createdInstant > asOfInstant) continue;
+      }
       if (isCodexSummary(comment.body)) {
-        const parseCommentTime = (raw: unknown): number | null => {
-          if (raw === undefined || raw === null) return null;
-          if (typeof raw !== 'string') throw new OperationError('github');
-          const parsed = parseIsoInstant(raw, { allowSubMsNonZero: true });
-          if (parsed === null) throw new OperationError('github');
-          return parsed;
-        };
-        const updatedInstant = parseCommentTime(comment.updated_at);
-        const createdInstant = parseCommentTime(comment.created_at);
         const refInstant = updatedInstant ?? createdInstant;
         // 不論摘要是否標示 completed，缺少 created_at 與 updated_at 都無法驗證時間偏差與新舊順序，必須立即 fail closed。
         if (refInstant === null) throw new OperationError('github');
         const summary = completedCodexSummary(comment.body);
         const isFutureSkewed = summary !== null && (Date.parse(summary.at) > refInstant + 86_400_000);
         if (summary && !isFutureSkewed) {
+          if (asOfInstant !== undefined && Date.parse(summary.at) > asOfInstant) {
+            continue;
+          }
           if (summary.sha === head) {
             reviews.push({ login, state: 'COMMENTED', commit: head, body: comment.body, at: summary.at });
           } else if (options.retainHistoricalCodexSummaries === true) {
@@ -281,7 +343,18 @@ function collectSnapshotInternal(
       if (resolved.get(short) === head) reviews.push({ login, state: 'COMMENTED', commit: head, body: comment.body, at: comment.created_at });
     }
   }
-  const threads = connection(run, repo, number, 'reviewThreads', 'id isResolved path');
+  const threadSelection = asOfInstant !== undefined ? 'id isResolved path comments(first:1){ nodes{ createdAt } }' : 'id isResolved path';
+  const rawThreads = connection(run, repo, number, 'reviewThreads', threadSelection);
+  const threads = asOfInstant === undefined
+    ? rawThreads
+    : rawThreads.filter((t) => {
+        if (t.comments === undefined) return true;
+        const firstNodes = array(object(t.comments, 'thread.comments').nodes, 'thread.comments.nodes');
+        if (firstNodes.length === 0) return true;
+        const createdInstant = parseOptionalGitHubInstant(object(firstNodes[0], 'thread.comments.nodes[0]').createdAt);
+        if (createdInstant === null) throw new OperationError('github');
+        return createdInstant <= asOfInstant;
+      });
   const timeline = connection(run, repo, number, 'timelineItems', '__typename ... on BaseRefChangedEvent { createdAt }');
   const dateInstants: number[] = [];
   for (const e of timeline) {
@@ -289,10 +362,12 @@ function collectSnapshotInternal(
     if (typeof e.createdAt !== 'string') throw new OperationError('github');
     const instant = parseIsoInstant(e.createdAt, { allowSubMsNonZero: true });
     if (instant === null) throw new OperationError('github');
+    if (asOfInstant !== undefined && instant > asOfInstant) continue;
     dateInstants.push(instant);
   }
   dateInstants.sort((a, b) => a - b);
-  const checks = restPages(run, `${endpoint}/commits/${head}/check-runs?filter=latest&per_page=100`, 'check_runs');
+  const checkRunsFilter = asOfInstant !== undefined ? 'all' : 'latest';
+  const checks = restPages(run, `${endpoint}/commits/${head}/check-runs?filter=${checkRunsFilter}&per_page=100`, 'check_runs');
   for (const c of checks) {
     if (c.head_sha !== undefined && c.head_sha !== head) throw new OperationError('github');
   }
@@ -313,15 +388,17 @@ function collectSnapshotInternal(
     lastBaseChange: dateInstants.length ? new Date(dateInstants.at(-1)!).toISOString() : null,
     reviews, threads: threads.map((t) => ({ id: t.id, resolved: t.isResolved, path: t.path })),
     checks: [
-      ...checks.map((c) => {
-        const statusUpper = asciiStateUpper(c.status);
-        if (statusUpper === 'COMPLETED') {
-          return { name: c.name, state: asciiStateUpper(c.conclusion), appId: integer(object(c.app, 'check.app').id, 'check.app.id') };
-        }
-        if (!REST_CHECK_PENDING_STATUSES.has(statusUpper)) throw new OperationError('github');
-        return { name: c.name, state: 'PENDING', appId: integer(object(c.app, 'check.app').id, 'check.app.id') };
-      }),
-      ...dedupClassicStatuses(statuses),
+      ...(asOfInstant !== undefined
+        ? collectHistoricalCheckRuns(checks, asOfInstant)
+        : checks.map((c) => {
+            const statusUpper = asciiStateUpper(c.status);
+            if (statusUpper === 'COMPLETED') {
+              return { name: c.name, state: asciiStateUpper(c.conclusion), appId: integer(object(c.app, 'check.app').id, 'check.app.id') };
+            }
+            if (!REST_CHECK_PENDING_STATUSES.has(statusUpper)) throw new OperationError('github');
+            return { name: c.name, state: 'PENDING', appId: integer(object(c.app, 'check.app').id, 'check.app.id') };
+          })),
+      ...dedupClassicStatuses(statuses, asOfInstant),
     ],
     dependents: children.map((c) => c.number),
   });
@@ -363,33 +440,28 @@ export function collectPrIssueComments(run: Runner, repo: string, number: number
     if (comment.user !== null) {
       try {
         login = nonBlankString(object(comment.user, 'comment.user').login, 'comment.user.login');
+        authorAssociation = nonBlankString(comment.author_association, 'comment.author_association');
       } catch {
         throw new OperationError('github');
       }
-      authorAssociation = typeof comment.author_association === 'string' ? comment.author_association : 'NONE';
     }
     if (comment.body !== null && comment.body !== undefined && typeof comment.body !== 'string') {
       throw new OperationError('github');
     }
     const body = typeof comment.body === 'string' ? comment.body : '';
-    const parseTimestamp = (raw: unknown): number | null => {
-      if (raw === undefined || raw === null) return null;
-      if (typeof raw !== 'string') throw new OperationError('github');
-      const instant = parseIsoInstant(raw, { allowSubMsNonZero: true });
-      if (instant === null) throw new OperationError('github');
-      return instant;
-    };
-    const updatedInstant = parseTimestamp(comment.updated_at);
-    const createdInstant = parseTimestamp(comment.created_at);
-    const refInstant = updatedInstant ?? createdInstant;
-    if (refInstant === null) throw new OperationError('github');
+    const updatedInstant = parseOptionalGitHubInstant(comment.updated_at);
+    const createdInstant = parseOptionalGitHubInstant(comment.created_at);
+    // 不可變收據一律依 created_at 排序，避免事後編輯舊留言使 updated_at 超前而蓋過較晚輪次的停損結論。
+    if (createdInstant === null) throw new OperationError('github');
     if (typeof comment.html_url !== 'string' || !comment.html_url.trim()) throw new OperationError('github');
+    const edited = updatedInstant !== null && updatedInstant > createdInstant;
     return {
       login,
       authorAssociation,
       body,
       url: comment.html_url,
-      at: new Date(refInstant).toISOString(),
+      at: new Date(createdInstant).toISOString(),
+      edited,
     };
   });
   try {
@@ -492,6 +564,7 @@ export function collectMergedHistory(
     const snap = collectSnapshotInternal(run, targetRepo, candidate.number, policy, {
       includeDependents: false,
       retainHistoricalCodexSummaries: true,
+      asOfInstant: candidate.mergedInstant,
     });
     if (snap.state !== 'MERGED') throw new OperationError('github');
     snapshots.push(snap);

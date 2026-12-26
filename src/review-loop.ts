@@ -84,6 +84,7 @@ export type ReviewIssueComment = {
   body: string;
   url: string;
   at: string;
+  edited?: boolean;
 };
 
 export type LoopStopReason =
@@ -482,12 +483,13 @@ export function evaluateRoundDecision(input: {
 }
 
 function sanitizeMarkdown(value: string, singleLine = true): string {
-  // 中和 HTML 註解界標、偽造 Reviewed commit 標記、隱形／雙向控制字元與換行標題注入，防止遮蔽後續 finding 或偽造 receipt。
+  // 中和 HTML 註解界標、偽造 Reviewed commit／agy-review-state 標記、隱形／雙向控制字元與換行標題注入，防止遮蔽後續 finding 或偽造 receipt。
   let safe = value
     .replace(INVISIBLE_FORMAT_RE, '')
     .replace(/<!--/g, '&lt;!--')
     .replace(/-->/g, '--&gt;')
-    .replace(/\*\*Reviewed commit:\*\*/gi, '&#42;&#42;Reviewed commit:&#42;&#42;');
+    .replace(/\*\*Reviewed commit:\*\*/gi, '&#42;&#42;Reviewed commit:&#42;&#42;')
+    .replace(/agy-review-state:/gi, 'agy-review-state&#58;');
   if (singleLine) {
     safe = safe.replace(/\r\n|\r|\n/g, ' ');
   } else {
@@ -652,7 +654,7 @@ export function parseReviewIssueComments(raw: unknown): ReviewIssueComment[] {
   const list = denseArray(raw, 'comments');
   return list.map((item, idx) => {
     if (!isPlainObject(item)) throw new InputError(`comments[${idx}]`);
-    assertOwnKeys(item, ['login', 'authorAssociation', 'body', 'url', 'at'], `comments[${idx}].keys`);
+    assertOwnKeys(item, ['login', 'authorAssociation', 'body', 'url', 'at', 'edited'], `comments[${idx}].keys`);
     const login = requireNonEmptyString(item.login, `comments[${idx}].login`);
     if (hasInvisibleChars(login)) throw new InputError(`comments[${idx}].login`);
     if (typeof item.authorAssociation !== 'string') throw new InputError(`comments[${idx}].authorAssociation`);
@@ -661,12 +663,16 @@ export function parseReviewIssueComments(raw: unknown): ReviewIssueComment[] {
     if (typeof item.at !== 'string') throw new InputError(`comments[${idx}].at`);
     const instant = parseIsoInstant(item.at, { allowSubMsNonZero: true });
     if (instant === null) throw new InputError(`comments[${idx}].at`);
+    if (item.edited !== undefined && typeof item.edited !== 'boolean') {
+      throw new InputError(`comments[${idx}].edited`);
+    }
     return {
       login,
       authorAssociation: item.authorAssociation,
       body: item.body,
       url,
       at: new Date(instant).toISOString(),
+      ...(item.edited !== undefined ? { edited: item.edited } : {}),
     };
   });
 }
@@ -703,6 +709,13 @@ function replaceInlineCodeSpans(line: string): string {
   return out;
 }
 
+const RECEIPT_CANDIDATE_RE = /<!--\s*agy-review-state:/i;
+
+function isReceiptCandidateLine(line: string): boolean {
+  // 僅將未落入 inline code span 的 HTML 註解式收據視為候選行，避免一般討論提及 agy-review-state:v1 造成誤判。
+  return RECEIPT_CANDIDATE_RE.test(replaceInlineCodeSpans(line).replace(INVISIBLE_FORMAT_RE, ''));
+}
+
 function activeReceiptLines(body: string): string[] | null {
   if (typeof body !== 'string') return null;
   const normalized = body.replace(/\r\n/g, '\n');
@@ -711,6 +724,7 @@ function activeReceiptLines(body: string): string[] | null {
   const active: string[] = [];
   let fenceChar: '`' | '~' | null = null;
   let fenceLen = 0;
+  let inNonReceiptHtmlComment = false;
 
   for (const line of lines) {
     if (fenceChar !== null) {
@@ -719,6 +733,10 @@ function activeReceiptLines(body: string): string[] | null {
         fenceChar = null;
         fenceLen = 0;
       }
+      continue;
+    }
+    if (inNonReceiptHtmlComment) {
+      if (line.includes('-->')) inNonReceiptHtmlComment = false;
       continue;
     }
     const openMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
@@ -733,6 +751,12 @@ function activeReceiptLines(body: string): string[] | null {
     }
     // 排除 blockquote 與縮排程式碼區塊，避免引用他人收據或貼範例時誤判成真實審查收據。
     if (/^(?: {4}|\t)/.test(line) || line.trimStart().startsWith('>')) continue;
+    // 略過非收據的單行或多行 HTML 註解（但保留含 agy-review-state: 的 HTML 註解行交由 parser 嚴格驗證／攔截異常格式）。
+    const trimmed = line.trimStart();
+    if (trimmed.startsWith('<!--') && !isReceiptCandidateLine(line)) {
+      if (!line.includes('-->')) inNonReceiptHtmlComment = true;
+      continue;
+    }
     active.push(line);
   }
   return active;
@@ -740,19 +764,17 @@ function activeReceiptLines(body: string): string[] | null {
 
 export function hasRawAgyReceiptMarker(body: string): boolean {
   const lines = activeReceiptLines(body);
-  // 含孤立 CR（\r）的留言視同異常輸入：若內文出現收據標記，回傳 true 交由上層 fail closed 判為 corrupted_receipt。
+  // 含孤立 CR（\r）的留言視同異常輸入：若內文出現收據註解標記，回傳 true 交由上層 fail closed 判為 corrupted_receipt。
   if (lines === null) {
-    return typeof body === 'string' && body.replace(INVISIBLE_FORMAT_RE, '').toLowerCase().includes('agy-review-state:');
+    return typeof body === 'string' && RECEIPT_CANDIDATE_RE.test(body.replace(INVISIBLE_FORMAT_RE, ''));
   }
-  return lines.some((line) => replaceInlineCodeSpans(line).replace(INVISIBLE_FORMAT_RE, '').toLowerCase().includes('agy-review-state:'));
+  return lines.some(isReceiptCandidateLine);
 }
 
 export function parseAgyReviewReceipt(body: string): AgyReviewReceiptV1 | null {
   const lines = activeReceiptLines(body);
   if (!lines) return null;
-  const matching = lines.filter((line) =>
-    replaceInlineCodeSpans(line).replace(INVISIBLE_FORMAT_RE, '').toLowerCase().includes('agy-review-state:'),
-  );
+  const matching = lines.filter(isReceiptCandidateLine);
   if (matching.length !== 1) return null;
   const line = matching[0]!.replace(/[ \t]+$/, '');
   const match = /^ {0,3}<!-- agy-review-state:v1 (\{[^\n]+\}) -->$/.exec(line);
@@ -798,12 +820,31 @@ export function parseAgyReviewReceipt(body: string): AgyReviewReceiptV1 | null {
 
 export function deriveReviewLoopState(
   commentsInput: readonly ReviewIssueComment[],
-  options: { currentHeadSha: string; prAuthor: string; trustedLogins?: readonly string[]; maxRounds?: number },
+  options: {
+    currentHeadSha: string;
+    currentBaseBranch?: string;
+    lastBaseChange?: string | null;
+    prAuthor: string;
+    trustedLogins?: readonly string[];
+    maxRounds?: number;
+  },
 ): ReviewLoopState {
   const comments = parseReviewIssueComments(commentsInput);
   const currentHeadSha = sha(options.currentHeadSha, 'currentHeadSha');
+  let currentBaseBranch: string | undefined;
+  if (options.currentBaseBranch !== undefined) {
+    currentBaseBranch = requireNonEmptyString(options.currentBaseBranch, 'currentBaseBranch');
+    if (hasInvisibleChars(currentBaseBranch)) throw new InputError('currentBaseBranch');
+  }
+  let baseChangeInstant: number | null = null;
+  if (options.lastBaseChange !== undefined && options.lastBaseChange !== null) {
+    if (typeof options.lastBaseChange !== 'string') throw new InputError('lastBaseChange');
+    baseChangeInstant = parseIsoInstant(options.lastBaseChange, { allowSubMsNonZero: true });
+    if (baseChangeInstant === null) throw new InputError('lastBaseChange');
+  }
   const prAuthor = requireNonEmptyString(options.prAuthor, 'prAuthor');
   if (hasInvisibleChars(prAuthor)) throw new InputError('prAuthor');
+  const prAuthorLower = ASCII_LOGIN_RE.test(prAuthor) ? prAuthor.toLowerCase() : null;
   const maxRounds = options.maxRounds === undefined ? MAX_AGY_REVIEW_ROUNDS : requirePositiveInteger(options.maxRounds, 'maxRounds');
   if (maxRounds > MAX_AGY_REVIEW_ROUNDS) throw new InputError('maxRounds');
 
@@ -823,21 +864,26 @@ export function deriveReviewLoopState(
       const lower = comment.login.toLowerCase();
       return (
         TRUSTED_COMMENT_ASSOCIATIONS.has(comment.authorAssociation.toUpperCase())
-        || lower === prAuthor.toLowerCase()
+        || (prAuthorLower !== null && lower === prAuthorLower)
         || trustedSet.has(lower)
       );
     })
     .sort((a, b) => a.instant - b.instant || a.index - b.index);
 
   let corrupted = false;
-  const valid: Array<{ receipt: AgyReviewReceiptV1; url: string }> = [];
-  for (const { comment } of eligible) {
+  const valid: Array<{ receipt: AgyReviewReceiptV1; url: string; instant: number }> = [];
+  for (const { comment, instant } of eligible) {
     if (!hasRawAgyReceiptMarker(comment.body)) continue;
+    // 不可變收據留言若曾被事後編輯（updated_at > created_at），一律 fail closed 判為損毀收據。
+    if (comment.edited === true) {
+      corrupted = true;
+      continue;
+    }
     const receipt = parseAgyReviewReceipt(comment.body);
     if (receipt === null) {
       corrupted = true;
     } else {
-      valid.push({ receipt, url: comment.url });
+      valid.push({ receipt, url: comment.url, instant });
     }
   }
 
@@ -888,7 +934,11 @@ export function deriveReviewLoopState(
   }
 
   if (status === 'clean') {
-    if (latest.receipt.head_sha === currentHeadSha) {
+    const matchesHead = latest.receipt.head_sha === currentHeadSha;
+    const matchesBase = currentBaseBranch === undefined || latest.receipt.base_ref === currentBaseBranch;
+    const afterBaseChange = baseChangeInstant === null || latest.instant > baseChangeInstant;
+    // 若 PR 在 clean 審查後改動目標分支（retarget），舊 clean 收據已不再覆蓋目前差異，必須撤銷 awaiting_delivery_gate。
+    if (matchesHead && matchesBase && afterBaseChange) {
       return {
         maxRounds,
         completedRounds,
@@ -978,6 +1028,8 @@ export function buildHandoffPlan(input: {
 
   const loopState = deriveReviewLoopState(input.comments, {
     currentHeadSha: snapshot.head,
+    currentBaseBranch: snapshot.baseBranch,
+    lastBaseChange: snapshot.lastBaseChange,
     prAuthor: snapshot.author,
     trustedLogins: policy?.review.logins,
     maxRounds: input.maxRounds,

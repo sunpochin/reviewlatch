@@ -1,5 +1,5 @@
 /* 檔案用途：驗證獨立審查 payload、停損決策、行內 thread 降級與預設 dry-run 寫入邊界；所在層：單元測試；主要關聯：review-loop.ts、review-post.ts。 */
-import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, test } from 'bun:test';
@@ -10,11 +10,12 @@ import {
   deriveReviewLoopState,
   evaluateRoundDecision,
   formatPrSummaryComment,
+  hasRawAgyReceiptMarker,
   isBlockingFinding,
   parseAgyReviewReceipt,
   validateReviewPayload,
 } from '../../src/review-loop.ts';
-import { OperationError } from '../../src/github.ts';
+import { collectPrIssueComments, OperationError } from '../../src/github.ts';
 import { postReviewRound } from '../../src/review-post.ts';
 import { HEAD, BASE, policy, snapshot } from '../fixtures.ts';
 
@@ -320,6 +321,17 @@ assert resolve_resume_plan(
     observed_completed_rounds=1, observed_stop_reason="",
     pending_fix_for_head=False, latest_review_comment_url="",
 )["terminal_status"] == "needs_owner_decision"
+assert resolve_resume_plan(
+    start_round=1, max_rounds=3, initial_previous_comment_url=None,
+    observed_completed_rounds=0, observed_stop_reason="awaiting_delivery_gate",
+    pending_fix_for_head=False, latest_review_comment_url="https://github.com/example/project/pull/7#issuecomment-1",
+)["terminal_status"] == "needs_owner_decision"
+assert resolve_resume_plan(
+    start_round=1, max_rounds=3, initial_previous_comment_url=None,
+    observed_completed_rounds=1, observed_stop_reason="awaiting_delivery_gate",
+    pending_fix_for_head=False, latest_review_comment_url="",
+)["terminal_status"] == "needs_owner_decision"
+assert not is_valid_github_https_url("https://github.com:notaport/example/project/pull/7#issuecomment-1")
 `;
   const proc = Bun.spawnSync(['python3', '-B', '-c', pyCheck], {
     cwd: repoCwd,
@@ -482,6 +494,114 @@ test('deriveReviewLoopState and buildHandoffPlan enforce trust boundaries, stop-
   expect(buildHandoffPlan({ snapshot: snapshot(), comments: [r1FixComment], autoContinueEnabled: false }).idleReason).toBe('auto_continue_disabled');
   expect(buildHandoffPlan({ snapshot: snapshot(), comments: [r1FixComment], autoContinueEnabled: true, disputedCount: 1 }).idleReason).toBe('disputed_findings');
   expect(buildHandoffPlan({ snapshot: { ...snapshot(), draft: true }, comments: [r1FixComment], autoContinueEnabled: true }).idleReason).toBe('pr_not_open_or_draft');
+
+  // 1) 不可變收據留言被事後編輯時，必須 fail closed 判為 corrupted_receipt，不得重開 continue。
+  const editedOldReceipt = buildHandoffPlan({
+    snapshot: snapshot(),
+    comments: [
+      { ...r1FixComment, edited: true },
+      { ...cleanComment, url: 'https://github.com/example/project/pull/7#issuecomment-20', at: '2026-01-02T05:00:00.000Z' },
+    ],
+    autoContinueEnabled: true,
+  });
+  expect(editedOldReceipt.relayMode).toBe('idle');
+  expect(editedOldReceipt.idleReason).toBe('corrupted_receipt');
+
+  // 2) PR 目標分支改動（baseBranch 不符或 lastBaseChange 晚於 clean 收據）必須撤銷 awaiting_delivery_gate，要求重審。
+  const retargetedByBase = buildHandoffPlan({
+    snapshot: { ...snapshot(), baseBranch: 'release' },
+    comments: [cleanComment],
+    autoContinueEnabled: true,
+  });
+  expect(retargetedByBase.relayMode).toBe('continue');
+  expect(retargetedByBase.idleReason).toBeNull();
+  expect(retargetedByBase.nextRound).toBe(2);
+
+  const retargetedByTime = buildHandoffPlan({
+    snapshot: { ...snapshot(), lastBaseChange: '2026-01-02T04:30:00.000Z' },
+    comments: [cleanComment],
+    autoContinueEnabled: true,
+  });
+  expect(retargetedByTime.relayMode).toBe('continue');
+  expect(retargetedByTime.nextRound).toBe(2);
+
+  // 3) 一般 prose／checkedAreas 提及 agy-review-state:v1 不得破壞 formatPrSummaryComment round-trip 或毒化狀態機。
+  const prosePayload = validateReviewPayload(basePayload({
+    checkedAreas: ['agy-review-state:v1 receipt parsing'],
+    findings: [{ severity: 'P2', impactClass: false, path: 'src/review-loop.ts', title: 'Note', detail: 'Mentions agy-review-state:v1 in prose', suggestedFix: 'Keep clean' }],
+  }));
+  const proseSummary = formatPrSummaryComment(prosePayload);
+  expect(parseAgyReviewReceipt(proseSummary)?.status).toBe('clean');
+  expect(hasRawAgyReceiptMarker('Discussing agy-review-state:v1 format in prose')).toBe(false);
+  const proseState = deriveReviewLoopState([
+    {
+      login: 'author-example',
+      authorAssociation: 'OWNER',
+      body: 'Discussing agy-review-state:v1 protocol without HTML comment marker',
+      url: 'https://github.com/example/project/pull/7#issuecomment-30',
+      at: '2026-01-02T01:00:00.000Z',
+    },
+    {
+      login: 'author-example',
+      authorAssociation: 'OWNER',
+      body: proseSummary,
+      url: 'https://github.com/example/project/pull/7#issuecomment-31',
+      at: '2026-01-02T02:00:00.000Z',
+    },
+  ], { currentHeadSha: HEAD, prAuthor: 'author-example' });
+  expect(proseState.stopReason).toBe('awaiting_delivery_gate');
+
+  // 4) 非 ASCII prAuthor（如 Kelvin 符號）不可折疊配對 ASCII 留言者。
+  const kelvinState = deriveReviewLoopState([
+    { ...cleanComment, login: 'k-user', authorAssociation: 'NONE' },
+  ], { currentHeadSha: HEAD, prAuthor: '\u212a-user' });
+  expect(kelvinState.completedRounds).toBe(0);
+  expect(kelvinState.stopReason).toBeNull();
+});
+
+test('collectPrIssueComments orders by created_at, marks edited receipts, and fails closed on missing author_association or created_at', () => {
+  const comments = collectPrIssueComments(() => [[
+    {
+      user: { login: 'author-example' },
+      author_association: 'OWNER',
+      body: 'Round 1',
+      html_url: 'https://github.com/example/project/pull/7#issuecomment-1',
+      created_at: '2026-01-02T01:00:00Z',
+      updated_at: '2026-01-02T05:00:00Z',
+    },
+    {
+      user: { login: 'author-example' },
+      author_association: 'OWNER',
+      body: 'Round 2',
+      html_url: 'https://github.com/example/project/pull/7#issuecomment-2',
+      created_at: '2026-01-02T02:00:00Z',
+      updated_at: '2026-01-02T02:00:00Z',
+    },
+  ]], 'example/project', 7);
+  expect(comments[0]!.at).toBe('2026-01-02T01:00:00.000Z');
+  expect(comments[0]!.edited).toBe(true);
+  expect(comments[1]!.at).toBe('2026-01-02T02:00:00.000Z');
+  expect(comments[1]!.edited).toBe(false);
+
+  expect(() => collectPrIssueComments(() => [[
+    {
+      user: { login: 'reviewer-example' },
+      body: 'Missing association',
+      html_url: 'https://github.com/example/project/pull/7#issuecomment-3',
+      created_at: '2026-01-02T03:00:00Z',
+      updated_at: '2026-01-02T03:00:00Z',
+    },
+  ]], 'example/project', 7)).toThrow(OperationError);
+
+  expect(() => collectPrIssueComments(() => [[
+    {
+      user: { login: 'reviewer-example' },
+      author_association: 'MEMBER',
+      body: 'Missing created_at',
+      html_url: 'https://github.com/example/project/pull/7#issuecomment-4',
+      updated_at: '2026-01-02T03:00:00Z',
+    },
+  ]], 'example/project', 7)).toThrow(OperationError);
 });
 
 test('CLI handoff-plan writes scratch files safely, omits prompt in idle mode, and validates flags', () => {
@@ -492,6 +612,11 @@ test('CLI handoff-plan writes scratch files safely, omits prompt in idle mode, a
     const anchorFile = join(dir, 'anchor.md');
     const promptFile = join(dir, 'prompt.txt');
     const linkFile = join(dir, 'link.md');
+    const realParent = join(dir, 'real-parent');
+    const linkParent = join(dir, 'link-parent');
+    mkdirSync(realParent);
+    symlinkSync(realParent, linkParent);
+    const anchorUnderSymlinkParent = join(linkParent, 'anchor.md');
     writeFileSync(snapFile, JSON.stringify(snapshot()));
     writeFileSync(commentsFile, JSON.stringify([
       {
@@ -507,17 +632,17 @@ test('CLI handoff-plan writes scratch files safely, omits prompt in idle mode, a
     writeFileSync(anchorFile, 'placeholder');
     symlinkSync(anchorFile, linkFile);
 
-    // CONTINUE 模式寫出 anchor 與 prompt。
+    // CONTINUE 模式寫出 anchor 與 prompt，並驗證合法父目錄符號連結（如 macOS /tmp）可正常寫出。
     const contOut: string[] = [];
     expect(main([
       'handoff-plan', '--snapshot', snapFile, '--comments', commentsFile,
-      '--auto-continue', '--anchor-out', anchorFile, '--prompt-out', promptFile, '--json',
+      '--auto-continue', '--anchor-out', anchorUnderSymlinkParent, '--prompt-out', promptFile, '--json',
     ], () => { throw new Error('network'); }, (l) => contOut.push(l))).toBe(0);
     const contJson = JSON.parse(contOut[0]!);
     expect(contJson.relayMode).toBe('continue');
     expect(contJson.anchorWritten).toBe(true);
     expect(contJson.promptWritten).toBe(true);
-    expect(readFileSync(anchorFile, 'utf8')).toContain('## 1. Goal and constraints');
+    expect(readFileSync(anchorUnderSymlinkParent, 'utf8')).toContain('## 1. Goal and constraints');
     expect(readFileSync(promptFile, 'utf8')).toContain('Fix verified blocking threads');
 
     // IDLE 模式不得寫出 prompt-out，且三語文字模式皆正常輸出。
@@ -532,10 +657,11 @@ test('CLI handoff-plan writes scratch files safely, omits prompt in idle mode, a
     }
     expect(() => readFileSync(promptIdleFile, 'utf8')).toThrow();
 
-    // symlink 輸出目標、重複相同輸出路徑、與不相容旗標組合皆須回傳 exit 2。
+    // symlink 輸出目標、相對等價重複輸出路徑、與不相容旗標組合皆須回傳 exit 2。
     for (const bad of [
       ['handoff-plan', '--snapshot', snapFile, '--anchor-out', linkFile],
       ['handoff-plan', '--snapshot', snapFile, '--anchor-out', anchorFile, '--prompt-out', anchorFile],
+      ['handoff-plan', '--snapshot', snapFile, '--anchor-out', anchorFile, '--prompt-out', join(dir, '.', 'anchor.md')],
       ['handoff-plan', '--snapshot', snapFile, '--repo', 'example/project'],
       ['handoff-plan', '7', '--repo', 'example/project', '--comments', commentsFile],
       ['handoff-plan', '--snapshot', snapFile, '--execute'],

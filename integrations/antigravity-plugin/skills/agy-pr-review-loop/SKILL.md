@@ -23,6 +23,19 @@ This skill runs an end-to-end **Implement -> Independent Review -> Auto-Fix -> R
 5. **Two-failure escalation & no blind fixes**: From Round 2 onward, escalate the fixer model. If a finding is disputed, reply with evidence (`threads <N> --repo <OWNER/REPO> --reply-ids ... --reply ... --execute`) and stop for owner decision.
 6. **Strict thread closure order**: Always resolve review threads **before** posting REST replies (built into `reviewlatch threads --resolve ... --reply ... --execute`), so GitHub thread gates see the resolved state.
 7. **Merge only after green gates & explicit authorization**: Wait asynchronously (`schedule`, never shell `sleep`) until CI checks, trusted review evidence (including external bot review if `review.kind === "codex"`), and unresolved threads (`0`) are all green. Merge **only** via `reviewlatch merge <N> --repo <OWNER/REPO> --config <config> --execute --expect-head <40-char SHA>` (or the repo's `bun run pr:merge` wrapper), never `--auto` or raw `gh pr merge` without head lock. Pass `--release` only when targeting a configured `releaseBranches` branch with explicit owner authorization.
+8. **Conditional context-handoff auto-continue (`compaction-guard`)**:
+   <!-- 採用條件式整合而非硬性依賴：未裝外掛或未開 auto_continue 時維持安全預設；一旦抵達 3 輪停損或人工授權邊界必須退回 --mode idle，禁止跨會話自動升權。 -->
+   - When `compaction-guard` is installed and fires a persistent context alert (`CONTEXT_WATERMARK`, `CONTEXT_CLIFF`, `CHECKPOINTS_HIGH`) while user-authorized PR review/fix steps remain unfinished, check `~/.antigravity-anchors/policy.json`:
+   - If `"auto_continue": true` is enabled **and** the loop has **not** hit an owner-approval stop gate, relay immediately with `--mode continue` so the successor session resumes without waiting on a blank prompt:
+     ```bash
+     python3 ~/.gemini/config/plugins/compaction-guard/scripts/handoff_session.py relay \
+       --workspace "<absolute-worktree-path>" \
+       --automatic \
+       --mode continue \
+       --continue-prompt "<repo OWNER/REPO, PR #<N>, isolated worktree path, current 40-char HEAD SHA, round <1..3>, and remaining verification/merge gates>"
+     ```
+   - Record the exact PR number, 40-char `HEAD` SHA, round index (`1..3`), and open/resolved thread IDs in the 5-section handoff anchor so the successor session preserves the 3-round stop-loss counter.
+   - **Fail-closed fallback (`--mode idle`)**: Fall back to `--mode idle` whenever `compaction-guard` is absent, `auto_continue` is `false`, all requested steps are already 100% delivered, or **any** stop gate is reached (`round >= 3` `stop_loss`, disputed finding awaiting owner decision, unapproved migration/destructive boundary, or a policy/release merge gate requiring explicit human confirmation). Never infer new merge or release authorization from a session handoff.
 
 ---
 

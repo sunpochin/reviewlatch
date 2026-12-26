@@ -11,10 +11,12 @@ Read only the area you are changing.
 | GitHub collection | `src/github.ts` | [Security](docs/security.md), `tests/unit/github.test.ts` |
 | Mutations | `src/delivery.ts`, `src/review-post.ts`, `src/threads-write.ts` | [Security](docs/security.md), `tests/unit/delivery.test.ts`, `tests/unit/threads-write.test.ts` |
 | CLI and language | `src/cli.ts`, `src/i18n.ts` | README, `tests/unit/cli.test.ts` |
-| Agent integration | `action.yml`, `examples/review-gate.yml`, `integrations/antigravity-plugin/` | [Workflow](docs/agent-workflow.md), [Antigravity Plugin](integrations/antigravity-plugin/README.md) |
+| Agent integration | `action.yml`, `examples/review-gate.yml`, `integrations/antigravity-plugin/` | [Workflow](docs/agent-workflow.md), [Antigravity Plugin](integrations/antigravity-plugin/README.md), `tests/unit/review-loop.test.ts` |
 
 Run `bun run test` (isolated Bun tests) and `bun run demo`. Build smoke check: `bun build src/cli.ts --target=bun --outfile=/tmp/reviewlatch-cli.js`. No runtime or development dependencies are required for these commands.
 
 The adapter invokes `gh api` with argv arrays, never a shell command. GraphQL connections are paginated separately; REST uses `--paginate --slurp`. Missing evidence is an error. Check runs keep their GitHub App identity; classic statuses have no pinned app identity. Snapshot and policy format versions are currently `1`.
 
 `evaluate` is pure and can replay snapshots. `collectSnapshot` verifies the PR revision before and after evidence collection. `mergePullRequest` obtains two complete snapshots, compares head and base, evaluates again, and uses GitHub's expected-head `sha` parameter for the sole write. It does not delete branches, retry writes, retarget other PRs, or enable auto-merge.
+
+`integrations/antigravity-plugin/` documents an optional, conditional handoff contract with `Compaction Guard` (`handoff_session.py relay --automatic --mode continue`) when the user's local `~/.antigravity-anchors/policy.json` enables `auto_continue: true`. We rejected embedding host-local `ConversationService` RPCs into `src/` (which would couple the vendor-neutral CLI to one desktop IDE) and rejected unconditional auto-continue across stop gates (`round >= 3` stop-loss, disputed threads, or unauthorized merge/`--release` boundaries must fail closed to `--mode idle` while preserving the round counter in the SHA-256 handoff anchor).

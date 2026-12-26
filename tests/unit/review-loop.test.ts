@@ -173,3 +173,19 @@ test('postReviewRound dry-run performs zero writes and execute posts summary + l
   const fileArgs = buildInlineThreadApiArgs({ owner: 'example-org', name: 'example-app' }, payload, payload.findings[0]!, '/tmp/body.md', true);
   expect(fileArgs).toContain('subject_type=file');
 });
+
+test('antigravity plugin documents conditional compaction-guard auto-continue with fail-closed idle gates and no personal paths', async () => {
+  // 確保跨專案共用的 Antigravity 外掛維持條件式 auto_continue、遇停損/授權閘門必退回 --mode idle，且不洩漏個人本機絕對路徑。
+  const skillText = await Bun.file(new URL('../../integrations/antigravity-plugin/skills/agy-pr-review-loop/SKILL.md', import.meta.url)).text();
+  const readmeText = await Bun.file(new URL('../../integrations/antigravity-plugin/README.md', import.meta.url)).text();
+
+  for (const doc of [skillText, readmeText]) {
+    expect(doc).toContain('檔案用途：');
+    expect(doc).toContain('auto_continue');
+    expect(doc).toContain('--mode continue');
+    expect(doc).toContain('--mode idle');
+    expect(doc).not.toMatch(/\/(?:Users|home)\/(?!example(?:\/|\b))[^/\s]+/);
+  }
+  expect(skillText).toContain('round >= 3');
+  expect(skillText).toContain('Never infer new merge or release authorization from a session handoff.');
+});

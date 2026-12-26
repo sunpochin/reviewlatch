@@ -17,3 +17,17 @@ cp -R integrations/antigravity-plugin/* ~/.gemini/config/plugins/agy-pr-review-l
 - 本外掛**不綁任何專案名稱、預設分支或醫療／媒體詞彙**，所有專案規則均由工作區的 `AGENTS.md` 與 `reviewlatch.json` 決定。
 - 預設透過專案根目錄的 `bun run pr:status` / `pr:threads` / `pr:merge` / `agy:review-post`（或直接指向 `vendor/reviewlatch/src/cli.ts`）執行所有 GitHub 讀取與顯式寫入。
 - 嚴格遵循 `reviewlatch` 安全不變量：所有寫入預設 dry-run，合併必須帶 `--execute --expect-head <40-char SHA>`，絕不在獨立審查內文夾帶 `@codex`。
+
+## 長對話自動接力續跑（可選搭配 `Compaction Guard`）
+
+<!-- 說明為何採選用整合：讓未安裝 Compaction Guard 的外部使用者零負擔，同時讓啟用 auto_continue 的重度使用者在多輪審查撞到上下文門檻時不中斷，且遇到停損或合併閘門仍 fail-closed 停下。 -->
+多輪獨立審查與自動修復容易超過 `260k`／`300k` tokens 上下文門檻。若本機已安裝 `Compaction Guard` 並希望長迴圈開新 Session 時自動接續（不必手動點入新視窗輸入 `continue`），可於 `~/.antigravity-anchors/policy.json`（權限 `0600`）啟用：
+
+```json
+{
+  "auto_continue": true,
+  "auto_relay": true
+}
+```
+
+啟用後，本外掛在**已獲授權且尚未完成的審查／修復步驟**觸發上下文交接時，會自動以 `handoff_session.py relay --automatic --mode continue` 帶上 `PR 編號、隔離 worktree 路徑、40 字元 HEAD SHA 與目前輪次（1..3）` 無縫續跑；但一旦抵達 **3 輪停損（`round >= 3`）、爭議審查意見、未授權合併或 `--release` 發布閘門**，仍強制退回 `--mode idle` 停下等待人類決策，絕不因換新 Session 而重算輪次或自動升權。

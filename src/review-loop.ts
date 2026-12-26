@@ -104,10 +104,8 @@ function decodeHtmlEntities(input: string): string {
   return out;
 }
 
-function normalizeForCodexCheck(input: string): string {
-  // 剝除 HTML 註解、解碼實體、NFKC 折疊全形字元、移除零寬／雙向字元、折疊西里爾等形似字、剝除 Markdown 包裝與空白，防止混淆繞過。
-  let normalized = input.replace(/<!--[\s\S]*?(?:-->|$)/g, '');
-  normalized = decodeHtmlEntities(normalized).normalize('NFKC').replace(INVISIBLE_FORMAT_RE, '');
+function normalizeCandidateForCodexCheck(input: string): string {
+  let normalized = decodeHtmlEntities(input).normalize('NFKC').replace(INVISIBLE_FORMAT_RE, '');
   normalized = Array.from(normalized, (ch) => CONFUSABLE_MAP[ch] ?? ch).join('');
   normalized = normalized.replace(/[*_`~]/g, '');
   return normalized.replace(/@\s+/g, '@');
@@ -115,8 +113,11 @@ function normalizeForCodexCheck(input: string): string {
 
 export function assertNoCodexMention(text: string, fieldName: string): void {
   if (typeof text !== 'string') throw new InputError(fieldName);
+  // 同時檢查「移除完整 HTML 註解」（抓出 @<!-- -->codex 拆分繞過）與「僅移除註解邊界符號」（抓出 validateReplyBody 原樣送出的 <!-- @codex -->）。
+  const withoutComments = normalizeCandidateForCodexCheck(text.replace(/<!--[\s\S]*?(?:-->|$)/g, ''));
+  const withCommentBodies = normalizeCandidateForCodexCheck(text.replace(/<!--|-->/g, ''));
   // 移除尾端 \b 邊界，確保 @codex_review 也被攔截，但保留 @alice-reviewer、owner@example.com 與 codex-docs.md 正常通過。
-  if (/@codex/i.test(normalizeForCodexCheck(text))) {
+  if (/@codex/i.test(withoutComments) || /@codex/i.test(withCommentBodies)) {
     throw new InputError(`codexMention:${fieldName}`);
   }
 }
@@ -272,6 +273,7 @@ export function validateReviewPayload(raw: unknown): ReviewRoundPayload {
     if (
       parsedUrl.protocol !== 'https:'
       || parsedUrl.hostname.toLowerCase() !== 'github.com'
+      || parsedUrl.port !== ''
       || parsedUrl.username !== ''
       || parsedUrl.password !== ''
     ) throw new InputError('previousCommentUrl');

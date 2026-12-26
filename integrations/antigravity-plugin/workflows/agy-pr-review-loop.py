@@ -66,6 +66,7 @@ def is_valid_github_https_url(value) -> bool:
     return (
         parsed.scheme == "https"
         and (parsed.hostname or "").lower() == "github.com"
+        and parsed.port is None
         and not parsed.username
         and not parsed.password
     )

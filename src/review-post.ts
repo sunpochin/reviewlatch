@@ -88,7 +88,14 @@ export function postReviewRound(
 
     const validThreadAck = (resp: Record<string, unknown>): boolean => {
       if (resp.id !== undefined) return typeof resp.id === 'number' && Number.isSafeInteger(resp.id) && resp.id >= 1;
-      return typeof resp.html_url === 'string' && resp.html_url.startsWith('https://');
+      if (typeof resp.html_url !== 'string') return false;
+      try {
+        const parsed = new URL(resp.html_url);
+        return parsed.protocol === 'https:' && parsed.hostname.toLowerCase() === 'github.com'
+          && parsed.port === '' && parsed.username === '' && parsed.password === '';
+      } catch {
+        return false;
+      }
     };
 
     for (const [index, finding] of blockingFindings.entries()) {

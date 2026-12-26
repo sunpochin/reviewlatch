@@ -49,8 +49,8 @@ export function parsePolicy(value: unknown): Policy {
   keys(r, ['kind', 'logins', 'minimum'], 'review.keys');
   if (r.kind !== 'approval' && r.kind !== 'codex') throw new InputError('review.kind');
   const rawLogins = strings(r.logins, 'review.logins');
-  // 必須先驗證純 ASCII 字元再轉小寫，防止 U+212A (Kelvin 符號) 折疊成 'k' 繞過檢查。
-  if (rawLogins.some((login) => !/^[a-zA-Z0-9][a-zA-Z0-9-]*(?:\[bot\])?$/.test(login))) throw new InputError('review.logins');
+  // 必須先驗證純 ASCII 字元再轉小寫（同時容許大小寫 [BOT] 後綴），防止 U+212A (Kelvin 符號) 折疊成 'k' 繞過檢查。
+  if (rawLogins.some((login) => !/^[a-zA-Z0-9][a-zA-Z0-9-]*(?:\[[bB][oO][tT]\])?$/.test(login))) throw new InputError('review.logins');
   const logins = rawLogins.map((login) => login.toLowerCase());
   if (new Set(logins).size !== logins.length) throw new InputError('review.logins');
   const minimum = integer(r.minimum, 'review.minimum');

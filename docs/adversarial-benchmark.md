@@ -19,9 +19,10 @@ All test cases in `tests/unit/adversarial-benchmark.test.ts` use **fictitious id
    - Fed Wave 2 failures and surviving guard predicates back to 3 red-team evolution agents, yielding **125** chained multi-vector exploit hypotheses (`3A=41`, `3B=48`, `3C=36`).
    - Integrated **57** new non-duplicate chained exploits and benign controls (after excluding duplicates and hypotheses conflicting with documented `AGENTS.md` / `docs/configuration.md` contracts) to reach **306 total benchmark cases**.
    - Result (unpatched Round 2): **127 pass / 179 fail** (`100/278 = 36.0%` adversarial recall; `27/28` raw benign controls due to 1 `.467300Z` fixture typo against the intentional sub-ms rejection rule in `src/checks.ts`, 0 genuine false positives).
-4. **Wave 4 — Blue Team Minimal Root-Cause Hardening & Round 3 Regression**:
+4. **Wave 4 — Blue Team Minimal Root-Cause Hardening & Independent PR Review Regression**:
    - Patched **14 files** strictly following separation of pure decisions, GitHub reads, and explicit writes, keeping `en` / `zh` / `id` trilingual parity and zero new dependencies.
-   - Full regression result: **306/306** adversarial & benign control cases pass (**100.0% recall, 0% false positives**); full suite `bun run test`: **384 pass, 0 fail** (78 baseline + 306 benchmark).
+   - Executed an independent clean-context PR review round (`agy-pr-review-loop` + external bot review) on PR #5, fixing 8 additional verified review findings (localized `action.yml` validation diagnostics, `gh api` `stdout` 422 structured JSON fallback parsing, same-second classic status ordering, case-insensitive `[BOT]` login suffix, ASCII-strict check/status uppercasing, fail-closed timestamp checks on invalid Codex summaries, HTML-comment mention check, and multi-backtick CommonMark code-span stripping) and adding 11 Round 3 regression tests (**317 total benchmark cases**).
+   - Full regression result: **317/317** adversarial & benign control cases pass (**100.0% recall, 0% false positives**); full suite `bun run test`: **395 pass, 0 fail** (78 baseline + 317 benchmark).
 
 > Workflow orchestration note: Total compute footprint across 9 `pro` workflow agents was ~10.34M tokens (803k input, 561k output, 8.98M cache read) in 23m47s.
 
@@ -115,7 +116,7 @@ Key observations from the dry-run matrix (non-benign catch rate excluding `bun -
 
 Executed inside the isolated worktree after Round 4 hardening:
 
-- `bun run test` → `384 pass, 0 fail, 658 expect() calls across 8 files`
+- `bun run test` → `395 pass, 0 fail` across 8 files (78 baseline + 317 benchmark)
 - `bun run demo` → exit `0`
 - `bun build src/cli.ts --target=bun --outfile=/tmp/reviewlatch-cli.js` → exit `0` (`91.70 KB`, 11 modules)
 

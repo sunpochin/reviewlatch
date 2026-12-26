@@ -34,29 +34,47 @@ runs:
         REVIEWLATCH_LOCALE: ${{ inputs.locale }}
       run: |
         set -euo pipefail
-        # 驗證 PR 編號與非空旗標，避免輸入夾帶 --json/--publish 造成 argv 注入。
-        if [[ ! "$REVIEWLATCH_PR" =~ ^[1-9][0-9]*$ ]]; then
-          echo "Invalid pull-request number" >&2
-          exit 2
-        fi
-        if [[ -z "$REVIEWLATCH_REPOSITORY" || "$REVIEWLATCH_REPOSITORY" == -* ]]; then
-          echo "Invalid repository input" >&2
-          exit 2
-        fi
-        if [[ -z "$REVIEWLATCH_CONFIG" || "$REVIEWLATCH_CONFIG" == -* ]]; then
-          echo "Invalid config input" >&2
-          exit 2
-        fi
         locale="${REVIEWLATCH_LOCALE:-en}"
         case "$locale" in
           en|zh|id) ;;
-          *) echo "Invalid locale input" >&2; exit 2 ;;
+          *)
+            echo "Invalid locale input / 不支援的語系參數 / Masukan bahasa tidak valid" >&2
+            exit 2
+            ;;
         esac
+        fail_input() {
+          local kind="$1"
+          case "$locale:$kind" in
+            zh:pr) echo "輸入格式不正確: pull-request" >&2 ;;
+            id:pr) echo "Masukan tidak valid: pull-request" >&2 ;;
+            *:pr) echo "Invalid input: pull-request" >&2 ;;
+            zh:repo) echo "輸入格式不正確: repository" >&2 ;;
+            id:repo) echo "Masukan tidak valid: repository" >&2 ;;
+            *:repo) echo "Invalid input: repository" >&2 ;;
+            zh:config) echo "輸入格式不正確: config" >&2 ;;
+            id:config) echo "Masukan tidak valid: config" >&2 ;;
+            *:config) echo "Invalid input: config" >&2 ;;
+            zh:publish) echo "輸入格式不正確: publish" >&2 ;;
+            id:publish) echo "Masukan tidak valid: publish" >&2 ;;
+            *:publish) echo "Invalid input: publish" >&2 ;;
+          esac
+          exit 2
+        }
+        # 驗證 PR 編號與非空旗標，避免輸入夾帶 --json/--publish 造成 argv 注入，並維持 en/zh/id 三語錯誤訊息一致。
+        if [[ ! "$REVIEWLATCH_PR" =~ ^[1-9][0-9]*$ ]]; then
+          fail_input pr
+        fi
+        if [[ -z "$REVIEWLATCH_REPOSITORY" || "$REVIEWLATCH_REPOSITORY" == -* ]]; then
+          fail_input repo
+        fi
+        if [[ -z "$REVIEWLATCH_CONFIG" || "$REVIEWLATCH_CONFIG" == -* ]]; then
+          fail_input config
+        fi
         # 輸入經環境變數與 argv 傳入，不能當 shell 程式碼插值。
         args=(gate "$REVIEWLATCH_PR" --repo "$REVIEWLATCH_REPOSITORY" --config "$REVIEWLATCH_CONFIG" --locale "$locale")
         case "$REVIEWLATCH_PUBLISH" in
           true) args+=(--publish) ;;
           false) ;;
-          *) exit 2 ;;
+          *) fail_input publish ;;
         esac
         bun --no-env-file "$REVIEWLATCH_ACTION_PATH/src/cli.ts" "${args[@]}"

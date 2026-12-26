@@ -284,7 +284,8 @@ export function main(argv: string[], run: Runner = runGh, write: (line: string) 
   } catch (error) {
     const code = error instanceof OperationError ? error.code : error instanceof InputError ? 'invalid' : 'error';
     const rawDetail = error instanceof InputError ? safeTerminal(error.field) : undefined;
-    const detail = rawDetail ? (hasMessageKey(rawDetail) && !prefs.json ? text(rawDetail, locale) : rawDetail) : undefined;
+    // 僅轉譯專屬參數錯誤鍵 duplicateFlag，避免將 draft/base 等 schema 欄位名稱誤映射成 PR 狀態文案。
+    const detail = rawDetail ? (rawDetail === 'duplicateFlag' && !prefs.json && hasMessageKey(rawDetail) ? text(rawDetail, locale) : rawDetail) : undefined;
     write(prefs.json ? JSON.stringify({ schemaVersion: 1, error: code, ...(detail ? { field: detail } : {}) }) : `${text(code, locale)}${detail ? `: ${detail}` : ''}`);
     return 2;
   }

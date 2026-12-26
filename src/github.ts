@@ -21,9 +21,17 @@ export class OperationError extends Error {
 }
 
 const INVALID_LINE_FIELDS = new Set(['line', 'side', 'start_line', 'start_side', 'position']);
+const REST_CHECK_PENDING_STATUSES = new Set(['QUEUED', 'IN_PROGRESS', 'WAITING', 'REQUESTED', 'PENDING']);
 
-// 僅在 GitHub REST 明確因 HTTP 422 行號／diff hunk 驗證失敗拒收時，才允許退回檔案層級 thread；逾時、5xx 或其他 422（例如 body/commit_id）不可重試，避免產生重複或幽靈 thread。
-export function isInvalidLineRejection(output: string): boolean {
+function asciiStateUpper(value: unknown): string {
+  // 先驗證純 ASCII 再轉大寫，防止 U+017F (長 s) 經 toUpperCase() 折疊成 ASCII 'SUCCESS'。
+  if (typeof value !== 'string' || !/^[A-Za-z_]+$/.test(value)) throw new OperationError('github');
+  return value.toUpperCase();
+}
+
+// 僅在 GitHub REST 明確因 HTTP 422 行號／diff hunk 驗證失敗拒收時，才允許退回檔案層級 thread；
+// HTTP 422 狀態必須由 output（runGh 的 stderr）確立，結構化 errors[].field JSON 則可來自 gh api 寫入的 stdout responseBody。
+export function isInvalidLineRejection(output: string, responseBody = ''): boolean {
   if (typeof output !== 'string' || !output.length) return false;
   // 若標頭行已指出非 422 狀態碼（如 HTTP 500/502），即使回應本文夾帶 "422" 也不可誤判為 422。
   const headerStatuses = [...output.matchAll(/(?:^|\n)\s*(?:gh:\s*.*?\(HTTP (\d{3})\)|HTTP\/[0-9.]+\s+(\d{3})\b)/gm)]
@@ -33,12 +41,16 @@ export function isInvalidLineRejection(output: string): boolean {
     headerStatuses.includes('422') ||
     /"status"\s*:\s*"?422"?(?=[,}\s]|$)/.test(output);
   if (!hasHttp422) return false;
+  const combined = typeof responseBody === 'string' && responseBody.length ? `${output}\n${responseBody}` : output;
   // 若回應含結構化 errors 陣列或 field 欄位，只認明確指向 line/side/position 的欄位錯誤，避免 body/commit_id 的文字提到 diff_hunk 被誤判。
-  if (/"errors"\s*:/.test(output) || /"field"\s*:/.test(output)) {
-    const lineMatch = output.match(/\{[\s\S]*\}/);
-    if (lineMatch) {
+  if (/"errors"\s*:/.test(combined) || /"field"\s*:/.test(combined)) {
+    const jsonCandidates = [
+      ...(typeof responseBody === 'string' && responseBody.trim() ? [responseBody.trim()] : []),
+      ...(combined.match(/\{[\s\S]*\}/) ?? []),
+    ];
+    for (const candidate of jsonCandidates) {
       try {
-        const parsed = JSON.parse(lineMatch[0]) as { errors?: unknown };
+        const parsed = JSON.parse(candidate) as { errors?: unknown };
         if (Array.isArray(parsed.errors)) {
           return parsed.errors.some((entry) =>
             entry !== null && typeof entry === 'object'
@@ -47,12 +59,12 @@ export function isInvalidLineRejection(output: string): boolean {
           );
         }
       } catch {
-        // 非完整 JSON 時退回嚴格 field 鍵比對，不掃描自由文字 message。
+        // 非完整 JSON 時繼續嘗試下一個候選或退回嚴格 field 鍵比對，不掃描自由文字 message。
       }
     }
-    return /"field"\s*:\s*"(?:line|side|start_line|start_side|position)"/.test(output);
+    return /"field"\s*:\s*"(?:line|side|start_line|start_side|position)"/.test(combined);
   }
-  return /\b(?:diff_hunk|diff hunk|pull_request_review_comment\.(?:line|side|start_line|start_side|position))\b/i.test(output);
+  return /\b(?:diff_hunk|diff hunk|pull_request_review_comment\.(?:line|side|start_line|start_side|position))\b/i.test(combined);
 }
 
 export function runGh(args: string[]): unknown {
@@ -60,10 +72,10 @@ export function runGh(args: string[]): unknown {
     encoding: 'utf8', timeout: 60_000, maxBuffer: 32 * 1024 * 1024,
     env: { ...process.env, GH_PROMPT_DISABLED: '1', GH_PAGER: 'cat' },
   });
-  // 錯誤內容可能含遠端正文或本機憑證診斷，不原樣貼進公開報告；只檢查 stderr 避免 stdout 回音偽造 422。
+  // HTTP 422 狀態僅信賴 stderr，避免非 422 錯誤的 stdout 偽造狀態碼；確認為 422 後一併解析 gh api 印在 stdout 的結構化欄位 JSON。
   if (result.error) throw new OperationError('github');
   if (result.status !== 0) {
-    throw new OperationError('github', { invalidLine: isInvalidLineRejection(result.stderr ?? '') });
+    throw new OperationError('github', { invalidLine: isInvalidLineRejection(result.stderr ?? '', result.stdout ?? '') });
   }
   try { return JSON.parse(result.stdout); } catch { throw new OperationError('github'); }
 }
@@ -154,13 +166,14 @@ function connection(run: Runner, repo: string, number: number, name: string, sel
   throw new OperationError('github');
 }
 function dedupClassicStatuses(statuses: Record<string, unknown>[]): Array<{ name: string; state: string; appId: null }> {
-  const byContext = new Map<string, { state: string; instant: number | null; conflicted: boolean }>();
+  const byContext = new Map<string, { state: string; instant: number | null; id: number | null; conflicted: boolean }>();
   for (const status of statuses) {
     if (typeof status.context !== 'string' || !status.context.trim() || typeof status.state !== 'string') {
       throw new OperationError('github');
     }
     const context = status.context;
-    const state = status.state.toUpperCase();
+    const state = asciiStateUpper(status.state);
+    const id = status.id === undefined || status.id === null ? null : integer(status.id, 'status.id');
     const hasCreated = status.created_at !== undefined && status.created_at !== null;
     const instant = hasCreated
       ? (typeof status.created_at === 'string' ? parseIsoInstant(status.created_at, { allowSubMsNonZero: true }) : null)
@@ -168,19 +181,24 @@ function dedupClassicStatuses(statuses: Record<string, unknown>[]): Array<{ name
     if (hasCreated && instant === null) throw new OperationError('github');
     const prev = byContext.get(context);
     if (!prev) {
-      byContext.set(context, { state, instant, conflicted: false });
+      byContext.set(context, { state, instant, id, conflicted: false });
       continue;
     }
-    // 若皆無 created_at 則沿用 GitHub 新到舊回傳順序；一旦出現時間戳記則依時間比較並對同時刻衝突 fail closed。
+    // GitHub commits/statuses 明確保證由新到舊排序（第一筆最新）；同秒 pending -> success 轉換具有相同秒級 created_at，
+    // 除非亂序輸入帶有更大的 status.id，否則同秒時應保留第一筆最新紀錄，不可誤判為衝突 FAILURE。
     if (prev.instant === null && instant === null) continue;
     if (prev.instant === null || instant === null) {
-      byContext.set(context, { state: 'FAILURE', instant: prev.instant ?? instant, conflicted: true });
+      byContext.set(context, { state: 'FAILURE', instant: prev.instant ?? instant, id: prev.id ?? id, conflicted: true });
       continue;
     }
     if (instant > prev.instant) {
-      byContext.set(context, { state, instant, conflicted: false });
-    } else if (instant === prev.instant && state !== prev.state) {
-      byContext.set(context, { state: 'FAILURE', instant, conflicted: true });
+      byContext.set(context, { state, instant, id, conflicted: false });
+    } else if (instant === prev.instant && id !== null && prev.id !== null) {
+      if (id > prev.id) {
+        byContext.set(context, { state, instant, id, conflicted: false });
+      } else if (id === prev.id && state !== prev.state) {
+        byContext.set(context, { state: 'FAILURE', instant, id, conflicted: true });
+      }
     }
   }
   return [...byContext.entries()].map(([name, info]) => ({
@@ -209,10 +227,23 @@ export function collectSnapshot(run: Runner, repo: string, number: number, polic
     const resolved = new Map<string, string>();
     for (const comment of restPages(run, `${endpoint}/issues/${number}/comments?per_page=100`)) {
       const login = object(comment.user, 'comment.user').login;
-      if (typeof login !== 'string' || !policy.review.logins.includes(login.toLowerCase()) || typeof comment.body !== 'string') continue;
+      if (
+        typeof login !== 'string'
+        || !/^[a-zA-Z0-9][a-zA-Z0-9-]*(?:\[[bB][oO][tT]\])?$/.test(login)
+        || !policy.review.logins.includes(login.toLowerCase())
+        || typeof comment.body !== 'string'
+      ) continue;
       if (isCodexSummary(comment.body)) {
-        const rawRefTime = typeof comment.updated_at === 'string' ? comment.updated_at : comment.created_at;
-        const refInstant = typeof rawRefTime === 'string' ? parseIsoInstant(rawRefTime, { allowSubMsNonZero: true }) : null;
+        const parseCommentTime = (raw: unknown): number | null => {
+          if (raw === undefined || raw === null) return null;
+          if (typeof raw !== 'string') throw new OperationError('github');
+          const parsed = parseIsoInstant(raw, { allowSubMsNonZero: true });
+          if (parsed === null) throw new OperationError('github');
+          return parsed;
+        };
+        const updatedInstant = parseCommentTime(comment.updated_at);
+        const createdInstant = parseCommentTime(comment.created_at);
+        const refInstant = updatedInstant ?? createdInstant;
         const summary = completedCodexSummary(comment.body);
         const isFutureSkewed = summary !== null && refInstant !== null && (Date.parse(summary.at) > refInstant + 86_400_000);
         if (summary && !isFutureSkewed) {
@@ -221,11 +252,10 @@ export function collectSnapshot(run: Runner, repo: string, number: number, polic
           }
           continue;
         }
-        // 較新的未完成、有未解意見、格式異常或時間異常的 Codex v1 摘要，必須留下失效紀錄以覆寫舊的乾淨摘要（fail closed）。
-        if (refInstant !== null) {
-          const invalidBody = isFutureSkewed ? '<!-- codex-pull-request-review-summary -->\ninvalid-future-timestamp' : comment.body;
-          reviews.push({ login, state: 'COMMENTED', commit: head, body: invalidBody, at: new Date(refInstant).toISOString() });
-        }
+        // 較新的未完成、有未解意見、格式異常或時間異常的 Codex v1 摘要，必須留下失效紀錄以覆寫舊的乾淨摘要；缺時間戳記則直接中止（fail closed）。
+        if (refInstant === null) throw new OperationError('github');
+        const invalidBody = isFutureSkewed ? '<!-- codex-pull-request-review-summary -->\ninvalid-future-timestamp' : comment.body;
+        reviews.push({ login, state: 'COMMENTED', commit: head, body: invalidBody, at: new Date(refInstant).toISOString() });
         continue;
       }
       const short = reviewedCommit(comment.body);
@@ -267,12 +297,12 @@ export function collectSnapshot(run: Runner, repo: string, number: number, polic
     reviews, threads: threads.map((t) => ({ id: t.id, resolved: t.isResolved, path: t.path })),
     checks: [
       ...checks.map((c) => {
-        if (typeof c.status !== 'string') throw new OperationError('github');
-        if (c.status === 'completed' && typeof c.conclusion !== 'string') throw new OperationError('github');
-        const state = c.status === 'completed'
-          ? (c.conclusion as string).toUpperCase()
-          : 'PENDING';
-        return { name: c.name, state, appId: integer(object(c.app, 'check.app').id, 'check.app.id') };
+        const statusUpper = asciiStateUpper(c.status);
+        if (statusUpper === 'COMPLETED') {
+          return { name: c.name, state: asciiStateUpper(c.conclusion), appId: integer(object(c.app, 'check.app').id, 'check.app.id') };
+        }
+        if (!REST_CHECK_PENDING_STATUSES.has(statusUpper)) throw new OperationError('github');
+        return { name: c.name, state: 'PENDING', appId: integer(object(c.app, 'check.app').id, 'check.app.id') };
       }),
       ...dedupClassicStatuses(statuses),
     ],

@@ -1,7 +1,8 @@
 /*
-檔案用途：紅藍對抗基準與回歸測試套件（涵蓋 8 大類、306 個純合成對抗案例與良性對照組）；所在層：單元測試。
+檔案用途：紅藍對抗基準與回歸測試套件（涵蓋 8 大類、317 個純合成對抗案例與良性對照組）；所在層：單元測試。
 主要關聯：src/model.ts、src/policy.ts、src/checks.ts、src/readiness.ts、src/gate.ts、src/github.ts、src/delivery.ts、src/review-loop.ts、src/review-post.ts、src/threads-write.ts、src/cli.ts、src/i18n.ts、tests/fixtures.ts。
 */
+import { spawnSync } from 'node:child_process';
 import { describe, expect, test } from 'bun:test';
 import { readFileSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -14,6 +15,7 @@ import {
   completedCodexSummary,
   evaluate,
   isCodexSummary,
+  reviewedCommit,
   sameRevision,
 } from '../../src/gate.ts';
 import { collectSnapshot, isInvalidLineRejection, publishStatus, readRevision, type Runner } from '../../src/github.ts';
@@ -2460,5 +2462,180 @@ describe('Cat 8: Benign Controls (False Positive Checks)', () => {
     for (const benign of ['owner@example.com', 'ping @alice-reviewer', 'updated codex-docs.md', 'code-review complete']) {
       expect(() => assertNoCodexMention(benign, 'detail')).not.toThrow();
     }
+  });
+});
+
+describe('Round 3: PR Review Loop Regression & Hardening (Codex + AGY Clean Reviewer R1)', () => {
+  const BOT_TAG = `@${'codex'}`;
+
+  test('[R3-01] isInvalidLineRejection parses gh api stdout JSON when stderr confirms HTTP 422', () => {
+    expect(
+      isInvalidLineRejection(
+        'gh: Validation Failed (HTTP 422)',
+        '{"message":"Validation Failed","errors":[{"resource":"PullRequestReviewComment","code":"invalid","field":"line"}]}',
+      ),
+    ).toBe(true);
+    expect(
+      isInvalidLineRejection(
+        'gh: Validation Failed (HTTP 422)',
+        '{"message":"Validation Failed","errors":[{"field":"body"}]}',
+      ),
+    ).toBe(false);
+    expect(
+      isInvalidLineRejection(
+        'gh: Internal Server Error (HTTP 500)',
+        '{"status":"422","errors":[{"field":"line"}]}',
+      ),
+    ).toBe(false);
+  });
+
+  test('[R3-02] action.yml emits localized en/zh/id validation errors before CLI execution', () => {
+    const yaml = readFileSync(join(import.meta.dir, '../../action.yml'), 'utf8');
+    const runIdx = yaml.indexOf('run: |');
+    expect(runIdx).toBeGreaterThan(0);
+    const script = yaml
+      .slice(runIdx + 'run: |'.length)
+      .split('\n')
+      .map((line) => line.replace(/^ {8}/, ''))
+      .filter((line) => !line.includes('bun --no-env-file'))
+      .join('\n');
+
+    const runAction = (env: Record<string, string>) =>
+      spawnSync('bash', ['-c', script], { encoding: 'utf8', env: { PATH: process.env.PATH ?? '/usr/bin:/bin', ...env } });
+
+    const zhPr = runAction({ REVIEWLATCH_LOCALE: 'zh', REVIEWLATCH_PR: 'abc', REVIEWLATCH_REPOSITORY: 'o/r', REVIEWLATCH_CONFIG: 'c.json', REVIEWLATCH_PUBLISH: 'false' });
+    expect(zhPr.status).toBe(2);
+    expect(zhPr.stderr).toContain('輸入格式不正確: pull-request');
+
+    const idRepo = runAction({ REVIEWLATCH_LOCALE: 'id', REVIEWLATCH_PR: '5', REVIEWLATCH_REPOSITORY: '--json', REVIEWLATCH_CONFIG: 'c.json', REVIEWLATCH_PUBLISH: 'false' });
+    expect(idRepo.status).toBe(2);
+    expect(idRepo.stderr).toContain('Masukan tidak valid: repository');
+
+    const enCfg = runAction({ REVIEWLATCH_LOCALE: 'en', REVIEWLATCH_PR: '5', REVIEWLATCH_REPOSITORY: 'o/r', REVIEWLATCH_CONFIG: '-bad', REVIEWLATCH_PUBLISH: 'false' });
+    expect(enCfg.status).toBe(2);
+    expect(enCfg.stderr).toContain('Invalid input: config');
+  });
+
+  test('[R3-03] collectSnapshot preserves newest-first SUCCESS on same-second pending->success classic statuses', () => {
+    const fake = fakeGitHub();
+    const runNoId: Runner = (args) => args[0]!.includes('/statuses?')
+      ? [[
+          { context: 'ci/fast', state: 'success', created_at: '2026-01-02T00:00:00Z' },
+          { context: 'ci/fast', state: 'pending', created_at: '2026-01-02T00:00:00Z' },
+        ]]
+      : fake.run(args);
+    const snap1 = collectSnapshot(runNoId, 'example/project', 7, policy());
+    expect(snap1.checks.find((c) => c.name === 'ci/fast')?.state).toBe('SUCCESS');
+
+    const runDescId: Runner = (args) => args[0]!.includes('/statuses?')
+      ? [[
+          { context: 'ci/fast', state: 'success', created_at: '2026-01-02T00:00:00Z', id: 20 },
+          { context: 'ci/fast', state: 'pending', created_at: '2026-01-02T00:00:00Z', id: 19 },
+        ]]
+      : fake.run(args);
+    const snap2 = collectSnapshot(runDescId, 'example/project', 7, policy());
+    expect(snap2.checks.find((c) => c.name === 'ci/fast')?.state).toBe('SUCCESS');
+  });
+
+  test('[R3-04] parsePolicy and evaluate accept uppercase [BOT] login suffix while rejecting Unicode Kelvin sign', () => {
+    const p = parsePolicy({
+      ...policy(),
+      review: { kind: 'approval', logins: ['CODEX-EXAMPLE[BOT]'], minimum: 1 },
+    });
+    expect(p.review.logins).toEqual(['codex-example[bot]']);
+    const s = snapshot();
+    s.reviews = [{ login: 'Codex-Example[BOT]', state: 'APPROVED', commit: HEAD, body: '', at: '2026-01-02T00:00:00Z' }];
+    expect(evaluate(s, p).ready).toBe(true);
+    expect(() => parsePolicy({ ...policy(), review: { kind: 'approval', logins: ['\u212A-bot[BOT]'], minimum: 1 } })).toThrow();
+  });
+
+  test('[R3-05] collectSnapshot rejects U+017F long-s folding in check-run conclusion and classic status', () => {
+    const fake = fakeGitHub();
+    const runCheck: Runner = (args) => args[0]!.includes('/check-runs?')
+      ? [{ total_count: 1, check_runs: [{ name: 'test', status: 'completed', conclusion: '\u017fuccess', app: { id: 15368 } }] }]
+      : fake.run(args);
+    expect(() => collectSnapshot(runCheck, 'example/project', 7, policy())).toThrow();
+
+    const runStatus: Runner = (args) => args[0]!.includes('/statuses?')
+      ? [[{ context: 'legacy', state: '\u017fuccess' }]]
+      : fake.run(args);
+    expect(() => collectSnapshot(runStatus, 'example/project', 7, policy())).toThrow();
+
+    const runBadStatus: Runner = (args) => args[0]!.includes('/check-runs?')
+      ? [{ total_count: 1, check_runs: [{ name: 'test', status: 'bogus_state', conclusion: null, app: { id: 15368 } }] }]
+      : fake.run(args);
+    expect(() => collectSnapshot(runBadStatus, 'example/project', 7, policy())).toThrow();
+  });
+
+  test('[R3-06] collectSnapshot fails closed when newer invalid Codex summary has malformed or missing timestamps', () => {
+    const fake = fakeGitHub();
+    const codexPol = parsePolicy({ ...policy(), review: { kind: 'codex', logins: ['reviewer-example'], minimum: 1 } });
+    const clean = validCodexSummary();
+    const broken = '<!-- codex-pull-request-review-summary -->\nin-progress-no-state';
+
+    const runMalformedUpdated: Runner = (args) => args[0]!.includes('/comments?')
+      ? [[
+          { user: { login: 'reviewer-example' }, body: clean, created_at: '2026-01-02T00:00:00Z' },
+          { user: { login: 'reviewer-example' }, body: broken, created_at: '2026-01-02T01:00:00Z', updated_at: 'not-a-date' },
+        ]]
+      : fake.run(args);
+    expect(() => collectSnapshot(runMalformedUpdated, 'example/project', 7, codexPol)).toThrow();
+
+    const runMissingTimes: Runner = (args) => args[0]!.includes('/comments?')
+      ? [[
+          { user: { login: 'reviewer-example' }, body: clean, created_at: '2026-01-02T00:00:00Z' },
+          { user: { login: 'reviewer-example' }, body: broken, created_at: null, updated_at: null },
+        ]]
+      : fake.run(args);
+    expect(() => collectSnapshot(runMissingTimes, 'example/project', 7, codexPol)).toThrow();
+  });
+
+  test('[R3-07] validateReplyBody and assertNoCodexMention reject HTML-comment-wrapped and split mentions', () => {
+    expect(() => validateReplyBody(`ok <!-- ${BOT_TAG} please review -->`)).toThrow();
+    expect(() => validateReplyBody(`ok <!-- ${BOT_TAG}`)).toThrow();
+    expect(() => assertNoCodexMention(`@<!-- x -->${'codex'}`, 'reply')).toThrow();
+  });
+
+  test('[R3-08] reviewedCommit rejects multi-backtick CommonMark inline code spans wrapping marker', () => {
+    expect(reviewedCommit(`\`\` **Reviewed commit:** \`${HEAD.slice(0, 7)}\` \`\``)).toBeNull();
+    expect(reviewedCommit(`\`\`\` **Reviewed commit:** \`${HEAD.slice(0, 7)}\` \`\`\``)).toBeNull();
+  });
+
+  test('[R3-09] reviewedCommit accepts benign "No issues found" prose while rejecting explicit negation', () => {
+    expect(reviewedCommit(`No issues found. **Reviewed commit:** \`${HEAD.slice(0, 7)}\``)).toBe(HEAD.slice(0, 7));
+    expect(reviewedCommit(`No review **Reviewed commit:** \`${HEAD.slice(0, 7)}\``)).toBeNull();
+    expect(reviewedCommit(`Not **Reviewed commit:** \`${HEAD.slice(0, 7)}\``)).toBeNull();
+  });
+
+  test('[R3-10] postReviewRound and validateReviewPayload enforce strict https://github.com default-port URLs', () => {
+    const validPayload = validateReviewPayload(baseReviewPayload({
+      findings: [{
+        severity: 'P1', impactClass: true, path: 'src/gate.ts', line: 10,
+        title: 'Test blocker', detail: 'Detail text.', suggestedFix: 'Fix text.',
+      }],
+    }));
+    const badHostRun: Runner = (args) => args[0]!.includes('/issues/')
+      ? { html_url: 'https://github.com/example/project/pull/42#issuecomment-1' }
+      : { html_url: 'https://evil.example/pull/42#r1' };
+    const res = postReviewRound(badHostRun, 'example/project', validPayload, { execute: true });
+    expect(res.failedThreads.length).toBe(1);
+
+    expect(() => validateReviewPayload(baseReviewPayload({
+      round: 2,
+      previousCommentUrl: 'https://github.com:8443/example/project/pull/42#issuecomment-1',
+    }))).toThrow();
+  });
+
+  test('[R3-11] CLI schema InputError("draft") preserves field name instead of printing ReasonCode prose', () => {
+    withTempDir('rl-r3-cli-', (dir) => {
+      const cfgPath = join(dir, 'cfg.json');
+      const snapPath = join(dir, 'snap.json');
+      writeFileSync(cfgPath, JSON.stringify(policy()));
+      writeFileSync(snapPath, JSON.stringify({ ...snapshot(), draft: 'not-a-bool' }));
+      const out: string[] = [];
+      const code = main(['check', '--config', cfgPath, '--snapshot', snapPath, '--locale', 'en'], () => ({}), (l) => out.push(l));
+      expect(code).toBe(2);
+      expect(out.join('\n')).toBe('Invalid input: draft');
+    });
   });
 });

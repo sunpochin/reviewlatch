@@ -17,6 +17,42 @@ function stripInvisible(value: string): string {
   return value.replace(INVISIBLE_RE, '');
 }
 
+// 依 CommonMark 規則配對等長反引號區段（支援單、雙、多反引號），僅移除包住 Reviewed commit 標籤的行內程式碼範例，保留標籤後的單獨 SHA 反引號。
+function stripMarkerInlineCodeSpans(line: string): string {
+  let out = '';
+  let i = 0;
+  while (i < line.length) {
+    if (line[i] !== '`') {
+      out += line[i]!;
+      i++;
+      continue;
+    }
+    let runEnd = i;
+    while (runEnd < line.length && line[runEnd] === '`') runEnd++;
+    const tickLen = runEnd - i;
+    let search = runEnd;
+    let closeStart = -1;
+    while (search < line.length) {
+      if (line[search] !== '`') { search++; continue; }
+      let closeEnd = search;
+      while (closeEnd < line.length && line[closeEnd] === '`') closeEnd++;
+      if (closeEnd - search === tickLen) { closeStart = search; break; }
+      search = closeEnd;
+    }
+    if (closeStart === -1) {
+      out += line.slice(i, runEnd);
+      i = runEnd;
+      continue;
+    }
+    const spanContent = line.slice(runEnd, closeStart);
+    if (!/\*\*Reviewed commit:\*\*/i.test(spanContent)) {
+      out += line.slice(i, closeStart + tickLen);
+    }
+    i = closeStart + tickLen;
+  }
+  return out;
+}
+
 // 去除 fenced code blocks（含未閉合 ~~~/```）與 HTML 註解（含未閉合），避免引用或註解裡的假標記騙過解析器。
 function activeMarkdownLines(body: string, options: { stripQuotesAndIndent?: boolean; stripInlineCode?: boolean } = {}): string[] {
   const withoutComments = body.replace(/<!--[\s\S]*?(?:-->|$)/g, (match) => '\n'.repeat((match.match(/\n/g) ?? []).length));
@@ -44,17 +80,15 @@ function activeMarkdownLines(body: string, options: { stripQuotesAndIndent?: boo
       if (/^(?: {4}|\t)/.test(rawLine)) continue;
       if (trimmedStart.startsWith('>')) continue;
     }
-    const processed = options.stripInlineCode ? rawLine.replace(/`[^`\n]*`/g, (span) => (
-      // 保留 **Reviewed commit:** 後面的單獨反引號 SHA，僅移除完整包住標籤的行內程式碼區塊。
-      /\*\*Reviewed commit:\*\*/i.test(span) ? '' : span
-    )) : rawLine;
+    const processed = options.stripInlineCode ? stripMarkerInlineCodeSpans(rawLine) : rawLine;
     active.push(processed);
   }
   return active;
 }
 
 const REVIEWED_COMMIT_RE = /\*\*Reviewed commit:\*\*\s*`([0-9a-f]{7,40})`/gi;
-const NEGATION_BEFORE_MARKER_RE = /\b(?:not|never|did\s+not|didn't|without|no|failed|skip(?:ped)?|incomplete|pending|unreviewed)\b/i;
+// 避免單獨 \bno\b 誤殺 "No issues found. **Reviewed commit:** ..."，僅攔截明確否定審查完成之語句。
+const NEGATION_BEFORE_MARKER_RE = /\b(?:not|never|did\s+not|didn't|without|no\s+(?:review(?:ed)?|valid|completed?)|failed|skip(?:ped)?|incomplete|pending|unreviewed)\b/i;
 
 // 從原閘門抽出：只認明確且不在註解、引用、程式碼區塊、否定語句或多重衝突聲明中的 commit 證據。
 export function reviewedCommit(body: string): string | null {
@@ -145,7 +179,7 @@ export function codexReviewedCommit(body: string): string | null {
   return reviewedCommit(body);
 }
 
-const ASCII_LOGIN_RE = /^[a-zA-Z0-9][a-zA-Z0-9-]*(?:\[bot\])?$/;
+const ASCII_LOGIN_RE = /^[a-zA-Z0-9][a-zA-Z0-9-]*(?:\[[bB][oO][tT]\])?$/;
 function reviewTimeInstant(value: string): number {
   const parsed = parseIsoInstant(value, { allowSubMsNonZero: true });
   return parsed === null ? Number.NaN : parsed;

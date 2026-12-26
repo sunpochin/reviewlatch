@@ -2,7 +2,7 @@
 檔案用途：驗證歷史 PR 審計純函式、分頁讀取、三語 CLI 邊界與純核心/文件契約；所在層：單元與契約測試。
 主要關聯：history.ts、github.ts、cli.ts、index.ts、assets/hero-latch-flow.svg、README.md。
 */
-import { mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, test } from 'bun:test';
@@ -868,6 +868,7 @@ test('repository contract: navigation headers and self-contained hero SVG are va
     ...readdirSync('docs').filter((f) => f.endsWith('.md')).map((f) => join('docs', f)),
     'README.md',
     'README.zh-TW.md',
+    'CONTRIBUTING.md',
     'TECHNICAL.md',
     'AGENTS.md',
     'assets/hero-latch-flow.svg',
@@ -883,11 +884,15 @@ test('repository contract: navigation headers and self-contained hero SVG are va
   expect(svg.trim().endsWith('</svg>')).toBe(true);
   // 僅允許標準 W3C SVG 命名空間，不允許任何外部 http(s) 圖片或字型資源。
   expect(svg.replace(/xmlns="http:\/\/www\.w3\.org\/2000\/svg"/g, '')).not.toMatch(/https?:\/\//i);
+  expect(statSync('assets/audit-history-demo.gif').size).toBeGreaterThan(1024);
+  expect(statSync('assets/social-preview.png').size).toBeGreaterThan(1024);
 });
 
 test('executable documentation contract: README offline commands run and match documented exit codes', () => {
   const readme = readFileSync('README.md', 'utf8');
   expect(readme).toContain('assets/hero-latch-flow.svg');
+  expect(readme).toContain('assets/audit-history-demo.gif');
+  expect(readme).toContain('CONTRIBUTING.md');
   expect(readme).toContain('bun run demo');
   expect(readme).toContain('bun run demo:audit');
   expect(readme).toContain('bun src/cli.ts check --config examples/reviewlatch.json --snapshot examples/stale.json');

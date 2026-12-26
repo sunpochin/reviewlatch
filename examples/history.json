@@ -1,0 +1,148 @@
+{
+  "schemaVersion": 1,
+  "snapshots": [
+    {
+      "schemaVersion": 1,
+      "repository": "example/project",
+      "number": 104,
+      "author": "author-example",
+      "state": "MERGED",
+      "draft": false,
+      "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "headBranch": "feature/clean-delivery",
+      "base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "baseBranch": "main",
+      "mergeable": "UNKNOWN",
+      "mergeState": "UNKNOWN",
+      "lastBaseChange": null,
+      "checks": [
+        {
+          "name": "test",
+          "state": "SUCCESS",
+          "appId": 15368
+        }
+      ],
+      "reviews": [
+        {
+          "login": "reviewer-example",
+          "state": "APPROVED",
+          "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "body": "",
+          "at": "2026-01-10T10:00:00.000Z"
+        }
+      ],
+      "threads": [],
+      "dependents": []
+    },
+    {
+      "schemaVersion": 1,
+      "repository": "example/project",
+      "number": 103,
+      "author": "author-example",
+      "state": "MERGED",
+      "draft": false,
+      "head": "dddddddddddddddddddddddddddddddddddddddd",
+      "headBranch": "feature/post-review-push",
+      "base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "baseBranch": "main",
+      "mergeable": "UNKNOWN",
+      "mergeState": "UNKNOWN",
+      "lastBaseChange": null,
+      "checks": [
+        {
+          "name": "test",
+          "state": "SUCCESS",
+          "appId": 15368
+        }
+      ],
+      "reviews": [
+        {
+          "login": "reviewer-example",
+          "state": "APPROVED",
+          "commit": "cccccccccccccccccccccccccccccccccccccccc",
+          "body": "",
+          "at": "2026-01-09T10:00:00.000Z"
+        }
+      ],
+      "threads": [],
+      "dependents": []
+    },
+    {
+      "schemaVersion": 1,
+      "repository": "example/project",
+      "number": 102,
+      "author": "author-example",
+      "state": "MERGED",
+      "draft": false,
+      "head": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "headBranch": "feature/unresolved-thread",
+      "base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "baseBranch": "main",
+      "mergeable": "UNKNOWN",
+      "mergeState": "UNKNOWN",
+      "lastBaseChange": null,
+      "checks": [
+        {
+          "name": "test",
+          "state": "SUCCESS",
+          "appId": 15368
+        },
+        {
+          "name": "legacy-lint",
+          "state": "SUCCESS",
+          "appId": null
+        }
+      ],
+      "reviews": [
+        {
+          "login": "reviewer-example",
+          "state": "APPROVED",
+          "commit": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "body": "",
+          "at": "2026-01-08T10:00:00.000Z"
+        }
+      ],
+      "threads": [
+        {
+          "id": "PRRT_example_1",
+          "resolved": false,
+          "path": "src/handler.ts"
+        }
+      ],
+      "dependents": []
+    },
+    {
+      "schemaVersion": 1,
+      "repository": "example/project",
+      "number": 101,
+      "author": "author-example",
+      "state": "MERGED",
+      "draft": false,
+      "head": "ffffffffffffffffffffffffffffffffffffffff",
+      "headBranch": "feature/unreviewed-failure",
+      "base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "baseBranch": "main",
+      "mergeable": "UNKNOWN",
+      "mergeState": "UNKNOWN",
+      "lastBaseChange": null,
+      "checks": [
+        {
+          "name": "test",
+          "state": "FAILURE",
+          "appId": 15368
+        }
+      ],
+      "reviews": [
+        {
+          "login": "author-example",
+          "state": "COMMENTED",
+          "commit": "ffffffffffffffffffffffffffffffffffffffff",
+          "body": "Looks ready to merge.",
+          "at": "2026-01-07T10:00:00.000Z"
+        }
+      ],
+      "threads": [],
+      "dependents": []
+    }
+  ]
+}

@@ -5,7 +5,11 @@
 
 [English](README.md) · [設定說明](docs/configuration.md) · [AI 工作流程](docs/agent-workflow.md) · [安全邊界](docs/security.md)
 
-ReviewLatch 把實際專案累積的 AI 交付流程抽成小工具：確認審查對應目前版本、列出未結案意見、檢查 CI，最後才有意識地合併。沒有帶出原產品程式、使用者資料或部署設定。
+<p align="center">
+  <img src="assets/hero-latch-flow.svg" alt="ReviewLatch 交付門閂架構與風險對照圖" width="100%" />
+</p>
+
+ReviewLatch 把實際專案累積的 AI 交付流程抽成小工具：確認審查對應目前版本、列出未結案意見、檢查 CI、審計已合併歷史風險，最後才有意識地合併。沒有帶出原產品程式、使用者資料或部署設定。
 
 名字來自 **Review + Latch（門閂）**：AI 可以幫你做事，但交付前還需要把關。
 
@@ -18,10 +22,20 @@ git clone https://github.com/sunpochin/reviewlatch.git
 cd reviewlatch
 bun run demo
 bun src/cli.ts check --config examples/reviewlatch.json --snapshot examples/stale.json --locale zh
+bun run demo:audit -- --locale zh
 bun run test
 ```
 
-第一份是假資料的可合併範例；第二份故意使用舊版審查，應該被擋下。結束碼 `0` 表示符合本次檢查、`1` 表示未符合、`2` 表示輸入或 API 出錯。文字輸出支援英文、繁中、印尼文；自動化可用 `--json`。
+第一份是假資料的可合併範例；第二份故意使用舊版審查、第三份為離線歷史審計範例，兩者都會被擋下。結束碼 `0` 表示符合本次檢查、`1` 表示未符合、`2` 表示輸入或 API 出錯。文字輸出支援英文、繁中、印尼文；自動化可用 `--json`。
+
+## 30 秒唯讀健檢：掃描自己專案的已合併 PR
+
+登入 GitHub CLI 後，即可在不做任何寫入的前提下，檢查最近已合併的 PR 是否曾出現「審後偷推、未解討論、缺少 CI 或未釘選檢查來源」。無設定檔的基線模式會把所有非 `SUCCESS`（含 `SKIPPED`／`NEUTRAL`／`PENDING`）檢查視為缺口；若專案有選用性條件工作流，建議加上 `--config` 限定必要檢查：
+
+```sh
+bun src/cli.ts audit-history --repo OWNER/REPO --limit 20 --locale zh
+bun src/cli.ts audit-history --repo OWNER/REPO --config /trusted/reviewlatch.json --limit 20 --json
+```
 
 ## 第一版包含什麼
 
@@ -31,6 +45,7 @@ bun run test
 - 預設唯讀的合併預檢；真的合併必須指定完整 head SHA，送出前再查一次。
 - GitHub Actions adapter，以及可放進各種 AI 工具的工作流程。
 - 跨專案獨立審查張貼（`review-post`）與審查討論顯式結案／回覆（`threads --resolve / --reply`），寫入預設 dry-run，須明確加 `--execute` 才送出，並附選用之通用 [Antigravity 外掛](integrations/antigravity-plugin/README.md)。
+- 職責邊界清晰：對話中段的上下文監控與交接交給 [`antigravity-compaction-guard`](https://github.com/Riho-He/antigravity-compaction-guard) 等專職工具，PR 交付最後一哩路交給 ReviewLatch；內建的唯讀 `handoff-plan` 可從 GitHub `agy-review-state:v1` 收據算出五段式交接草稿與安全 `idle`/`continue` 判定，兩者鬆散協作、各司其職。
 
 `status` 是完整合併預檢，`gate` 只檢查審查與討論，避免 CI 等待自己的死結。`gate --publish` 才會寫入 GitHub status。工具不會主動叫 bot 重審、不會自動關閉討論，也不會自行決定發布。
 
@@ -47,4 +62,4 @@ bun src/cli.ts merge 42 --repo OWNER/REPO --config /trusted/reviewlatch.json --l
 
 目前只支援 github.com，還沒有發布到 npm。GitHub ruleset 與 branch protection 仍需保留：CLI 無法阻止別人繞過它，也無法把審查、討論、base 分支與合併鎖成同一筆原子操作。
 
-初版以合成資料測試，不會為了驗證工具而合併真實產品 PR。詳細限制見 [安全邊界](docs/security.md)，原始脈絡見 [NOTICE.md](NOTICE.md)。
+初版以合成資料測試，不會為了驗證工具而合併真實產品 PR。詳細限制見 [安全邊界](docs/security.md)，原始脈絡與致謝見 [NOTICE.md](NOTICE.md)。

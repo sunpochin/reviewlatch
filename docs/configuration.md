@@ -28,7 +28,7 @@ Keep policy outside an untrusted PR checkout. A contributor who can replace the 
 
 ## CLI reference
 
-Every command needs `--config FILE`. Live commands require `NUMBER --repo OWNER/REPO`.
+Every command except `review-post`, `audit-history`, and `handoff-plan` requires `--config FILE` (`audit-history` and `handoff-plan` accept `--config FILE` optionally). Live commands require `NUMBER --repo OWNER/REPO` (or `--repo OWNER/REPO` for `audit-history`).
 
 | Command | Reads | Writes |
 | --- | --- | --- |
@@ -37,6 +37,10 @@ Every command needs `--config FILE`. Live commands require `NUMBER --repo OWNER/
 | `threads NUMBER` | Complete live snapshot, prints unresolved threads | None |
 | `gate NUMBER` | Complete live snapshot, review-only decision | Only with `--publish`: pending then success/failure status |
 | `merge NUMBER` | Complete live snapshot | Only with `--execute --expect-head SHA`: guarded merge |
+| `audit-history (--snapshots FILE \| --repo OWNER/REPO [--limit N])` | Offline merged bundle or recent merged live PRs (`1..50`, default `20`; scans up to 2,000 updated merged PRs before failing closed) | None |
+| `handoff-plan (NUMBER --repo OWNER/REPO \| --snapshot FILE [--comments FILE])` | PR snapshot and issue-comment `agy-review-state:v1` receipts; computes 5-section handoff draft and fail-closed `continue`/`idle` mode | Optional local UTF-8 files (`--anchor-out`, `--prompt-out` when `continue`) |
+
+In baseline mode (without `--config`), `audit-history` treats every non-`SUCCESS` check (including `SKIPPED`, `NEUTRAL`, and `PENDING`) as a gap; pass `--config` to narrow evaluation to your repository's `requiredChecks`.
 
 `--release` applies to `check`, `status`, and `merge`. It declares that release authorization already exists; it does not obtain or authenticate that authorization. `--locale en|zh|id` changes human output; `--json` returns versioned data. Exit `0`: selected check passed; `1`: blocked; `2`: error or uncertain write outcome. A `gate` success is not the same as full merge readiness.
 

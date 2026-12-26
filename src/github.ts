@@ -442,24 +442,26 @@ function collectSnapshotInternal(
         || !policy.review.logins.includes(login.toLowerCase())
         || typeof comment.body !== 'string'
       ) continue;
-      if (!isGeminiFailure(comment.body)) continue;
       const updatedInstant = parseOptionalGitHubInstant(comment.updated_at);
       const createdInstant = parseOptionalGitHubInstant(comment.created_at);
       if (asOfInstant !== undefined) {
         if (createdInstant === null) throw new OperationError('github');
         if (createdInstant > asOfInstant) continue;
+        // 合併前建立但於 mergedAt 之後被編輯過的信任 Gemini bot 留言，無法還原合併當下內容與編輯順序，
+        // 不可回溯成 created_at（否則會被較新的乾淨審查蓋過）；必須壓在 asOfInstant 並 fail closed。
         if (updatedInstant !== null && updatedInstant > asOfInstant) {
           reviews.push({
             login,
             state: 'COMMENTED',
             commit: head,
-            body: comment.body,
-            at: new Date(createdInstant).toISOString(),
+            body: 'unable to complete code review (unverifiable post-merge edit)',
+            at: new Date(asOfInstant).toISOString(),
             inlineCommentCount: 0,
           });
           continue;
         }
       }
+      if (!isGeminiFailure(comment.body)) continue;
       const refInstant = updatedInstant ?? createdInstant;
       if (refInstant === null) throw new OperationError('github');
       reviews.push({

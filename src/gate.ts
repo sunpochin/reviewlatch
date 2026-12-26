@@ -306,11 +306,19 @@ export function reviewTiePriority(state: string, isInvalidBotReview: boolean): n
   return 0;
 }
 
-export function currentReviewers(snapshot: Snapshot, policy: Policy): string[] {
+export type LatestTrustedReview = {
+  review: Review;
+  instant: number;
+  priority: number;
+  isInvalidCodex: boolean;
+  isInvalidGemini: boolean;
+};
+
+// 由 gate.ts 與 history.ts 共用同一份信任審查排序與過濾邏輯，避免線上門閂與歷史審計對新舊訊號判定漂移。
+export function latestTrustedReviews(snapshot: Snapshot, policy: Policy): Map<string, LatestTrustedReview> {
   const trusted = new Set(policy.review.logins);
   const authorNorm = hasInvisibleChars(snapshot.author) ? null : snapshot.author.trim().toLowerCase();
-  const baseChangeInstant = snapshot.lastBaseChange ? reviewTimeInstant(snapshot.lastBaseChange) : null;
-  const latest = new Map<string, { review: Review; instant: number; priority: number }>();
+  const latest = new Map<string, LatestTrustedReview>();
   for (const r of snapshot.reviews) {
     // 非 ASCII 帳號（如 Kelvin 符號）不可折疊成 ASCII 政策帳號。
     if (!ASCII_LOGIN_RE.test(r.login)) continue;
@@ -337,10 +345,15 @@ export function currentReviewers(snapshot: Snapshot, policy: Policy): string[] {
     const priority = reviewTiePriority(r.state, isInvalidCodex || isInvalidGemini);
     const prev = latest.get(login);
     if (!prev || instant > prev.instant || (instant === prev.instant && priority >= prev.priority)) {
-      latest.set(login, { review: r, instant, priority });
+      latest.set(login, { review: r, instant, priority, isInvalidCodex, isInvalidGemini });
     }
   }
-  return [...latest.entries()].filter(([, entry]) => {
+  return latest;
+}
+
+export function currentReviewers(snapshot: Snapshot, policy: Policy): string[] {
+  const baseChangeInstant = snapshot.lastBaseChange ? reviewTimeInstant(snapshot.lastBaseChange) : null;
+  return [...latestTrustedReviews(snapshot, policy).entries()].filter(([, entry]) => {
     const r = entry.review;
     if (r.commit !== snapshot.head) return false;
     if (baseChangeInstant !== null && (!Number.isFinite(baseChangeInstant) || entry.instant <= baseChangeInstant)) return false;

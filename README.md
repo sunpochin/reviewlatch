@@ -3,9 +3,17 @@
 
 **Keep AI-assisted pull requests tied to the revision that was actually reviewed.**
 
+[![CI](https://img.shields.io/github/actions/workflow/status/sunpochin/reviewlatch/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/sunpochin/reviewlatch/actions)
+![Bun](https://img.shields.io/badge/bun-%3E%3D1.4.2%20zero%20deps-0ea5e9?style=flat-square)
+![License](https://img.shields.io/badge/license-MIT-3b82f6?style=flat-square)
+
 [繁體中文](README.zh-TW.md) · [Configuration](docs/configuration.md) · [Agent workflow](docs/agent-workflow.md) · [Security model](docs/security.md)
 
-ReviewLatch is a small, dependency-free Bun toolkit for the last mile of an AI coding workflow: inspect a PR, verify current review evidence, list unresolved feedback, and deliberately merge the expected commit.
+<p align="center">
+  <img src="assets/hero-latch-flow.svg" alt="ReviewLatch delivery gate and last-mile risk overview" width="100%" />
+</p>
+
+ReviewLatch is a small, dependency-free Bun toolkit for the last mile of an AI coding workflow: inspect a PR, verify current review evidence, list unresolved feedback, audit merged history, and deliberately merge the expected commit.
 
 It grew out of a working care-management application, where an old review, a green CI badge, and a completed task were too easy to mistake for permission to ship. The reusable part is the delivery discipline; application data and product rules stay outside this repository.
 
@@ -18,10 +26,23 @@ git clone https://github.com/sunpochin/reviewlatch.git
 cd reviewlatch
 bun run demo
 bun src/cli.ts check --config examples/reviewlatch.json --snapshot examples/stale.json
+bun run demo:audit
 bun run test
 ```
 
-The ready example exits `0`; the stale-review example exits `1`. Invalid input or API failures exit `2`. Add `--json` for machine-readable output, or `--locale en`, `zh`, or `id` for human-readable output. There are no dependencies to install and no npm package has been published.
+The ready example exits `0`; the stale-review and sample history-audit examples exit `1`. Invalid input or API failures exit `2`. Add `--json` for machine-readable output, or `--locale en`, `zh`, or `id` for human-readable output. There are no dependencies to install and no npm package has been published.
+
+## Audit your own repo's merged PR history (read-only)
+
+With [GitHub CLI](https://cli.github.com/) authenticated, inspect your last 20 merged pull requests without changing anything on GitHub:
+
+```sh
+# Baseline audit (no config needed): flags unreviewed heads, stale approvals, unresolved threads, and failing/missing checks
+bun src/cli.ts audit-history --repo OWNER/REPO --limit 20
+
+# Policy-aware audit against your trusted reviewlatch.json rules
+bun src/cli.ts audit-history --repo OWNER/REPO --config /trusted/reviewlatch.json --limit 20 --json
+```
 
 ## What it checks
 

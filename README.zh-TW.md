@@ -5,7 +5,11 @@
 
 [English](README.md) · [設定說明](docs/configuration.md) · [AI 工作流程](docs/agent-workflow.md) · [安全邊界](docs/security.md)
 
-ReviewLatch 把實際專案累積的 AI 交付流程抽成小工具：確認審查對應目前版本、列出未結案意見、檢查 CI，最後才有意識地合併。沒有帶出原產品程式、使用者資料或部署設定。
+<p align="center">
+  <img src="assets/hero-latch-flow.svg" alt="ReviewLatch 交付門閂架構與風險對照圖" width="100%" />
+</p>
+
+ReviewLatch 把實際專案累積的 AI 交付流程抽成小工具：確認審查對應目前版本、列出未結案意見、檢查 CI、審計已合併歷史風險，最後才有意識地合併。沒有帶出原產品程式、使用者資料或部署設定。
 
 名字來自 **Review + Latch（門閂）**：AI 可以幫你做事，但交付前還需要把關。
 
@@ -18,10 +22,20 @@ git clone https://github.com/sunpochin/reviewlatch.git
 cd reviewlatch
 bun run demo
 bun src/cli.ts check --config examples/reviewlatch.json --snapshot examples/stale.json --locale zh
+bun run demo:audit -- --locale zh
 bun run test
 ```
 
-第一份是假資料的可合併範例；第二份故意使用舊版審查，應該被擋下。結束碼 `0` 表示符合本次檢查、`1` 表示未符合、`2` 表示輸入或 API 出錯。文字輸出支援英文、繁中、印尼文；自動化可用 `--json`。
+第一份是假資料的可合併範例；第二份故意使用舊版審查、第三份為離線歷史審計範例，兩者都會被擋下。結束碼 `0` 表示符合本次檢查、`1` 表示未符合、`2` 表示輸入或 API 出錯。文字輸出支援英文、繁中、印尼文；自動化可用 `--json`。
+
+## 30 秒唯讀健檢：掃描自己專案的已合併 PR
+
+登入 GitHub CLI 後，即可在不做任何寫入的前提下，檢查最近已合併的 PR 是否曾出現「審後偷推、未解討論、缺少 CI 或未釘選檢查來源」：
+
+```sh
+bun src/cli.ts audit-history --repo OWNER/REPO --limit 20 --locale zh
+bun src/cli.ts audit-history --repo OWNER/REPO --config /trusted/reviewlatch.json --limit 20 --json
+```
 
 ## 第一版包含什麼
 

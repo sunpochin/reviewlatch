@@ -2,6 +2,7 @@
 檔案用途：集中三語 CLI 文案；所在層：呈現層；主要關聯：cli.ts、gate.ts。
 */
 import type { ReasonCode } from './gate.ts';
+import type { HistoryFindingCode } from './history.ts';
 export type Locale = 'en' | 'zh' | 'id';
 type Text = Record<Locale, string>;
 const messages = {
@@ -36,12 +37,25 @@ const messages = {
   threads: { en: 'Unresolved review threads remain.', zh: '仍有未結案的審查討論。', id: 'Masih ada diskusi tinjauan yang belum selesai.' },
   threadsIncomplete: { en: 'Review thread evidence is incomplete.', zh: '審查討論的證據不完整。', id: 'Bukti diskusi tinjauan belum lengkap.' },
   dependents: { en: 'Other open PRs depend on this branch; handle the stack before merging.', zh: '其他開啟的 PR 依賴此分支，請先處理疊接順序。', id: 'PR terbuka lain bergantung pada cabang ini; atur urutannya sebelum menggabungkan.' },
+  unreviewedHead: { en: 'Merged head commit lacked qualifying review coverage.', zh: '合併時的 head 版本缺少合格的審查覆蓋。', id: 'Commit head yang digabungkan tidak memiliki cakupan tinjauan yang memenuhi syarat.' },
+  staleReview: { en: 'Commits were pushed or base changed after the last qualifying review.', zh: '最後一次合格審查後又有新提交或變更目標分支。', id: 'Ada commit baru atau perubahan cabang tujuan setelah tinjauan terakhir.' },
+  unresolvedThreads: { en: 'Merged with unresolved review threads.', zh: '合併時仍有未結案的審查討論。', id: 'Digabungkan dengan diskusi tinjauan yang belum selesai.' },
+  baseNotAllowed: { en: 'Merged into a branch outside policy baseBranches.', zh: '合併至不在政策允許清單內的目標分支。', id: 'Digabungkan ke cabang di luar daftar baseBranches kebijakan.' },
+  historyModePolicy: { en: 'policy audit', zh: '政策審計', id: 'audit kebijakan' },
+  historyModeBaseline: { en: 'baseline audit', zh: '基線審計', id: 'audit dasar' },
+  historySummary: { en: 'Summary', zh: '摘要', id: 'Ringkasan' },
+  historyTotal: { en: 'merged', zh: '已合併', id: 'digabung' },
+  historyClean: { en: 'clean', zh: '證據完整', id: 'bersih' },
+  historyRisky: { en: 'gaps', zh: '有缺口', id: 'celah' },
+  historyUnpinned: { en: 'unpinned-checks', zh: '未釘選App檢查', id: 'pemeriksaan-tanpa-pin' },
+  historyAllClean: { en: 'All audited merged PRs had complete review, thread, and CI evidence.', zh: '所有審計的已合併 PR 皆具備完整的審查、討論與 CI 證據。', id: 'Semua PR tergabung yang diaudit memiliki bukti tinjauan, diskusi, dan CI yang lengkap.' },
+  historyGapsFound: { en: 'Delivery evidence gaps detected in merged PR history.', zh: '在已合併的 PR 歷史中偵測到交付證據缺口。', id: 'Celah bukti penyerahan terdeteksi dalam riwayat PR yang digabungkan.' },
   help: {
-    en: 'ReviewLatch — verify review evidence before delivery.\nCommands: check --snapshot FILE | status N --repo OWNER/REPO | threads N --repo OWNER/REPO [--resolve IDs] [--reply-ids IDs] [--reply TEXT|--body-file FILE] | merge N --repo OWNER/REPO [--expect-head SHA] [--release] | gate N --repo OWNER/REPO [--publish] | review-post --input FILE --repo OWNER/REPO\ncheck/status/merge/gate (and read-only threads) require --config FILE. Options: --json, --locale en|zh|id, --execute, --publish, --release, --expect-head.\nmerge/review-post/threads-mutation: dry run by default; pass --execute to write.',
-    zh: 'ReviewLatch — 交付前確認審查證據。\n指令：check --snapshot FILE | status N --repo OWNER/REPO | threads N --repo OWNER/REPO [--resolve IDs] [--reply-ids IDs] [--reply TEXT|--body-file FILE] | merge N --repo OWNER/REPO [--expect-head SHA] [--release] | gate N --repo OWNER/REPO [--publish] | review-post --input FILE --repo OWNER/REPO\ncheck/status/merge/gate（與唯讀 threads）需要 --config FILE。選項：--json、--locale en|zh|id、--execute、--publish、--release、--expect-head。\nmerge/review-post/threads 寫入預設只預覽；加上 --execute 才會寫入遠端。',
-    id: 'ReviewLatch — periksa bukti tinjauan sebelum penyerahan.\nPerintah: check --snapshot FILE | status N --repo OWNER/REPO | threads N --repo OWNER/REPO [--resolve IDs] [--reply-ids IDs] [--reply TEXT|--body-file FILE] | merge N --repo OWNER/REPO [--expect-head SHA] [--release] | gate N --repo OWNER/REPO [--publish] | review-post --input FILE --repo OWNER/REPO\ncheck/status/merge/gate (dan threads baca-saja) memerlukan --config FILE. Opsi: --json, --locale en|zh|id, --execute, --publish, --release, --expect-head.\nmerge/review-post/mutasi threads: simulasi secara bawaan; gunakan --execute untuk menulis.',
+    en: 'ReviewLatch — verify review evidence before delivery.\nCommands: check --snapshot FILE | status N --repo OWNER/REPO | threads N --repo OWNER/REPO [--resolve IDs] [--reply-ids IDs] [--reply TEXT|--body-file FILE] | merge N --repo OWNER/REPO [--expect-head SHA] [--release] | gate N --repo OWNER/REPO [--publish] | review-post --input FILE --repo OWNER/REPO | audit-history (--snapshots FILE | --repo OWNER/REPO [--limit N]) [--config FILE]\ncheck/status/merge/gate (and read-only threads) require --config FILE. Options: --json, --locale en|zh|id, --execute, --publish, --release, --expect-head, --limit.\nmerge/review-post/threads-mutation: dry run by default; pass --execute to write.',
+    zh: 'ReviewLatch — 交付前確認審查證據。\n指令：check --snapshot FILE | status N --repo OWNER/REPO | threads N --repo OWNER/REPO [--resolve IDs] [--reply-ids IDs] [--reply TEXT|--body-file FILE] | merge N --repo OWNER/REPO [--expect-head SHA] [--release] | gate N --repo OWNER/REPO [--publish] | review-post --input FILE --repo OWNER/REPO | audit-history (--snapshots FILE | --repo OWNER/REPO [--limit N]) [--config FILE]\ncheck/status/merge/gate（與唯讀 threads）需要 --config FILE。選項：--json、--locale en|zh|id、--execute、--publish、--release、--expect-head、--limit。\nmerge/review-post/threads 寫入預設只預覽；加上 --execute 才會寫入遠端。',
+    id: 'ReviewLatch — periksa bukti tinjauan sebelum penyerahan.\nPerintah: check --snapshot FILE | status N --repo OWNER/REPO | threads N --repo OWNER/REPO [--resolve IDs] [--reply-ids IDs] [--reply TEXT|--body-file FILE] | merge N --repo OWNER/REPO [--expect-head SHA] [--release] | gate N --repo OWNER/REPO [--publish] | review-post --input FILE --repo OWNER/REPO | audit-history (--snapshots FILE | --repo OWNER/REPO [--limit N]) [--config FILE]\ncheck/status/merge/gate (dan threads baca-saja) memerlukan --config FILE. Opsi: --json, --locale en|zh|id, --execute, --publish, --release, --expect-head, --limit.\nmerge/review-post/mutasi threads: simulasi secara bawaan; gunakan --execute untuk menulis.',
   },
-} satisfies Record<string | ReasonCode, Text>;
+} satisfies Record<string | ReasonCode | HistoryFindingCode, Text>;
 export type MessageKey = keyof typeof messages;
 const VALID_LOCALES: ReadonlySet<string> = new Set(['en', 'zh', 'id']);
 export function text(key: MessageKey, locale: Locale): string {

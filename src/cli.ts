@@ -4,7 +4,8 @@
 */
 import { lstatSync, readFileSync } from 'node:fs';
 import { evaluate } from './gate.ts';
-import { collectSnapshot, OperationError, publishStatus, readRevision, runGh, type Runner } from './github.ts';
+import { collectMergedHistory, collectSnapshot, OperationError, publishStatus, readRevision, runGh, type Runner } from './github.ts';
+import { auditHistory, MAX_HISTORY_LIMIT, parseHistoryBundle } from './history.ts';
 import { mergePullRequest } from './delivery.ts';
 import { InputError, integer, parseSnapshot, parseStrictJson, repository, sha } from './model.ts';
 import { parsePolicy } from './policy.ts';
@@ -16,7 +17,7 @@ import { mutateReviewThreads } from './threads-write.ts';
 const MAX_JSON_FILE_BYTES = 1_048_576;
 const MAX_BODY_FILE_BYTES = 65_536;
 const VALUE_FLAGS = new Set([
-  '--config', '--repo', '--snapshot', '--locale', '--expect-head',
+  '--config', '--repo', '--snapshot', '--snapshots', '--limit', '--locale', '--expect-head',
   '--input', '--resolve', '--reply-ids', '--reply', '--body-file',
 ]);
 
@@ -26,6 +27,8 @@ type Args = {
   config: string;
   repo: string;
   snapshot?: string;
+  snapshots?: string;
+  limit?: number;
   input?: string;
   resolveIds: string[];
   replyIds: string[];
@@ -101,7 +104,7 @@ export function parseArgs(argv: string[]): Args | null {
     publish: false,
     release: false,
   };
-  if (!['check', 'status', 'threads', 'merge', 'gate', 'review-post'].includes(result.command)) throw new InputError('command');
+  if (!['check', 'status', 'threads', 'merge', 'gate', 'review-post', 'audit-history'].includes(result.command)) throw new InputError('command');
   const flags = new Set<string>();
   for (let i = 1; i < argv.length; i++) {
     const key = argv[i]!;
@@ -119,6 +122,13 @@ export function parseArgs(argv: string[]): Args | null {
       if (key === '--config') result.config = value;
       if (key === '--repo') result.repo = repository(value);
       if (key === '--snapshot') result.snapshot = value;
+      if (key === '--snapshots') result.snapshots = value;
+      if (key === '--limit') {
+        if (!/^[1-9]\d*$/.test(value)) throw new InputError('limit');
+        const n = integer(Number(value), 'limit', 1);
+        if (n > MAX_HISTORY_LIMIT) throw new InputError('limit');
+        result.limit = n;
+      }
       if (key === '--input') result.input = value;
       if (key === '--resolve') result.resolveIds = parseCsvIds(value, 'resolve');
       if (key === '--reply-ids') result.replyIds = parseCsvIds(value, 'reply-ids');
@@ -136,6 +146,32 @@ export function parseArgs(argv: string[]): Args | null {
   if (result.reply !== undefined && result.bodyFile !== undefined) throw new InputError('reply');
   if (result.command !== 'threads' && hasThreadMutation) throw new InputError('threadsMutation');
   if (result.command !== 'review-post' && result.input !== undefined) throw new InputError('input');
+  if (result.command !== 'audit-history' && (result.snapshots !== undefined || result.limit !== undefined)) {
+    throw new InputError('auditHistoryMode');
+  }
+
+  if (result.command === 'audit-history') {
+    if (
+      result.number
+      || result.snapshot !== undefined
+      || result.input !== undefined
+      || hasThreadMutation
+      || result.execute
+      || result.publish
+      || result.release
+      || result.expectedHead !== undefined
+    ) {
+      throw new InputError('auditHistoryMode');
+    }
+    if (Boolean(result.snapshots) === Boolean(result.repo)) {
+      throw new InputError('auditHistoryMode');
+    }
+    // 離線 --snapshots 與即時 --limit 不可混用，避免使用者誤以為只審計了前 N 筆。
+    if (result.snapshots !== undefined && result.limit !== undefined) {
+      throw new InputError('auditHistoryMode');
+    }
+    return result;
+  }
 
   if (result.command === 'review-post') {
     if (result.config || !result.input || !result.repo || result.snapshot || result.number || result.publish || result.release || result.expectedHead) {
@@ -204,6 +240,35 @@ export function main(argv: string[], run: Runner = runGh, write: (line: string) 
         write(`${safeTerminal(result.repository)} #${result.prNumber} ${text('roundLabel', locale)}=${result.round} ${text('decisionLabel', locale)}=${result.decision.action}`);
       }
       return result.failedThreads.length > 0 ? 1 : 0;
+    }
+
+    if (args.command === 'audit-history') {
+      const policy = args.config ? parsePolicy(jsonFile(args.config)) : null;
+      const snapshots = args.snapshots
+        ? parseHistoryBundle(jsonFile(args.snapshots))
+        : collectMergedHistory(run, args.repo, { limit: args.limit, policy });
+      const report = auditHistory(snapshots, policy);
+      if (args.json) {
+        write(JSON.stringify({ schemaVersion: 1, ...report }));
+      } else {
+        const modeLabel = text(report.mode === 'policy' ? 'historyModePolicy' : 'historyModeBaseline', locale);
+        write(`${safeTerminal(report.repository ?? args.repo)} (${modeLabel})`);
+        write(
+          `${text('historySummary', locale)}: ${report.summary.totalMerged} ${text('historyTotal', locale)}, `
+          + `${report.summary.cleanMerged} ${text('historyClean', locale)}, `
+          + `${report.summary.riskyMerged} ${text('historyRisky', locale)}, `
+          + `${report.summary.unpinnedCheckPrs} ${text('historyUnpinned', locale)}`,
+        );
+        write(text(report.summary.riskyMerged === 0 ? 'historyAllClean' : 'historyGapsFound', locale));
+        for (const pr of report.pullRequests) {
+          if (pr.clean) continue;
+          const details = pr.findings
+            .map((f) => `${text(f.code, locale)}${f.detail ? ` (${safeTerminal(f.detail)})` : ''}`)
+            .join('; ');
+          write(`#${pr.number} ${pr.head.slice(0, 10)} @${safeTerminal(pr.baseBranch)}: ${details}`);
+        }
+      }
+      return report.summary.riskyMerged === 0 ? 0 : 1;
     }
 
     const hasThreadMutation = args.resolveIds.length > 0 || args.replyIds.length > 0 || args.reply !== undefined || args.bodyFile !== undefined;

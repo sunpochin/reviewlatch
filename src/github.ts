@@ -5,7 +5,8 @@
 import { spawnSync } from 'node:child_process';
 import { array, boolean, InputError, integer, object, parseIsoInstant, parseSnapshot, repository, sha, type Snapshot } from './model.ts';
 import { completedCodexSummary, isCodexSummary, reviewedCommit, sameRevision } from './gate.ts';
-import type { Policy } from './policy.ts';
+import { DEFAULT_HISTORY_LIMIT, MAX_HISTORY_LIMIT } from './history.ts';
+import { parsePolicy, type Policy } from './policy.ts';
 
 export type Runner = (args: string[]) => unknown;
 export class OperationError extends Error {
@@ -218,7 +219,13 @@ function truncateCodePoints(value: string, maxUtf16Len: number): string {
   }
   return result;
 }
-export function collectSnapshot(run: Runner, repo: string, number: number, policy: Policy): Snapshot {
+function collectSnapshotInternal(
+  run: Runner,
+  repo: string,
+  number: number,
+  policy: Policy | null,
+  options: { includeDependents: boolean },
+): Snapshot {
   const first = readRevision(run, repo, number);
   const head = sha(first.headRefOid, 'headRefOid');
   const firstCrossRepo = boolean(first.isCrossRepository, 'isCrossRepository');
@@ -227,7 +234,7 @@ export function collectSnapshot(run: Runner, repo: string, number: number, polic
     .filter((r) => r.state !== 'PENDING')
     .map((r) => ({ login: object(r.user, 'review.user').login, state: r.state,
       commit: r.commit_id, body: r.body ?? '', at: r.submitted_at }));
-  if (policy.review.kind === 'codex') {
+  if (policy !== null && policy.review.kind === 'codex') {
     const resolved = new Map<string, string>();
     for (const comment of restPages(run, `${endpoint}/issues/${number}/comments?per_page=100`)) {
       const login = object(comment.user, 'comment.user').login;
@@ -286,8 +293,9 @@ export function collectSnapshot(run: Runner, repo: string, number: number, polic
     if (c.head_sha !== undefined && c.head_sha !== head) throw new OperationError('github');
   }
   const statuses = restPages(run, `${endpoint}/commits/${head}/statuses?per_page=100`);
+  // 已合併的歷史 PR 無法也不應以「當下仍開啟的下游 PR」回推合併當時的疊接狀態，略過此查詢可避免誤判並節省 API 配額。
   // fork 的同名分支不是本 repo 的分支，不能把 main 上所有 PR（甚至自己）誤認為下游。
-  const children = firstCrossRepo ? [] :
+  const children = (!options.includeDependents || firstCrossRepo) ? [] :
     restPages(run, `${endpoint}/pulls?state=open&base=${encodeURIComponent(String(first.headRefName))}&per_page=100`).filter((c) => c.number !== number);
   for (const child of children) {
     if (child.base !== undefined && object(child.base, 'dependent.base').ref !== first.headRefName) {
@@ -326,6 +334,106 @@ export function collectSnapshot(run: Runner, repo: string, number: number, polic
     || last.isDraft !== snapshot.draft
   ) throw new OperationError('changed');
   return snapshot;
+}
+
+export function collectSnapshot(run: Runner, repo: string, number: number, policy: Policy): Snapshot {
+  return collectSnapshotInternal(run, repo, number, policy, { includeDependents: true });
+}
+
+const MERGED_PRS_PAGE_SIZE = 100;
+const MAX_MERGED_PR_PAGES = 20;
+const MERGED_UPDATED_SKEW_MS = 60_000;
+const MERGED_PRS_QUERY = 'query($owner:String!,$name:String!,$pageSize:Int!,$cursor:String){ repository(owner:$owner,name:$name){ nameWithOwner pullRequests(states:[MERGED],first:$pageSize,after:$cursor,orderBy:{field:UPDATED_AT,direction:DESC}){ nodes{ id number mergedAt updatedAt } pageInfo{ hasNextPage endCursor } } } }';
+
+export function collectMergedHistory(
+  run: Runner,
+  repo: string,
+  options: { limit?: number; policy?: Policy | null } = {},
+): Snapshot[] {
+  const targetRepo = repository(repo);
+  const limit = options.limit === undefined ? DEFAULT_HISTORY_LIMIT : integer(options.limit, 'limit', 1);
+  if (limit > MAX_HISTORY_LIMIT) throw new InputError('limit');
+  const policy = options.policy === undefined || options.policy === null ? null : parsePolicy(options.policy);
+
+  const [owner, name] = targetRepo.split('/');
+  let cursor: string | undefined;
+  const seenCursors = new Set<string>();
+  const seenIds = new Set<string>();
+  const seenNumbers = new Set<number>();
+  const candidates: Array<{ number: number; mergedInstant: number }> = [];
+  let completed = false;
+
+  for (let page = 0; page < MAX_MERGED_PR_PAGES; page++) {
+    const vars: Record<string, string | number> = { owner: owner!, name: name!, pageSize: MERGED_PRS_PAGE_SIZE };
+    if (cursor) vars.cursor = cursor;
+    const data = gql(run, MERGED_PRS_QUERY, vars);
+    const repoObj = object(data.repository, 'repository');
+    if (!matchesRepoAscii(repoObj.nameWithOwner, targetRepo)) throw new OperationError('github');
+    const prs = object(repoObj.pullRequests, 'pullRequests');
+    const nodes = array(prs.nodes, 'nodes');
+    if (nodes.length > MERGED_PRS_PAGE_SIZE) throw new OperationError('github');
+    const info = object(prs.pageInfo, 'pageInfo');
+    if (nodes.length === 0 && info.hasNextPage === true) throw new OperationError('github');
+
+    let pageLastUpdatedInstant: number | null = null;
+    for (const rawNode of nodes) {
+      const node = object(rawNode, 'node');
+      if (typeof node.id === 'string') {
+        if (seenIds.has(node.id)) throw new OperationError('github');
+        seenIds.add(node.id);
+      }
+      const num = integer(node.number, 'number');
+      if (seenNumbers.has(num)) throw new OperationError('github');
+      seenNumbers.add(num);
+      if (typeof node.mergedAt !== 'string' || typeof node.updatedAt !== 'string') throw new OperationError('github');
+      const mergedInstant = parseIsoInstant(node.mergedAt, { allowSubMsNonZero: true });
+      const updatedInstant = parseIsoInstant(node.updatedAt, { allowSubMsNonZero: true });
+      if (mergedInstant === null || updatedInstant === null) throw new OperationError('github');
+      candidates.push({ number: num, mergedInstant });
+      pageLastUpdatedInstant = updatedInstant;
+    }
+
+    if (info.hasNextPage === false) {
+      completed = true;
+      break;
+    }
+    if (
+      info.hasNextPage !== true
+      || typeof info.endCursor !== 'string'
+      || !info.endCursor.trim()
+      || seenCursors.has(info.endCursor)
+    ) {
+      throw new OperationError('github');
+    }
+
+    if (candidates.length >= limit && pageLastUpdatedInstant !== null) {
+      const sortedTop = [...candidates].sort((a, b) => b.mergedInstant - a.mergedInstant || b.number - a.number);
+      const kthMergedInstant = sortedTop[limit - 1]!.mergedInstant;
+      // GitHub GraphQL 僅支援 UPDATED_AT 排序；合併後任何互動只會推高 updatedAt >= mergedAt，
+      // 因此當頁尾 updatedAt（含 60 秒時鐘誤差寬限）仍早於第 K 大 mergedAt 時，後續頁不可能再出現更新的合併。
+      if (pageLastUpdatedInstant + MERGED_UPDATED_SKEW_MS < kthMergedInstant) {
+        completed = true;
+        break;
+      }
+    }
+
+    cursor = info.endCursor;
+    seenCursors.add(cursor);
+  }
+
+  if (!completed) throw new OperationError('github');
+
+  const selected = [...candidates]
+    .sort((a, b) => b.mergedInstant - a.mergedInstant || b.number - a.number)
+    .slice(0, limit);
+
+  const snapshots: Snapshot[] = [];
+  for (const candidate of selected) {
+    const snap = collectSnapshotInternal(run, targetRepo, candidate.number, policy, { includeDependents: false });
+    if (snap.state !== 'MERGED') throw new OperationError('github');
+    snapshots.push(snap);
+  }
+  return snapshots;
 }
 
 export function publishStatus(run: Runner, snapshot: Pick<Snapshot, 'repository' | 'head' | 'number'>, state: 'pending' | 'success' | 'failure' | 'error', description: string): void {

@@ -1,39 +1,54 @@
-<!-- 檔案用途：公開專案入口與快速開始；所在層：根目錄；主要關聯：README.zh-TW.md、TECHNICAL.md、docs/。 -->
+<!-- 檔案用途：公開專案入口與快速開始；所在層：根目錄；主要關聯：README.zh-TW.md、CONTRIBUTING.md、TECHNICAL.md、docs/。 -->
 # ReviewLatch
 
-**Keep AI-assisted pull requests tied to the revision that was actually reviewed.**
+**The deterministic last-mile latch for cross-model AI coding workflows — plus a 30-second read-only X-ray of your merged PRs.**
 
 [![CI](https://img.shields.io/github/actions/workflow/status/sunpochin/reviewlatch/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/sunpochin/reviewlatch/actions)
-![Bun](https://img.shields.io/badge/bun-%3E%3D1.4.2%20zero%20deps-0ea5e9?style=flat-square)
+![Runtime](https://img.shields.io/badge/node%20%3E%3D18%20%7C%20bun%20%3E%3D1.4.2-zero%20deps-0ea5e9?style=flat-square)
+![Adversarial](https://img.shields.io/badge/adversarial%20benchmark-326%2F326%20pass%20(0%25%20FP)-10b981?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-3b82f6?style=flat-square)
 
-[繁體中文](README.zh-TW.md) · [Configuration](docs/configuration.md) · [Adversarial Benchmark](docs/adversarial-benchmark.md) · [Contributing](CONTRIBUTING.md) · [Security model](docs/security.md)
+[繁體中文](README.zh-TW.md) · [Contributing](CONTRIBUTING.md) · [Configuration](docs/configuration.md) · [Agent workflow](docs/agent-workflow.md) · [Security model](docs/security.md) · [Adversarial report](docs/adversarial-benchmark.md) · [Empirical OSS audit](docs/empirical-oss-audit.md)
+
+## 30-Second Read-Only X-Ray: Audit Your Last 20 Merged PRs
+
+With [GitHub CLI](https://cli.github.com/) authenticated, inspect your repository's last 20 merged pull requests **without modifying anything on GitHub**:
+
+<p align="center">
+  <img src="assets/audit-history-demo.gif" alt="ReviewLatch audit-history 30-second read-only terminal demo" width="100%" />
+</p>
+
+```sh
+# Run from a local clone today with Bun >=1.4.2:
+bun src/cli.ts audit-history --repo OWNER/REPO --limit 20
+
+# Policy-aware audit against your trusted reviewlatch.json rules (recommended when repos use optional conditional workflows):
+bun src/cli.ts audit-history --repo OWNER/REPO --config /trusted/reviewlatch.json --limit 20 --json
+
+# Or zero-install via Node.js >=18 once published to npm:
+# npx reviewlatch audit-history --repo OWNER/REPO --limit 20
+```
+
+Baseline mode (no `--config`) flags unreviewed heads, stale approvals, unresolved threads, and any non-`SUCCESS` check (including `SKIPPED`, `NEUTRAL`, and `PENDING`), while reporting classic commit statuses without a pinned GitHub App ID (`unpinned-checks`).
+
+## Where ReviewLatch Fits
+
+ReviewLatch is **not** a replacement for GitHub Branch Protection or another AI reviewer. It is the **fail-closed deterministic latch** that locks cross-model AI coding output to the exact reviewed commit before merge:
+
+| Layer | Examples | What they solve | What slips past without ReviewLatch |
+| --- | --- | --- | --- |
+| **AI Reviewers** | Gemini Code Assist, OpenAI Codex, Claude Code Review, CodeRabbit | Probabilistic code review and suggestions | Agent pushes a quick commit *after* review; CI turns green and PR merges on a stale review. |
+| **GitHub Rulesets** | Branch Protection, Dismiss stale reviews, Required checks | Server-side branch authority | Cannot audit already-merged history; `COMMENTED` bot summaries (`**Reviewed commit:**`) are not locked to current `HEAD`; no client-side double-read TOCTOU check. |
+| **Enterprise Merge Queues** | Palantir Policy-Bot, Mergify, Aviator, Graphite | Heavy org approval matrices & merge queues | Requires SaaS/self-hosted GitHub Apps and write permissions; overkill for solo devs and small teams running Claude/Codex/Gemini daily. |
+| **ReviewLatch** | `reviewlatch` (zero-dep CLI + Action) | Cross-model deterministic latch + 30s history X-ray | Runs locally or in CI via `gh`, verifies exact `HEAD == reviewed commit`, threads, pinned App IDs, and `--expect-head` double-read lock. |
 
 <p align="center">
   <img src="assets/hero-latch-flow.svg" alt="ReviewLatch delivery gate and last-mile risk overview" width="100%" />
 </p>
 
-ReviewLatch is a small, dependency-free Bun toolkit for the last mile of an AI coding workflow: inspect a PR, verify current review evidence, list unresolved feedback, audit merged history, and deliberately merge the expected commit.
+## Try the Offline Demo in 30 Seconds
 
-It grew out of a working care-management application, where an old review, a green CI badge, and a completed task were too easy to mistake for permission to ship. The reusable part is the delivery discipline; application data and product rules stay outside this repository.
-
-## Audit your own repo's merged PR history in 30 seconds (read-only)
-
-With [GitHub CLI](https://cli.github.com/) authenticated, inspect your last 20 merged pull requests without changing anything on GitHub:
-
-```sh
-# Baseline audit (no config needed): flags unreviewed heads, stale approvals, unresolved threads, and any non-SUCCESS checks (including SKIPPED/NEUTRAL/PENDING)
-bun src/cli.ts audit-history --repo OWNER/REPO --limit 20
-
-# Policy-aware audit against your trusted reviewlatch.json rules (recommended when repos use optional conditional workflows)
-bun src/cli.ts audit-history --repo OWNER/REPO --config /trusted/reviewlatch.json --limit 20 --json
-```
-
-Hardened against a **326-case red-blue adversarial suite** (**326/326 recall, 0% false positives** across pagination, identity spoofing, TOCTOU races, Markdown/Unicode spoofing, severity laundering, thread line-fallback, and policy boundaries) — see the [Adversarial Benchmark & Hardening Report](docs/adversarial-benchmark.md).
-
-## Try the offline demos (zero credentials, zero dependencies)
-
-Requires [Bun](https://bun.sh/) 1.4.2 or newer. No GitHub credentials are needed for the examples.
+No GitHub credentials or network access are required for the synthetic fixtures:
 
 ```sh
 git clone https://github.com/sunpochin/reviewlatch.git
@@ -44,13 +59,13 @@ bun run demo:audit
 bun run test
 ```
 
-The ready example exits `0`; the stale-review and sample history-audit examples exit `1`. Invalid input or API failures exit `2`. Add `--json` for machine-readable output, or `--locale en`, `zh`, or `id` for human-readable output. There are no dependencies to install and no npm package has been published.
+The ready example exits `0`; the stale-review and sample history-audit examples exit `1`. Invalid input or API failures exit `2`. Add `--json` for machine-readable output, or `--locale en`, `zh`, or `id` for English, Traditional Chinese, or Indonesian output.
 
-## What it checks
+## What It Checks
 
 | Condition | Behavior |
 | --- | --- |
-| Reviewed revision | A trusted, non-author reviewer must have reviewed the exact current head. Retargeting invalidates earlier reviews. |
+| Reviewed revision | A trusted, non-author reviewer must have reviewed the exact current head (`approval`, `codex`, or zero-inline-comment `gemini` modes). Retargeting invalidates earlier reviews. |
 | Review feedback | Unresolved threads and outstanding changes-requested reviews block merging. |
 | Required CI | Every configured check must succeed; checks can be pinned to a GitHub App ID. Missing, skipped, neutral, or unknown results block. |
 | Merge readiness | PR must be open, ready for review, on an allowed base, conflict-free, and reported `CLEAN` by GitHub. |
@@ -60,7 +75,19 @@ The ready example exits `0`; the stale-review and sample history-audit examples 
 
 This is an additional guard for cooperating agents and humans, not an access-control boundary. Keep GitHub branch protection and rulesets enabled. See [limitations and the remaining race window](docs/security.md).
 
-## Use it with a real PR
+## Drop Into `CLAUDE.md` / `AGENTS.md` / `.cursorrules`
+
+Copy this snippet into your coding agent instructions so it can never merge on stale reviews or unresolved threads:
+
+```markdown
+Before merging any PR:
+1. Run `reviewlatch status <PR> --repo OWNER/REPO --config /trusted/reviewlatch.json --json`.
+2. Stop immediately if `decision.ready !== true` or `snapshot.threads` contains any entry with `resolved === false` (pass `--release` only when targeting a configured release branch with explicit authorization).
+3. Only with explicit user merge authorization, run:
+   `reviewlatch merge <PR> --repo OWNER/REPO --config /trusted/reviewlatch.json --execute --expect-head <FULL_40_CHAR_SHA>`
+```
+
+## Use It With a Real PR
 
 Install [GitHub CLI](https://cli.github.com/) and authenticate with the appropriate repository permissions. ReviewLatch currently supports **github.com only**.
 
@@ -81,15 +108,17 @@ bun src/cli.ts merge 42 --repo OWNER/REPO --config /trusted/reviewlatch.json \
 
 `gate` checks review freshness and feedback only. It deliberately does not wait for CI or mergeability, so a review status does not depend on itself. `gate --publish` writes a per-PR commit status (`reviewlatch/pr-42`); it never requests another review, resolves a thread, or merges. This changing context is informational, not a single static required check to add to every branch rule.
 
-## GitHub Actions and coding agents
+## Hardened Against 326 Adversarial & Control Cases
+
+ReviewLatch underwent a **4-wave automated red-blue co-evolution benchmark** (`docs/adversarial-benchmark.md`): from **44.2% recall across 31 bypass clusters** in Round 1 (249 cases) and **36.0% recall** in Round 2 (306 cases with chained Unicode invisible/Kelvin-sign login folding, TOCTOU merge races, Markdown code-span spoofing, severity laundering, and `@codex` injection) up to **326/326 passing adversarial and benign control cases (100.0% recall, 0% false positives)** with zero external dependencies.
+
+## GitHub Actions and Multi-Model Agents
 
 Use the [composite action](action.yml) with a trusted checkout and pinned version; a [manual workflow example](examples/review-gate.yml) is included. Publication is opt-in. Do not run PR-supplied code with a write-capable token.
 
-The [agent workflow](docs/agent-workflow.md) includes a portable instruction block: small tracked task → isolated implementation → focused validation → independent review → verified feedback resolution → fresh evidence → authorized merge. It works as an instruction pattern for Claude, Codex, Gemini, or a human; it does not depend on installing a particular skill or plugin.
+The [agent workflow](docs/agent-workflow.md) includes a portable instruction block: small tracked task → isolated implementation → focused validation → independent review → verified feedback resolution → fresh evidence → authorized merge.
 
-For multi-model review orchestration, `review-post` and explicit `threads --resolve / --reply` mutations are built into `src/cli.ts` (dry-run by default; require `--execute` to write), alongside an optional project-agnostic [Antigravity plugin](integrations/antigravity-plugin/README.md).
-
-ReviewLatch stays focused on the PR delivery boundary and does not manage IDE session state. For marathon coding sessions, the optional `handoff-plan` command computes a receipt-backed 5-section handoff draft (`agy-review-state:v1` round preservation + fail-closed `idle` gates) that pairs cleanly with [`antigravity-compaction-guard`](https://github.com/Riho-He/antigravity-compaction-guard) while keeping ReviewLatch vendor-neutral.
+For multi-model review orchestration, `review-post`, explicit `threads --resolve / --reply` (dry-run by default), and `handoff-plan` (`agy-review-state:v1` round preservation + fail-closed `idle` gates pairing with [`antigravity-compaction-guard`](https://github.com/Riho-He/antigravity-compaction-guard)) are built into `src/cli.ts`, alongside an optional project-agnostic [Antigravity plugin](integrations/antigravity-plugin/README.md).
 
 ## Companion Ecosystem (3-Layer Agent Reliability Suite)
 
@@ -101,8 +130,6 @@ ReviewLatch stays focused on the PR delivery boundary and does not manage IDE se
 
 ## Contributing & Status
 
-Want to submit a synthetic bypass probe, add a CLI locale, or build an adapter? Start with [CONTRIBUTING.md](CONTRIBUTING.md) and the `good first issue` / `help wanted` tracker.
+Want to add a **CodeRabbit / Gemini / Claude / Copilot** summary parser, a new CLI locale (`ja`, `ko`, `es`), or try breaking the pure decision core in the **Adversarial Bypass Challenge**? Read [CONTRIBUTING.md](CONTRIBUTING.md) — tests run in under 1 second with zero tokens or dependencies.
 
-Version `0.2.0` adds a [composable pure API](docs/library.md) for integrations that keep their own delivery policy. Tests use synthetic GitHub responses and offline fixtures, including pagination and merge races. A real authenticated merge is not part of the automated test suite. Read [TECHNICAL.md](TECHNICAL.md) before extending the adapter.
-
-MIT © 2026 sunpochin. See [NOTICE.md](NOTICE.md) for provenance and acknowledgments.
+Read [TECHNICAL.md](TECHNICAL.md) before extending the adapter, and [docs/library.md](docs/library.md) for the composable Node/Bun ESM library API. MIT © 2026 sunpochin. See [NOTICE.md](NOTICE.md) for provenance and acknowledgments.

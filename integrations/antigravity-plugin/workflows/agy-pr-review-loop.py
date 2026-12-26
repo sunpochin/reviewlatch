@@ -145,6 +145,11 @@ raw_skip = args.get("skip_implement", False)
 if not isinstance(raw_skip, bool):
     raise ValueError(f"skip_implement must be a boolean, got {raw_skip!r}")
 skip_implement = raw_skip
+raw_trigger_gemini = args.get("trigger_gemini_review", False)
+if not isinstance(raw_trigger_gemini, bool):
+    raise ValueError(f"trigger_gemini_review must be a boolean, got {raw_trigger_gemini!r}")
+# 外部 GitHub /gemini review 預設關閉，僅在使用者明確授權時才由流程觸發並追蹤至零行內意見。
+trigger_gemini_review = raw_trigger_gemini
 raw_cross_vendor = args.get("cross_vendor_review", False)
 if not isinstance(raw_cross_vendor, bool):
     raise ValueError(f"cross_vendor_review must be a boolean, got {raw_cross_vendor!r}")
@@ -177,6 +182,11 @@ if raw_init_prev_url is not None:
     if not is_valid_github_https_url(raw_init_prev_url):
         raise ValueError(f"initial_previous_comment_url must be a valid https://github.com URL, got {raw_init_prev_url!r}")
     initial_previous_comment_url = raw_init_prev_url
+raw_authorize_new_cycle = args.get("authorize_new_cycle", False)
+if not isinstance(raw_authorize_new_cycle, bool):
+    raise ValueError(f"authorize_new_cycle must be a boolean, got {raw_authorize_new_cycle!r}")
+# 唯有使用者在 stop_loss 後明確授權新一輪有界審查循環時才為 True，一般自動續跑必須維持停損。
+authorize_new_cycle = raw_authorize_new_cycle
 
 
 def resolve_resume_plan(
@@ -188,55 +198,70 @@ def resolve_resume_plan(
     observed_stop_reason: str,
     pending_fix_for_head: bool,
     latest_review_comment_url: str,
+    authorize_new_cycle: bool = False,
 ) -> dict:
     """從 PR 上的 agy-review-state:v1 收據還原接續輪次與待修狀態，確保跨 session 交接後不重算 3 輪停損。"""
     if isinstance(observed_completed_rounds, bool) or not isinstance(observed_completed_rounds, int) or observed_completed_rounds < 0:
-        return {"terminal_status": "needs_owner_decision", "run_pending_fix_round": None, "first_review_round": None, "previous_comment_url": None}
-    if not isinstance(pending_fix_for_head, bool) or not isinstance(observed_stop_reason, str) or not isinstance(latest_review_comment_url, str):
-        return {"terminal_status": "needs_owner_decision", "run_pending_fix_round": None, "first_review_round": None, "previous_comment_url": None}
+        return {"terminal_status": "needs_owner_decision", "run_pending_fix_round": None, "first_review_round": None, "previous_comment_url": None, "prior_stop_loss_url": None}
+    if not isinstance(pending_fix_for_head, bool) or not isinstance(observed_stop_reason, str) or not isinstance(latest_review_comment_url, str) or not isinstance(authorize_new_cycle, bool):
+        return {"terminal_status": "needs_owner_decision", "run_pending_fix_round": None, "first_review_round": None, "previous_comment_url": None, "prior_stop_loss_url": None}
 
     stop_reason = observed_stop_reason.strip()
     if stop_reason == "awaiting_delivery_gate":
         # 唯有確認遠端確實存在 >=1 輪有效收據與合法 GitHub 留言 URL，才允許將 awaiting_delivery_gate 判為 clean。
         if observed_completed_rounds < 1 or not is_valid_github_https_url(latest_review_comment_url.strip()):
-            return {"terminal_status": "needs_owner_decision", "run_pending_fix_round": None, "first_review_round": None, "previous_comment_url": None}
-        return {"terminal_status": "clean", "run_pending_fix_round": None, "first_review_round": None, "previous_comment_url": None}
+            return {"terminal_status": "needs_owner_decision", "run_pending_fix_round": None, "first_review_round": None, "previous_comment_url": None, "prior_stop_loss_url": None}
+        return {"terminal_status": "clean", "run_pending_fix_round": None, "first_review_round": None, "previous_comment_url": None, "prior_stop_loss_url": None}
     if stop_reason == "stop_loss":
-        return {"terminal_status": "stop_loss_reached", "run_pending_fix_round": None, "first_review_round": None, "previous_comment_url": None}
+        if not authorize_new_cycle:
+            return {"terminal_status": "stop_loss_reached", "run_pending_fix_round": None, "first_review_round": None, "previous_comment_url": None, "prior_stop_loss_url": None}
+        prior_url = latest_review_comment_url.strip()
+        # 使用者授權重開新循環時，仍須驗明上一輪 stop_loss 收據與合法 URL 才可保留追溯證據，缺漏即 fail closed。
+        if observed_completed_rounds < 1 or not is_valid_github_https_url(prior_url):
+            return {"terminal_status": "needs_owner_decision", "run_pending_fix_round": None, "first_review_round": None, "previous_comment_url": None, "prior_stop_loss_url": None}
+        return {
+            "terminal_status": None,
+            "run_pending_fix_round": 1 if pending_fix_for_head else None,
+            "first_review_round": 1,
+            "previous_comment_url": prior_url,
+            "prior_stop_loss_url": prior_url,
+        }
     if stop_reason:
-        return {"terminal_status": "needs_owner_decision", "run_pending_fix_round": None, "first_review_round": None, "previous_comment_url": None}
+        return {"terminal_status": "needs_owner_decision", "run_pending_fix_round": None, "first_review_round": None, "previous_comment_url": None, "prior_stop_loss_url": None}
 
     raw_latest = latest_review_comment_url.strip()
     if raw_latest:
         if not is_valid_github_https_url(raw_latest):
-            return {"terminal_status": "needs_owner_decision", "run_pending_fix_round": None, "first_review_round": None, "previous_comment_url": None}
+            return {"terminal_status": "needs_owner_decision", "run_pending_fix_round": None, "first_review_round": None, "previous_comment_url": None, "prior_stop_loss_url": None}
         prev_url: str | None = raw_latest
     else:
         prev_url = initial_previous_comment_url
 
     if pending_fix_for_head:
         if observed_completed_rounds < 1 or not prev_url:
-            return {"terminal_status": "needs_owner_decision", "run_pending_fix_round": None, "first_review_round": None, "previous_comment_url": None}
+            return {"terminal_status": "needs_owner_decision", "run_pending_fix_round": None, "first_review_round": None, "previous_comment_url": None, "prior_stop_loss_url": None}
         first_review_round = max(start_round, observed_completed_rounds + 1)
         if observed_completed_rounds >= max_rounds or first_review_round > max_rounds:
-            return {"terminal_status": "stop_loss_reached", "run_pending_fix_round": None, "first_review_round": None, "previous_comment_url": prev_url}
+            return {"terminal_status": "stop_loss_reached", "run_pending_fix_round": None, "first_review_round": None, "previous_comment_url": prev_url, "prior_stop_loss_url": None}
         return {
             "terminal_status": None,
             "run_pending_fix_round": observed_completed_rounds,
             "first_review_round": first_review_round,
             "previous_comment_url": prev_url,
+            "prior_stop_loss_url": None,
         }
 
     first_review_round = max(start_round, observed_completed_rounds + 1)
     if first_review_round > max_rounds:
-        return {"terminal_status": "stop_loss_reached", "run_pending_fix_round": None, "first_review_round": None, "previous_comment_url": prev_url}
+        return {"terminal_status": "stop_loss_reached", "run_pending_fix_round": None, "first_review_round": None, "previous_comment_url": prev_url, "prior_stop_loss_url": None}
     if first_review_round >= 2 and not prev_url:
-        return {"terminal_status": "needs_owner_decision", "run_pending_fix_round": None, "first_review_round": None, "previous_comment_url": None}
+        return {"terminal_status": "needs_owner_decision", "run_pending_fix_round": None, "first_review_round": None, "previous_comment_url": None, "prior_stop_loss_url": None}
     return {
         "terminal_status": None,
         "run_pending_fix_round": None,
         "first_review_round": first_review_round,
         "previous_comment_url": prev_url if first_review_round >= 2 else None,
+        "prior_stop_loss_url": None,
     }
 
 
@@ -259,9 +284,15 @@ def build_review_prompt(
     cross_vendor_review: bool,
     effective_vendor_order: list[str],
     fixer_vendor: str,
+    prior_stop_loss_url: str | None = None,
 ) -> str:
     """組合獨立審查 subagent 提示詞；確保跨廠商複審與 fail-closed 規則皆在 payload 寫入與 finish 之前執行。"""
     prev_line = f'  "previousCommentUrl": {json.dumps(previous_comment_url)},' if previous_comment_url else ""
+    prior_stop_loss_note = (
+        f'\n   - Include prior stop-loss cycle receipt URL `{prior_stop_loss_url}` in `ReviewRoundPayload.limitations`.'
+        if prior_stop_loss_url
+        else ""
+    )
     q_payload = shlex.quote(payload_path)
     cross_vendor_block = ""
     if cross_vendor_review:
@@ -306,10 +337,29 @@ You have NO prior implementation context. Act as an adversarial read-only review
 2. Verify `git -C {q_wt} rev-parse HEAD` equals `{head_sha}`.
 3. Inspect `git -C {q_wt} diff {merge_base_sha}..{head_sha}` and changed files completely.{cross_vendor_block}
 {classify_step_num}. Classify findings strictly as P0/P1/impactClass (blocking) vs non-impact P2/P3 (non-blocking).
-{no_mention_step_num}. Never include "@codex" anywhere in any field.
-{post_step_num}. {post_action_prefix} payload JSON to `{payload_path}` matching ReviewRoundPayload schema (`prNumber={active_pr}`, `round={round_idx}`, `maxRounds={max_rounds}`, `baseRef={json.dumps(base_ref)}`, `reviewerContext="workflow-agent"`, {prev_line} `highRiskNotice={json.dumps(high_risk)}`) and post via:
+{no_mention_step_num}. Never include "@codex" mentions or "/gemini" bot commands anywhere in any field.
+{post_step_num}. {post_action_prefix} payload JSON to `{payload_path}` matching ReviewRoundPayload schema (`prNumber={active_pr}`, `round={round_idx}`, `maxRounds={max_rounds}`, `baseRef={json.dumps(base_ref)}`, `reviewerContext="workflow-agent"`, {prev_line} `highRiskNotice={json.dumps(high_risk)}`) and post via:{prior_stop_loss_note}
    `cd {q_wt} && bun --no-env-file {q_cli} review-post --input {q_payload} --repo {q_repo} --execute --json`
    Do NOT modify repo files, resolve threads, or merge. Return REVIEW_SCHEMA JSON via finish."""
+
+
+def build_gemini_assist_prompt(
+    *,
+    active_pr: int,
+    q_repo: str,
+    q_wt: str,
+    q_cfg: str,
+    q_cli: str,
+    head_sha: str,
+    round_idx: int,
+    max_rounds: int,
+) -> str:
+    """組合選配之 gemini-code-assist[bot] 審查檢核提示詞，嚴格要求當前 HEAD 零行內留言與零未解討論串才算過關。"""
+    return f"""Inspect or trigger `gemini-code-assist[bot]` review (Round {round_idx}/{max_rounds}) for PR #{active_pr} ({q_repo}) at exact head `{head_sha}` in {q_wt}.
+1. Check `gh api repos/{q_repo}/pulls/{active_pr}/reviews --paginate` and `gh api repos/{q_repo}/pulls/{active_pr}/comments --paginate` for `gemini-code-assist[bot]` on `{head_sha}`.
+2. If no completed `## Code Review` by `gemini-code-assist[bot]` exists on `{head_sha}`, post `/gemini review` ONCE via `gh pr comment {active_pr} --repo {q_repo} --body "/gemini review"` and wait until the bot posts its review for `{head_sha}` (never use shell `sleep`; report `review_found=False` if unavailable or quota-limited).
+3. Count inline comments linked to that review (`pull_request_review_id`) and run `cd {q_wt} && bun --no-env-file {q_cli} threads {active_pr} --repo {q_repo} --config {q_cfg} --json` to get `unresolved_thread_count`.
+4. Return GEMINI_ASSIST_SCHEMA JSON via finish. Zero new inline comments (`inline_comment_count == 0`, `unresolved_thread_count == 0`, `review_found == True`, and no quota/error body) is required to pass; otherwise list blocking inline findings (`security-critical`, `critical`, `high`, or impact-class `medium`) in `notes`. Do NOT edit files, push, resolve threads, or merge."""
 
 
 PREPARE_SCHEMA = {
@@ -390,6 +440,26 @@ DELIVERY_SCHEMA = {
     },
 }
 
+GEMINI_ASSIST_SCHEMA = {
+    "type": "object",
+    "required": [
+        "reviewed_head_sha",
+        "review_found",
+        "inline_comment_count",
+        "unresolved_thread_count",
+        "quota_or_error",
+        "notes",
+    ],
+    "properties": {
+        "reviewed_head_sha": {"type": "string"},
+        "review_found": {"type": "boolean"},
+        "inline_comment_count": {"type": "integer", "minimum": 0},
+        "unresolved_thread_count": {"type": "integer", "minimum": 0},
+        "quota_or_error": {"type": "boolean"},
+        "notes": {"type": "string"},
+    },
+}
+
 
 async def run_loop(scope):
     q_wt = shlex.quote(worktree_path)
@@ -449,10 +519,12 @@ async def run_loop(scope):
         observed_stop_reason=prep["observed_stop_reason"],
         pending_fix_for_head=prep["pending_fix_for_head"],
         latest_review_comment_url=prep["latest_review_comment_url"],
+        authorize_new_cycle=authorize_new_cycle,
     )
 
     final_status = resume["terminal_status"] or "unknown"
     previous_comment_url = resume["previous_comment_url"]
+    prior_stop_loss_url = resume["prior_stop_loss_url"]
     rounds_completed = prep["observed_completed_rounds"]
 
     if resume["terminal_status"] is None:
@@ -464,7 +536,7 @@ async def run_loop(scope):
             pending_fix_round = resume["run_pending_fix_round"]
             if pending_fix_round is not None:
                 phase(f"Round {pending_fix_round}: Resume Pending Auto-Fix")
-                fixer_model = escalated_fixer_model if pending_fix_round >= 2 else implementer_model
+                fixer_model = escalated_fixer_model if (pending_fix_round >= 2 or prior_stop_loss_url is not None) else implementer_model
                 pending_fix_prompt = f"""Verify and fix blocking review findings on PR #{active_pr} ({q_repo}) in {q_wt}.
 1. Read unresolved threads: `cd {q_wt} && bun --no-env-file {q_cli} threads {active_pr} --repo {q_repo} --config {q_cfg} --json`
 2. Validate each finding against code and tests. Fix verified blockers, run repository checks, commit, and push ONCE.
@@ -492,7 +564,7 @@ async def run_loop(scope):
                     proceed_to_review = False
                 else:
                     head_sha = new_sha
-                    rounds_completed = pending_fix_round
+                    rounds_completed = 0 if prior_stop_loss_url is not None else pending_fix_round
 
             if proceed_to_review:
                 for round_idx in range(resume["first_review_round"], max_rounds + 1):
@@ -516,6 +588,7 @@ async def run_loop(scope):
                         cross_vendor_review=cross_vendor_review,
                         effective_vendor_order=effective_vendor_order,
                         fixer_vendor=fixer_vendor,
+                        prior_stop_loss_url=prior_stop_loss_url,
                     )
 
                     rev = await agent(
@@ -554,8 +627,8 @@ async def run_loop(scope):
                     fix_prompt = f"""Verify and fix blocking review findings on PR #{active_pr} ({q_repo}) in {q_wt}.
 1. Read unresolved threads: `cd {q_wt} && bun --no-env-file {q_cli} threads {active_pr} --repo {q_repo} --config {q_cfg} --json`
 2. Validate each finding against code and tests. Fix verified blockers, run repository checks, commit, and push ONCE.
-   (For disputed findings, keep thread unresolved and reply with `--reply-ids <IDS> --body-file <file>`, without `@codex`, and increment `disputed_count`.)
-3. Resolve and reply to verified threads using a temp `--body-file` (no `@codex`):
+   (For disputed findings, keep thread unresolved and reply with `--reply-ids <IDS> --body-file <file>`, without `@codex` or `/gemini` commands, and increment `disputed_count`.)
+3. Resolve and reply to verified threads using a temp `--body-file` (no `@codex` or `/gemini` commands):
    `cd {q_wt} && bun --no-env-file {q_cli} threads {active_pr} --repo {q_repo} --resolve <IDS> --body-file <file> --execute --json`
 4. Do NOT merge. Return JSON via finish."""
 
@@ -581,6 +654,74 @@ async def run_loop(scope):
         finally:
             shutil.rmtree(payload_dir, ignore_errors=True)
 
+    gemini_assist_status = "skipped"
+    gemini_assist_rounds = 0
+    if trigger_gemini_review and final_status == "clean":
+        for g_round in range(1, max_rounds + 1):
+            phase(f"Gemini Code Assist R{g_round}")
+            g_res = await agent(
+                build_gemini_assist_prompt(
+                    active_pr=active_pr,
+                    q_repo=q_repo,
+                    q_wt=q_wt,
+                    q_cfg=q_cfg,
+                    q_cli=q_cli,
+                    head_sha=head_sha,
+                    round_idx=g_round,
+                    max_rounds=max_rounds,
+                ),
+                schema=GEMINI_ASSIST_SCHEMA,
+                role=f"Gemini Assist Inspector R{g_round}",
+                workspace="inherit",
+                model="flash",
+            )
+            gemini_assist_rounds = g_round
+            if (
+                g_res["reviewed_head_sha"].strip() != head_sha
+                or not g_res["review_found"]
+                or g_res["quota_or_error"]
+            ):
+                gemini_assist_status = "needs_owner_decision"
+                final_status = "needs_owner_decision"
+                break
+            if g_res["inline_comment_count"] == 0 and g_res["unresolved_thread_count"] == 0:
+                gemini_assist_status = "clean"
+                break
+            if g_round >= max_rounds:
+                gemini_assist_status = "stop_loss_reached"
+                final_status = "stop_loss_reached"
+                break
+
+            phase(f"Gemini Code Assist Fix R{g_round}")
+            fixer_model = escalated_fixer_model if g_round >= 2 else implementer_model
+            g_fix_prompt = f"""Verify and fix findings raised by `gemini-code-assist[bot]` on PR #{active_pr} ({q_repo}) in {q_wt}.
+1. Read unresolved threads: `cd {q_wt} && bun --no-env-file {q_cli} threads {active_pr} --repo {q_repo} --config {q_cfg} --json` and inspect `gh api repos/{q_repo}/pulls/{active_pr}/comments --paginate`.
+2. Validate each finding against code and tests. Fix verified blockers, run repository checks, commit, and push ONCE.
+   (For disputed findings, keep thread unresolved and reply with `--reply-ids <IDS> --body-file <file>`, without `@codex` or `/gemini` commands, and increment `disputed_count`.)
+3. Resolve and reply to verified threads using a temp `--body-file` (no `@codex` or `/gemini` commands):
+   `cd {q_wt} && bun --no-env-file {q_cli} threads {active_pr} --repo {q_repo} --resolve <IDS> --body-file <file> --execute --json`
+4. Do NOT trigger `/gemini review` or merge here; return JSON via finish."""
+            g_fix = await agent(
+                g_fix_prompt,
+                schema=FIX_SCHEMA,
+                role=f"Gemini Assist Fixer R{g_round}",
+                workspace="inherit",
+                model=fixer_model,
+            )
+            new_sha = g_fix["new_head_sha"].strip()
+            if (
+                not SHA_RE.match(new_sha)
+                or new_sha == head_sha
+                or new_sha == merge_base_sha
+                or g_fix["disputed_count"] > 0
+                or not isinstance(g_fix["tests_passed"], bool)
+                or not g_fix["tests_passed"]
+            ):
+                gemini_assist_status = "needs_owner_decision"
+                final_status = "needs_owner_decision"
+                break
+            head_sha = new_sha
+
     phase("Check Delivery Readiness")
     delivery = await agent(
         f"""Inspect delivery readiness for PR #{active_pr} ({q_repo}) at head `{head_sha}` in {q_wt}.
@@ -600,6 +741,8 @@ Do NOT merge unless repository rules and user authorization allow it. Return JSO
         "head_sha": head_sha,
         "final_status": final_status,
         "rounds_completed": rounds_completed,
+        "gemini_assist_status": gemini_assist_status,
+        "gemini_assist_rounds": gemini_assist_rounds,
         "delivery": delivery,
     }
 

@@ -4,6 +4,7 @@
 */
 export type Review = {
   login: string; state: string; commit: string; body: string; at: string;
+  inlineCommentCount?: number;
 };
 export type Check = { name: string; state: string; appId: number | null };
 export type Thread = { id: string; resolved: boolean; path: string };
@@ -16,7 +17,13 @@ export type Snapshot = {
 };
 
 export class InputError extends Error {
-  constructor(public field: string) { super(field); this.name = 'InputError'; }
+  // 改用顯式欄位宣告而非 parameter property，確保 Node.js >= 22.6 strip-types 模式可直接執行 src/cli.ts。
+  public field: string;
+  constructor(field: string) {
+    super(field);
+    this.name = 'InputError';
+    this.field = field;
+  }
 }
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -72,6 +79,7 @@ export function boolean(value: unknown, field: string): boolean {
   if (typeof value !== 'boolean') throw new InputError(field);
   return value;
 }
+export const UNKNOWN_COMMIT_SHA = '0000000000000000000000000000000000000000';
 export function sha(value: unknown, field: string): string {
   const text = string(value, field);
   if (!/^[a-f0-9]{40}$/.test(text)) throw new InputError(field);
@@ -211,10 +219,15 @@ export function parseSnapshot(value: unknown): Snapshot {
     }),
     reviews: array(v.reviews, 'reviews').map((item) => {
       const r = object(item, 'review');
-      assertOwnKeys(r, ['login', 'state', 'commit', 'body', 'at'], 'review.keys');
+      assertOwnKeys(r, ['login', 'state', 'commit', 'body', 'at', 'inlineCommentCount'], 'review.keys');
       if (typeof r.body !== 'string') throw new InputError('review.body');
-      return { login: nonBlankString(r.login, 'review.login'), state: nonBlankString(r.state, 'review.state'),
+      const parsed: Review = { login: nonBlankString(r.login, 'review.login'), state: nonBlankString(r.state, 'review.state'),
         commit: sha(r.commit, 'review.commit'), body: r.body, at: time(r.at, 'review.at') };
+      // 僅在明確提供時保留 inlineCommentCount，維持既有無該欄位快照與結構相等測試的相容性。
+      if (r.inlineCommentCount !== undefined) {
+        parsed.inlineCommentCount = integer(r.inlineCommentCount, 'review.inlineCommentCount', 0);
+      }
+      return parsed;
     }),
     threads: array(v.threads, 'threads').map((item) => {
       const t = object(item, 'thread');

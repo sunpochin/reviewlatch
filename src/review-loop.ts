@@ -135,18 +135,21 @@ export const MAX_AGY_REVIEW_ROUNDS = 3;
 
 // 禁止在獨立審查留言中提及外部 bot 觸發字樣，避免意外消耗額外額度。
 export const CODEX_MENTION_PATTERN = /@codex\b/i;
+export const GEMINI_COMMAND_PATTERN = /(?:^|[\s(>])\/gemini(?:\s+(?:review|summary|help)\b|$)/i;
 
 const VALID_SEVERITIES: ReadonlySet<string> = new Set(['P0', 'P1', 'P2', 'P3']);
 const VALID_CONTEXTS: ReadonlySet<string> = new Set(['clean-subagent', 'workflow-agent']);
 const VALID_SIDES: ReadonlySet<string> = new Set(['RIGHT', 'LEFT']);
 const INVISIBLE_FORMAT_RE = /[\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g;
 const NAMED_HTML_ENTITIES: Readonly<Record<string, string>> = {
-  commat: '@', amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ',
+  commat: '@', sol: '/', amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ',
 };
 const CONFUSABLE_MAP: Readonly<Record<string, string>> = {
   '\u0430': 'a', '\u0410': 'a', '\u0441': 'c', '\u0421': 'c', '\u0435': 'e', '\u0415': 'e',
   '\u043e': 'o', '\u041e': 'o', '\u0440': 'p', '\u0420': 'p', '\u0445': 'x', '\u0425': 'x',
   '\u0501': 'd', '\u03bf': 'o', '\u039f': 'o', '\u03b1': 'a', '\u03b5': 'e',
+  '\u0456': 'i', '\u0406': 'i', '\u03b9': 'i', '\u0261': 'g', '\u043c': 'm', '\u041c': 'm',
+  '\u0578': 'n', '\u03bd': 'n',
 };
 const MAX_FIELD_CHARS = 65_536;
 
@@ -187,6 +190,22 @@ export function assertNoCodexMention(text: string, fieldName: string): void {
   }
 }
 
+export function assertNoGeminiCommand(text: string, fieldName: string): void {
+  if (typeof text !== 'string') throw new InputError(fieldName);
+  // 防止在留言／審查意見誤送 /gemini review 等 bot 斜線指令，同時放行 .gemini/、google-gemini/gemini-cli 與 /gemini/foo.ts 等路徑。
+  const withoutComments = normalizeCandidateForCodexCheck(text.replace(/<!--[\s\S]*?(?:-->|$)/g, ''));
+  const withCommentBodies = normalizeCandidateForCodexCheck(text.replace(/<!--|-->/g, ''));
+  const lineStartGeminiRe = /(?:^|\n)[ \t]*\/gemini(?:\s|$)/i;
+  if (
+    GEMINI_COMMAND_PATTERN.test(withoutComments)
+    || GEMINI_COMMAND_PATTERN.test(withCommentBodies)
+    || lineStartGeminiRe.test(withoutComments)
+    || lineStartGeminiRe.test(withCommentBodies)
+  ) {
+    throw new InputError(`geminiCommand:${fieldName}`);
+  }
+}
+
 export function isBlockingFinding(finding: ReviewFinding): boolean {
   return finding.severity === 'P0' || finding.severity === 'P1' || finding.impactClass;
 }
@@ -197,6 +216,7 @@ function requireNonEmptyString(value: unknown, fieldName: string): string {
   }
   const trimmed = value.trim();
   assertNoCodexMention(trimmed, fieldName);
+  assertNoGeminiCommand(trimmed, fieldName);
   return trimmed;
 }
 
@@ -294,6 +314,7 @@ function validateGithubHttpsUrl(raw: unknown, fieldName: string): string {
   let decoded = urlText;
   try { decoded = decodeURIComponent(urlText); } catch { throw new InputError(fieldName); }
   assertNoCodexMention(decoded, fieldName);
+  assertNoGeminiCommand(decoded, fieldName);
   let parsedUrl: URL;
   try {
     parsedUrl = new URL(urlText);
@@ -584,6 +605,7 @@ export function formatPrSummaryComment(payload: ReviewRoundPayload): string {
 
   const output = lines.join('\n');
   assertNoCodexMention(output, 'summaryComment');
+  assertNoGeminiCommand(output, 'summaryComment');
   return output;
 }
 
@@ -605,6 +627,7 @@ export function formatInlineThreadBody(
   ];
   const output = lines.join('\n');
   assertNoCodexMention(output, 'inlineThreadBody');
+  assertNoGeminiCommand(output, 'inlineThreadBody');
   return output;
 }
 
@@ -722,9 +745,20 @@ function activeReceiptLines(body: string): string[] | null {
   if (normalized.includes('\r')) return null;
   const lines = normalized.split('\n');
   const active: string[] = [];
+  let paragraph: string[] = [];
   let fenceChar: '`' | '~' | null = null;
   let fenceLen = 0;
   let inNonReceiptHtmlComment = false;
+
+  const flushParagraph = () => {
+    if (paragraph.length === 0) return;
+    // 在同一段落內跨行清除成對 inline code span，避免多行反引號範例（如 `\n<!-- agy-review-state:v1 ... -->\n`）被誤認為有效收據，同時不在空行或區塊邊界跨段配對。
+    const stripped = replaceInlineCodeSpans(paragraph.join('\n')).split('\n');
+    for (const line of stripped) {
+      if (line.trim() !== '') active.push(line);
+    }
+    paragraph = [];
+  };
 
   for (const line of lines) {
     if (fenceChar !== null) {
@@ -744,21 +778,33 @@ function activeReceiptLines(body: string): string[] | null {
       const marker = openMatch[1]!;
       const rest = openMatch[2]!;
       if (!(marker[0] === '`' && rest.includes('`'))) {
+        flushParagraph();
         fenceChar = marker[0] as '`' | '~';
         fenceLen = marker.length;
         continue;
       }
     }
     // 排除 blockquote 與縮排程式碼區塊，避免引用他人收據或貼範例時誤判成真實審查收據。
-    if (/^(?: {4}|\t)/.test(line) || line.trimStart().startsWith('>')) continue;
-    // 略過非收據的單行或多行 HTML 註解（但保留含 agy-review-state: 的 HTML 註解行交由 parser 嚴格驗證／攔截異常格式）。
-    const trimmed = line.trimStart();
-    if (trimmed.startsWith('<!--') && !isReceiptCandidateLine(line)) {
-      if (!line.includes('-->')) inNonReceiptHtmlComment = true;
+    if (/^(?: {4}|\t)/.test(line) || line.trimStart().startsWith('>')) {
+      flushParagraph();
       continue;
     }
-    active.push(line);
+    // 略過非收據的單行或多行 HTML 註解（但保留含 agy-review-state: 的 HTML 註解行交由 parser 嚴格驗證／攔截異常格式）。
+    const trimmed = line.trimStart();
+    if (trimmed.startsWith('<!--') && !RECEIPT_CANDIDATE_RE.test(line.replace(INVISIBLE_FORMAT_RE, ''))) {
+      if (!line.includes('-->')) {
+        flushParagraph();
+        inNonReceiptHtmlComment = true;
+      }
+      continue;
+    }
+    if (trimmed === '') {
+      flushParagraph();
+      continue;
+    }
+    paragraph.push(line);
   }
+  flushParagraph();
   return active;
 }
 

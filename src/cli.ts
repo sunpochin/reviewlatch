@@ -2,8 +2,9 @@
 /*
 檔案用途：可獨立安裝的命令列入口；所在層：CLI；主要關聯：policy、github、delivery、history、review-loop、review-post、threads-write、i18n。
 */
-import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { evaluate } from './gate.ts';
 import {
   collectMergedHistory,
@@ -488,4 +489,17 @@ export function main(argv: string[], run: Runner = runGh, write: (line: string) 
     return 2;
   }
 }
-if (import.meta.main) process.exitCode = main(process.argv.slice(2));
+function isDirectEntrypoint(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    const currentFile = realpathSync(fileURLToPath(import.meta.url));
+    // 不寫 import.meta.main（bun build --target=node --format=esm 會轉成 __require.main 引發 ReferenceError），
+    // 且排除 .mjs 打包檔，避免 src/bin.ts 打包進 dist/cli.mjs 時 cli.ts 頂層守衛與 bin.ts 各執行一次 main()。
+    if (currentFile.endsWith('.mjs')) return false;
+    return realpathSync(entry) === currentFile;
+  } catch {
+    return false;
+  }
+}
+if (isDirectEntrypoint()) process.exitCode = main(process.argv.slice(2));

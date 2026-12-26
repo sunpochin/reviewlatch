@@ -1,0 +1,9 @@
+# 檔案用途：Issue 表單設定與貢獻導流連結；所在層：GitHub 模板；主要關聯：CONTRIBUTING.md、docs/security.md。
+blank_issues_enabled: true
+contact_links:
+  - name: Contributor Quick Start (15-min setup, zero token)
+    url: https://github.com/sunpochin/reviewlatch/blob/main/CONTRIBUTING.md
+    about: Architecture layers, local test commands, and good first contribution tracks.
+  - name: Security Boundaries & Limitations
+    url: https://github.com/sunpochin/reviewlatch/blob/main/docs/security.md
+    about: Read the threat model before reporting a vulnerability or bypass.

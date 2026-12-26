@@ -1,7 +1,10 @@
 /* 檔案用途：驗證分頁、來源與競態；所在層：adapter 測試；主要關聯：github.ts。 */
 import { expect, test } from 'bun:test';
+import { evaluate } from '../../src/gate.ts';
 import { collectSnapshot, isInvalidLineRejection, publishStatus, type Runner } from '../../src/github.ts';
-import { object } from '../../src/model.ts';
+import { auditHistory } from '../../src/history.ts';
+import { parsePolicy } from '../../src/policy.ts';
+import { object, UNKNOWN_COMMIT_SHA } from '../../src/model.ts';
 import { HEAD, fakeGitHub, policy, snapshot } from '../fixtures.ts';
 
 test('collects a complete API snapshot', () => {
@@ -108,4 +111,154 @@ test('isInvalidLineRejection accepts HTTP 422 line/diff_hunk errors and rejects 
   expect(isInvalidLineRejection('gh: Unprocessable Entity (HTTP 422)\ndiff_hunk mismatch')).toBe(true);
   expect(isInvalidLineRejection('gh: Bad Gateway (HTTP 502) request 422 bytes on command line')).toBe(false);
   expect(isInvalidLineRejection('gh: Unprocessable Entity (HTTP 422)\n{"errors":[{"field":"body"}]}')).toBe(false);
+});
+test('null review commit_id fails closed across APPROVED, CHANGES_REQUESTED, and DISMISSED while rejecting empty string or zero head', () => {
+  // 1. commit_id: null 的 APPROVED 不可視為覆蓋 head，在 baseline 歷史審計中記為 staleReview。
+  const approvedNull = snapshot();
+  approvedNull.state = 'MERGED';
+  const runApprovedNull: Runner = (args) => {
+    if (args[0]?.includes('/reviews?')) {
+      return [[{ user: { login: 'reviewer' }, state: 'APPROVED', commit_id: null, body: '', submitted_at: '2026-01-01T00:00:00Z' }]];
+    }
+    return fakeGitHub(approvedNull).run(args);
+  };
+  const snapApproved = collectSnapshot(runApprovedNull, 'example/project', 7, policy());
+  expect(snapApproved.reviews[0]?.commit).toBe(UNKNOWN_COMMIT_SHA);
+  expect(evaluate(snapApproved, policy()).reasons.map((r) => r.code)).toContain('reviewMissing');
+  expect(auditHistory([snapApproved]).pullRequests[0]?.findings.some((f) => f.code === 'staleReview')).toBe(true);
+
+  // 2. commit_id: null 的 CHANGES_REQUESTED 必須繼續阻擋合併，不可因 force-push 回收舊 commit 而被靜默解除。
+  const runBlockedNull: Runner = (args) => {
+    if (args[0]?.includes('/reviews?')) {
+      return [[
+        { user: { login: 'reviewer' }, state: 'APPROVED', commit_id: HEAD, body: '', submitted_at: '2026-01-01T00:00:00Z' },
+        { user: { login: 'reviewer' }, state: 'CHANGES_REQUESTED', commit_id: null, body: 'fix', submitted_at: '2026-01-01T00:01:00Z' },
+      ]];
+    }
+    return fakeGitHub().run(args);
+  };
+  const snapBlocked = collectSnapshot(runBlockedNull, 'example/project', 7, policy());
+  expect(evaluate(snapBlocked, policy()).reasons.map((r) => r.code)).toContain('changesRequested');
+
+  // 3. commit_id: null 的 DISMISSED 必須繼續撤銷先前 APPROVED。
+  const runDismissedNull: Runner = (args) => {
+    if (args[0]?.includes('/reviews?')) {
+      return [[
+        { user: { login: 'reviewer' }, state: 'APPROVED', commit_id: HEAD, body: '', submitted_at: '2026-01-01T00:00:00Z' },
+        { user: { login: 'reviewer' }, state: 'DISMISSED', commit_id: null, body: '', submitted_at: '2026-01-01T00:01:00Z' },
+      ]];
+    }
+    return fakeGitHub().run(args);
+  };
+  expect(evaluate(collectSnapshot(runDismissedNull, 'example/project', 7, policy()), policy()).reasons.map((r) => r.code)).toContain('reviewMissing');
+
+  // 4. codex 模式下，commit_id: null 配上偽造 0000000 標記不可誤判為 staleReview（應維持 unreviewedHead）。
+  const codexSnap = snapshot();
+  codexSnap.state = 'MERGED';
+  codexSnap.reviews = [{
+    login: 'chatgpt-codex-connector[bot]',
+    state: 'COMMENTED',
+    commit: UNKNOWN_COMMIT_SHA,
+    body: '**Reviewed commit:** `0000000`',
+    at: '2026-01-01T00:00:00Z',
+  }];
+  const codexPolicy = policy();
+  codexPolicy.review = { kind: 'codex', logins: ['chatgpt-codex-connector[bot]'], minimum: 1 };
+  expect(auditHistory([codexSnap], codexPolicy).pullRequests[0]?.findings.some((f) => f.code === 'unreviewedHead')).toBe(true);
+
+  // 5. 空字串 commit_id 或全零 headRefOid 仍必須拒絕。
+  const runEmptyCommit: Runner = (args) => {
+    if (args[0]?.includes('/reviews?')) {
+      return [[{ user: { login: 'reviewer' }, state: 'APPROVED', commit_id: '', body: '', submitted_at: '2026-01-01T00:00:00Z' }]];
+    }
+    return fakeGitHub().run(args);
+  };
+  expect(() => collectSnapshot(runEmptyCommit, 'example/project', 7, policy())).toThrow();
+
+  const zeroHead = snapshot();
+  zeroHead.head = UNKNOWN_COMMIT_SHA;
+  expect(() => collectSnapshot(fakeGitHub(zeroHead).run, 'example/project', 7, policy())).toThrow();
+});
+test('gemini mode fetches PR review comments and populates inlineCommentCount per review id', () => {
+  const s = snapshot();
+  const p = { ...policy(), review: { kind: 'gemini' as const, logins: ['gemini-code-assist[bot]'], minimum: 1 } };
+  s.reviews = [
+    { login: 'gemini-code-assist[bot]', state: 'COMMENTED', commit: HEAD, body: '## Code Review\n\nFound an issue.', at: '2026-01-02T00:00:00.000Z' },
+    { login: 'gemini-code-assist[bot]', state: 'COMMENTED', commit: HEAD, body: '## Code Review\n\nNo feedback.', at: '2026-01-02T00:05:00.000Z' },
+  ];
+  const fake = fakeGitHub(s, {
+    reviewComments: [
+      { id: 101, pull_request_review_id: 1, user: { login: 'gemini-code-assist[bot]' } },
+      { id: 102, pull_request_review_id: 1, user: { login: 'gemini-code-assist[bot]' } },
+    ],
+  });
+  const collected = collectSnapshot(fake.run, 'example/project', 7, p);
+  expect(fake.calls.some((a) => a[0]!.includes('/pulls/7/comments?'))).toBe(true);
+  expect(collected.reviews[0]!.inlineCommentCount).toBe(2);
+  expect(collected.reviews[1]!.inlineCommentCount).toBe(0);
+
+  // 非 gemini 模式不應額外請求 /pulls/7/comments?。
+  const approvalFake = fakeGitHub(snapshot());
+  collectSnapshot(approvalFake.run, 'example/project', 7, policy());
+  expect(approvalFake.calls.some((a) => a[0]!.includes('/pulls/7/comments?'))).toBe(false);
+});
+test('gemini mode fails closed when trusted review id or inline comment review id is missing', () => {
+  const s = snapshot();
+  const p = { ...policy(), review: { kind: 'gemini' as const, logins: ['gemini-code-assist[bot]'], minimum: 1 } };
+  s.reviews = [{ login: 'gemini-code-assist[bot]', state: 'COMMENTED', commit: HEAD, body: '## Code Review', at: '2026-01-02T00:00:00.000Z' }];
+
+  const missingReviewIdRun: Runner = (args) => {
+    if (args[0]!.includes('/reviews?')) {
+      return [[{ user: { login: 'gemini-code-assist[bot]' }, state: 'COMMENTED', commit_id: HEAD, body: '## Code Review', submitted_at: '2026-01-02T00:00:00.000Z' }]];
+    }
+    return fakeGitHub(s).run(args);
+  };
+  expect(() => collectSnapshot(missingReviewIdRun, 'example/project', 7, p)).toThrow('github');
+
+  const missingCommentReviewIdFake = fakeGitHub(s, {
+    reviewComments: [{ id: 103, user: { login: 'gemini-code-assist[bot]' } }],
+  });
+  expect(() => collectSnapshot(missingCommentReviewIdFake.run, 'example/project', 7, p)).toThrow('github');
+});
+test('gemini mode invalidates earlier clean review when trusted issue comment reports failure or quota', () => {
+  const p = parsePolicy({ ...policy(), review: { kind: 'gemini', logins: ['gemini-code-assist[bot]'], minimum: 1 } });
+  const s = snapshot();
+  s.reviews = [{
+    login: 'gemini-code-assist[bot]',
+    state: 'COMMENTED',
+    commit: HEAD,
+    body: '## Code Review\n\nNo feedback.',
+    at: '2026-01-02T00:00:00.000Z',
+  }];
+
+  // 來自受信任帳號的較新 issue comment 配額／失敗訊息，必須透過 collectSnapshot + evaluate 作廢先前乾淨審查。
+  const trustedFailureFake = fakeGitHub(s, {
+    issueComments: [{
+      user: { login: 'gemini-code-assist[bot]' },
+      body: 'You have reached your daily quota limit.',
+      created_at: '2026-01-02T00:05:00.000Z',
+      updated_at: '2026-01-02T00:05:00.000Z',
+    }],
+  });
+  const collected = collectSnapshot(trustedFailureFake.run, 'example/project', 7, p);
+  expect(evaluate(collected, p).ready).toBe(false);
+
+  // 非受信任帳號在 issue comment 張貼失敗字眼不得影響審查結果。
+  const untrustedFailureFake = fakeGitHub(s, {
+    issueComments: [{
+      user: { login: 'untrusted-example' },
+      body: 'You have reached your daily quota limit.',
+      created_at: '2026-01-02T00:05:00.000Z',
+    }],
+  });
+  expect(evaluate(collectSnapshot(untrustedFailureFake.run, 'example/project', 7, p), p).ready).toBe(true);
+
+  // 受信任帳號的失敗 issue comment 缺少合法時間戳時必須 fail closed 拋出 github 錯誤。
+  const missingTimeFake = fakeGitHub(s, {
+    issueComments: [{
+      user: { login: 'gemini-code-assist[bot]' },
+      body: 'Unable to complete code review.',
+    }],
+  });
+  expect(() => collectSnapshot(missingTimeFake.run, 'example/project', 7, p)).toThrow('github');
 });

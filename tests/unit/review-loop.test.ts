@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { expect, test } from 'bun:test';
 import { main } from '../../src/cli.ts';
 import {
+  assertNoGeminiCommand,
   buildHandoffPlan,
   buildInlineThreadApiArgs,
   deriveReviewLoopState,
@@ -15,6 +16,7 @@ import {
   parseAgyReviewReceipt,
   validateReviewPayload,
 } from '../../src/review-loop.ts';
+import { validateReplyBody } from '../../src/threads-write.ts';
 import { collectPrIssueComments, OperationError } from '../../src/github.ts';
 import { postReviewRound } from '../../src/review-post.ts';
 import { HEAD, BASE, policy, snapshot } from '../fixtures.ts';
@@ -219,15 +221,21 @@ test('antigravity plugin defines opt-in cross-vendor BLOCKED_GATE re-review and 
     expect(doc).toContain('--sandbox read-only');
     expect(doc).toContain('--disallowedTools Edit,Write,NotebookEdit,Bash');
     expect(doc).toContain('ReviewRoundPayload.reviewerModel');
+    expect(doc).toContain('gemini-code-assist[bot]');
     expect(doc).not.toContain('@codex review');
   }
   expect(skillText).toContain('Quota / availability fallback chain');
   expect(skillText).toContain('strictly **read-only**');
+  expect(skillText).toContain('trigger_gemini_review');
+  expect(readmeText).toContain('trigger_gemini_review');
 
   expect(workflowText).toContain('ALLOWED_REVIEW_VENDORS');
   expect(workflowText).toContain('ALLOWED_FIXER_VENDORS');
   expect(workflowText).toContain('cross_vendor_review');
   expect(workflowText).toContain('cross_vendor_order');
+  expect(workflowText).toContain('trigger_gemini_review');
+  expect(workflowText).toContain('build_gemini_assist_prompt');
+  expect(workflowText).toContain('GEMINI_ASSIST_SCHEMA');
   expect(workflowText).toContain('--sandbox read-only');
   expect(workflowText).toContain('--disallowedTools Edit,Write,NotebookEdit,Bash');
   expect(workflowText).toContain('ReviewRoundPayload.reviewerModel');
@@ -288,6 +296,16 @@ prompt_disabled = build_review_prompt(
 assert "4. Classify findings" in prompt_disabled
 assert "6. Write payload JSON" in prompt_disabled
 assert "Unless Step 4 failed closed" not in prompt_disabled
+assert trigger_gemini_review is False
+
+gemini_prompt = build_gemini_assist_prompt(
+    active_pr=7, q_repo="example-org/example-app", q_wt=shlex.quote(special_wt),
+    q_cfg="reviewlatch.json", q_cli="src/cli.ts", head_sha="a" * 40, round_idx=1, max_rounds=3,
+)
+assert "gemini-code-assist[bot]" in gemini_prompt
+assert "inline_comment_count == 0" in gemini_prompt
+assert "unresolved_thread_count == 0" in gemini_prompt
+assert "GEMINI_ASSIST_SCHEMA" in gemini_prompt
 
 # 驗證 resolve_resume_plan 五種續接狀態：clean、stop_loss、pending_fix_for_head、Round 2 續審、缺 previousCommentUrl fail closed
 assert resolve_resume_plan(
@@ -331,6 +349,38 @@ assert resolve_resume_plan(
     observed_completed_rounds=1, observed_stop_reason="awaiting_delivery_gate",
     pending_fix_for_head=False, latest_review_comment_url="",
 )["terminal_status"] == "needs_owner_decision"
+assert resolve_resume_plan(
+    start_round=1, max_rounds=3, initial_previous_comment_url=None,
+    observed_completed_rounds=3, observed_stop_reason="stop_loss",
+    pending_fix_for_head=False, latest_review_comment_url="https://github.com/example/project/pull/7#issuecomment-3",
+    authorize_new_cycle=False,
+)["terminal_status"] == "stop_loss_reached"
+authorized_cycle = resolve_resume_plan(
+    start_round=1, max_rounds=3, initial_previous_comment_url=None,
+    observed_completed_rounds=3, observed_stop_reason="stop_loss",
+    pending_fix_for_head=True, latest_review_comment_url="https://github.com/example/project/pull/7#issuecomment-3",
+    authorize_new_cycle=True,
+)
+assert authorized_cycle["terminal_status"] is None
+assert authorized_cycle["run_pending_fix_round"] == 1
+assert authorized_cycle["first_review_round"] == 1
+assert authorized_cycle["prior_stop_loss_url"] == "https://github.com/example/project/pull/7#issuecomment-3"
+assert resolve_resume_plan(
+    start_round=1, max_rounds=3, initial_previous_comment_url=None,
+    observed_completed_rounds=3, observed_stop_reason="stop_loss",
+    pending_fix_for_head=False, latest_review_comment_url="",
+    authorize_new_cycle=True,
+)["terminal_status"] == "needs_owner_decision"
+prompt_with_prior = build_review_prompt(
+    active_pr=7, q_repo="example-org/example-app", q_wt=shlex.quote(special_wt),
+    q_cfg="reviewlatch.json", q_cli="src/cli.ts", q_base="main", base_ref="main",
+    head_sha="a" * 40, merge_base_sha="b" * 40, round_idx=1, max_rounds=3,
+    payload_path="/tmp/r1.json", high_risk=False, previous_comment_url="https://github.com/example/project/pull/7#issuecomment-3",
+    cross_vendor_review=True, effective_vendor_order=["claude"], fixer_vendor="gemini",
+    prior_stop_loss_url="https://github.com/example/project/pull/7#issuecomment-3",
+)
+assert "https://github.com/example/project/pull/7#issuecomment-3" in prompt_with_prior
+assert "ReviewRoundPayload.limitations" in prompt_with_prior
 assert not is_valid_github_https_url("https://github.com:notaport/example/project/pull/7#issuecomment-1")
 `;
   const proc = Bun.spawnSync(['python3', '-B', '-c', pyCheck], {
@@ -340,9 +390,12 @@ assert not is_valid_github_https_url("https://github.com:notaport/example/projec
   });
   expect(proc.exitCode).toBe(0);
 
-  // 驗證 cross_vendor_review 拒絕字串 "false"、不合法 fixer_vendor、start_round 越界與過濾後空清單。
+  // 驗證 cross_vendor_review、trigger_gemini_review、authorize_new_cycle 與 start_round 等參數檢查。
   for (const [badArgs, expectedMsg] of [
     [{ pr_number: 7, worktree_path: repoCwd, repo_slug: 'example-org/example-app', cross_vendor_review: 'false' }, 'cross_vendor_review must be a boolean'],
+    [{ pr_number: 7, worktree_path: repoCwd, repo_slug: 'example-org/example-app', trigger_gemini_review: 'true' }, 'trigger_gemini_review must be a boolean'],
+    [{ pr_number: 7, worktree_path: repoCwd, repo_slug: 'example-org/example-app', trigger_gemini_review: 1 }, 'trigger_gemini_review must be a boolean'],
+    [{ pr_number: 7, worktree_path: repoCwd, repo_slug: 'example-org/example-app', authorize_new_cycle: 'true' }, 'authorize_new_cycle must be a boolean'],
     [{ pr_number: 7, worktree_path: repoCwd, repo_slug: 'example-org/example-app', fixer_vendor: 'openai' }, 'fixer_vendor must be one of'],
     [{ pr_number: 7, worktree_path: repoCwd, repo_slug: 'example-org/example-app', cross_vendor_review: true, fixer_vendor: 'codex', cross_vendor_order: ['codex'] }, 'no eligible reviewer'],
     [{ pr_number: 7, worktree_path: repoCwd, repo_slug: 'example-org/example-app', start_round: 4, max_rounds: 3 }, 'start_round (4) cannot exceed max_rounds (3)'],
@@ -361,6 +414,34 @@ ${workflowText.slice(workflowText.indexOf('ALLOWED_MODELS ='), prefixEnd)}
     });
     expect(badProc.exitCode).not.toBe(0);
     expect(badProc.stderr.toString()).toContain(expectedMsg);
+  }
+});
+
+test('assertNoGeminiCommand blocks /gemini slash commands while allowing benign repo and config paths', () => {
+  for (const cmd of [
+    '/gemini review',
+    '/gemini summary',
+    '/gemini help',
+    '/gemini',
+    'Please check\n  /gemini\nthanks',
+    '/<!-- x -->gemini review',
+    '&#47;gemini review',
+    '/\u0261em\u0456n\u0456 review',
+  ]) {
+    expect(() => assertNoGeminiCommand(cmd, 'detail')).toThrow('geminiCommand:detail');
+  }
+  expect(() => validateReviewPayload(basePayload({ baseRef: '/gemini review' }))).toThrow('geminiCommand:baseRef');
+  expect(() => validateReplyBody('Fixed in abcdef1\n/gemini review')).toThrow('geminiCommand:reply');
+
+  for (const benign of [
+    '.gemini/agents/foo.md',
+    'google-gemini/gemini-cli',
+    '/Users/example/.gemini/config',
+    '/gemini/foo.ts',
+    'Fixed in abcdef1: verified with gemini-code-assist checks.',
+  ]) {
+    expect(() => assertNoGeminiCommand(benign, 'detail')).not.toThrow();
+    expect(() => validateReplyBody(benign)).not.toThrow();
   }
 });
 
@@ -399,6 +480,13 @@ test('parseAgyReviewReceipt validates formatPrSummaryComment round-trip and igno
   expect(parseAgyReviewReceipt(`> ${validLine}`)).toBeNull();
   expect(parseAgyReviewReceipt(`    ${validLine}`)).toBeNull();
   expect(parseAgyReviewReceipt(`Inline docs: \`${validLine}\``)).toBeNull();
+  // 跨行 inline backtick code span（包含範例註解）不得被視為有效收據或觸發 raw marker。
+  expect(hasRawAgyReceiptMarker(`Example:\n\`\n${validLine}\n\``)).toBe(false);
+  expect(parseAgyReviewReceipt(`Example:\n\`\n${validLine}\n\``)).toBeNull();
+  expect(hasRawAgyReceiptMarker(`Example:\n\`\`\n<!-- note -->\n${validLine}\n\`\``)).toBe(false);
+  expect(parseAgyReviewReceipt(`Example:\n\`\`\n<!-- note -->\n${validLine}\n\`\``)).toBeNull();
+  // 前一段落的未閉合單一反引號不得跨空行遮蔽後續段落中的真實收據。
+  expect(parseAgyReviewReceipt(`Unclosed \` backtick\n\n${validLine}`)).toEqual(parsed);
   expect(parseAgyReviewReceipt(`${validLine}\n${validLine}`)).toBeNull();
   expect(parseAgyReviewReceipt('<!-- agy-review-state:v1 {"round":1,"round":2} -->')).toBeNull();
   expect(parseAgyReviewReceipt(`<!-- agy-review-state:v1 ${JSON.stringify({ ...parsed!, round: 4 })} -->`)).toBeNull();

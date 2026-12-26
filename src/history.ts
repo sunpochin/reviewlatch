@@ -11,15 +11,16 @@ import {
   isReviewLatchCheckName,
   object,
   parseSnapshot,
+  UNKNOWN_COMMIT_SHA,
   type Review,
   type Snapshot,
 } from './model.ts';
 import { parsePolicy, type Policy } from './policy.ts';
 import {
   codexReviewedCommit,
-  completedCodexSummary,
   currentReviewers,
-  isCodexSummary,
+  isCleanGeminiReview,
+  latestTrustedReviews,
   reviewTiePriority,
   reviewTimeInstant,
 } from './gate.ts';
@@ -105,34 +106,23 @@ function evaluateReviewCoverage(
     if (reviewers.length >= policy.review.minimum) {
       return { reviewers, gapCode: null };
     }
-    const trusted = new Set(policy.review.logins);
     const reviewerSet = new Set(reviewers);
-    const latest = new Map<string, { review: Review; instant: number; priority: number; isInvalidCodex: boolean }>();
-    for (const r of snapshot.reviews) {
-      if (!ASCII_LOGIN_RE.test(r.login)) continue;
-      const login = r.login.toLowerCase();
-      if (!trusted.has(login) || authorNorm === null || login === authorNorm) continue;
-      const instant = reviewTimeInstant(r.at);
-      if (!Number.isFinite(instant)) continue;
-      const isCodexSum = policy.review.kind === 'codex' && isCodexSummary(r.body);
-      const isInvalidCodex = isCodexSum && !completedCodexSummary(r.body);
-      if (r.state === 'COMMENTED' && (policy.review.kind !== 'codex' || (!isInvalidCodex && !codexReviewedCommit(r.body)))) continue;
-      if (!['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED', 'COMMENTED'].includes(r.state)) continue;
-      const priority = reviewTiePriority(r.state, isInvalidCodex);
-      const prev = latest.get(login);
-      if (!prev || instant > prev.instant || (instant === prev.instant && priority >= prev.priority)) {
-        latest.set(login, { review: r, instant, priority, isInvalidCodex });
-      }
-    }
+    const latest = latestTrustedReviews(snapshot, policy);
     let hasStalePositive = false;
     for (const [login, entry] of latest.entries()) {
       if (reviewerSet.has(login)) continue;
       const r = entry.review;
       if (policy.review.kind === 'approval') {
         if (r.state === 'APPROVED') { hasStalePositive = true; break; }
+      } else if (policy.review.kind === 'gemini') {
+        // 歷史上曾通過的 Gemini 乾淨審查若因後續推新 commit 或 base retarget 而失效，應歸類為 staleReview 而非 unreviewedHead。
+        if (isCleanGeminiReview(r)) {
+          hasStalePositive = true;
+          break;
+        }
       } else {
         const stated = codexReviewedCommit(r.body);
-        if (['APPROVED', 'COMMENTED'].includes(r.state) && !entry.isInvalidCodex && Boolean(stated && r.commit.startsWith(stated))) {
+        if (['APPROVED', 'COMMENTED'].includes(r.state) && !entry.isInvalidCodex && r.commit !== UNKNOWN_COMMIT_SHA && Boolean(stated && r.commit.startsWith(stated))) {
           hasStalePositive = true;
           break;
         }

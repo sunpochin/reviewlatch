@@ -9,7 +9,7 @@ export type Policy = {
   baseBranches: string[];
   releaseBranches: string[];
   requiredChecks: { name: string; appId: number | null }[];
-  review: { kind: 'approval' | 'codex'; logins: string[]; minimum: number };
+  review: { kind: 'approval' | 'codex' | 'gemini'; logins: string[]; minimum: number };
   mergeMethod: 'merge' | 'squash' | 'rebase';
 };
 function strings(value: unknown, field: string): string[] {
@@ -43,7 +43,7 @@ export function parsePolicy(value: unknown): Policy {
   if (!requiredChecks.length) throw new InputError('requiredChecks');
   const r = object(v.review, 'review');
   keys(r, ['kind', 'logins', 'minimum'], 'review.keys');
-  if (r.kind !== 'approval' && r.kind !== 'codex') throw new InputError('review.kind');
+  if (r.kind !== 'approval' && r.kind !== 'codex' && r.kind !== 'gemini') throw new InputError('review.kind');
   const rawLogins = strings(r.logins, 'review.logins');
   // 必須先驗證純 ASCII 字元再轉小寫（同時容許大小寫 [BOT] 後綴），防止 U+212A (Kelvin 符號) 折疊成 'k' 繞過檢查。
   if (rawLogins.some((login) => !ASCII_LOGIN_RE.test(login))) throw new InputError('review.logins');

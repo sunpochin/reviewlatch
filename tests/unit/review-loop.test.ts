@@ -331,6 +331,38 @@ assert resolve_resume_plan(
     observed_completed_rounds=1, observed_stop_reason="awaiting_delivery_gate",
     pending_fix_for_head=False, latest_review_comment_url="",
 )["terminal_status"] == "needs_owner_decision"
+assert resolve_resume_plan(
+    start_round=1, max_rounds=3, initial_previous_comment_url=None,
+    observed_completed_rounds=3, observed_stop_reason="stop_loss",
+    pending_fix_for_head=False, latest_review_comment_url="https://github.com/example/project/pull/7#issuecomment-3",
+    authorize_new_cycle=False,
+)["terminal_status"] == "stop_loss_reached"
+authorized_cycle = resolve_resume_plan(
+    start_round=1, max_rounds=3, initial_previous_comment_url=None,
+    observed_completed_rounds=3, observed_stop_reason="stop_loss",
+    pending_fix_for_head=True, latest_review_comment_url="https://github.com/example/project/pull/7#issuecomment-3",
+    authorize_new_cycle=True,
+)
+assert authorized_cycle["terminal_status"] is None
+assert authorized_cycle["run_pending_fix_round"] == 1
+assert authorized_cycle["first_review_round"] == 1
+assert authorized_cycle["prior_stop_loss_url"] == "https://github.com/example/project/pull/7#issuecomment-3"
+assert resolve_resume_plan(
+    start_round=1, max_rounds=3, initial_previous_comment_url=None,
+    observed_completed_rounds=3, observed_stop_reason="stop_loss",
+    pending_fix_for_head=False, latest_review_comment_url="",
+    authorize_new_cycle=True,
+)["terminal_status"] == "needs_owner_decision"
+prompt_with_prior = build_review_prompt(
+    active_pr=7, q_repo="example-org/example-app", q_wt=shlex.quote(special_wt),
+    q_cfg="reviewlatch.json", q_cli="src/cli.ts", q_base="main", base_ref="main",
+    head_sha="a" * 40, merge_base_sha="b" * 40, round_idx=1, max_rounds=3,
+    payload_path="/tmp/r1.json", high_risk=False, previous_comment_url="https://github.com/example/project/pull/7#issuecomment-3",
+    cross_vendor_review=True, effective_vendor_order=["claude"], fixer_vendor="gemini",
+    prior_stop_loss_url="https://github.com/example/project/pull/7#issuecomment-3",
+)
+assert "https://github.com/example/project/pull/7#issuecomment-3" in prompt_with_prior
+assert "ReviewRoundPayload.limitations" in prompt_with_prior
 assert not is_valid_github_https_url("https://github.com:notaport/example/project/pull/7#issuecomment-1")
 `;
   const proc = Bun.spawnSync(['python3', '-B', '-c', pyCheck], {
@@ -343,6 +375,7 @@ assert not is_valid_github_https_url("https://github.com:notaport/example/projec
   // 驗證 cross_vendor_review 拒絕字串 "false"、不合法 fixer_vendor、start_round 越界與過濾後空清單。
   for (const [badArgs, expectedMsg] of [
     [{ pr_number: 7, worktree_path: repoCwd, repo_slug: 'example-org/example-app', cross_vendor_review: 'false' }, 'cross_vendor_review must be a boolean'],
+    [{ pr_number: 7, worktree_path: repoCwd, repo_slug: 'example-org/example-app', authorize_new_cycle: 'true' }, 'authorize_new_cycle must be a boolean'],
     [{ pr_number: 7, worktree_path: repoCwd, repo_slug: 'example-org/example-app', fixer_vendor: 'openai' }, 'fixer_vendor must be one of'],
     [{ pr_number: 7, worktree_path: repoCwd, repo_slug: 'example-org/example-app', cross_vendor_review: true, fixer_vendor: 'codex', cross_vendor_order: ['codex'] }, 'no eligible reviewer'],
     [{ pr_number: 7, worktree_path: repoCwd, repo_slug: 'example-org/example-app', start_round: 4, max_rounds: 3 }, 'start_round (4) cannot exceed max_rounds (3)'],

@@ -539,6 +539,134 @@ test('collectMergedHistory evaluates checks, statuses, reviews, and threads as o
   ]);
 });
 
+test('collectMergedHistory fails closed on post-merge edited bot comments and untimestamped queued check reruns', () => {
+  const mergedAt = '2026-12-20T12:00:00Z';
+  const codexPolicy: Policy = {
+    ...policy(),
+    review: { kind: 'codex', logins: ['bot-example[bot]'], minimum: 1 },
+  };
+  const validBody = codexSummaryBody(HEAD, '2026-12-20T11:30:00Z', false);
+
+  const makeRunner = (options: {
+    issueComments: unknown[];
+    checkRuns: unknown[];
+  }) => (args: string[]) => {
+    const endpoint = args[0]!;
+    if (endpoint === 'graphql') {
+      const query = args.find((a) => a.startsWith('query='))!;
+      if (query.includes('pullRequests(states:[MERGED]')) {
+        return {
+          data: {
+            repository: {
+              nameWithOwner: 'example/project',
+              pullRequests: {
+                nodes: [{ id: 'PR_51', number: 51, mergedAt, updatedAt: '2026-12-26T12:00:00Z' }],
+                pageInfo: { hasNextPage: false, endCursor: null },
+              },
+            },
+          },
+        };
+      }
+      if (query.includes('reviewThreads(') || query.includes('timelineItems(')) {
+        const key = query.includes('reviewThreads(') ? 'reviewThreads' : 'timelineItems';
+        return { data: { repository: { pullRequest: { [key]: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } } } };
+      }
+      return {
+        data: {
+          repository: {
+            nameWithOwner: 'example/project',
+            pullRequest: {
+              number: 51,
+              author: { login: 'author-example' },
+              state: 'MERGED',
+              isDraft: false,
+              isCrossRepository: false,
+              headRefOid: HEAD,
+              headRefName: 'feature/edit-check',
+              baseRefOid: BASE,
+              baseRefName: 'main',
+              mergeable: 'UNKNOWN',
+              mergeStateStatus: 'UNKNOWN',
+            },
+          },
+        },
+      };
+    }
+    if (endpoint.includes('/reviews?') || endpoint.includes('/statuses?')) return [[]];
+    if (endpoint.includes('/issues/51/comments?')) return [options.issueComments];
+    if (endpoint.includes('/check-runs?')) return [{ check_runs: options.checkRuns }];
+    throw new Error(`Unexpected endpoint: ${endpoint}`);
+  };
+
+  // 1) Codex 摘要建立於 mergedAt 前但於 mergedAt 後被編輯，必須寫入失效紀錄並 fail closed，不能沿用歷史清潔狀態。
+  const postEditedCodexRunner = makeRunner({
+    issueComments: [
+      {
+        user: { login: 'bot-example[bot]' },
+        body: validBody,
+        created_at: '2026-12-20T11:30:00Z',
+        updated_at: '2026-12-21T01:00:00Z',
+      },
+    ],
+    checkRuns: [
+      { id: 1, name: 'test', status: 'completed', conclusion: 'success', started_at: '2026-12-20T11:00:00Z', completed_at: '2026-12-20T11:10:00Z', app: { id: 15368 } },
+    ],
+  });
+  const [editedCodexSnap] = collectMergedHistory(postEditedCodexRunner, 'example/project', { limit: 1, policy: codexPolicy });
+  expect(auditHistory([editedCodexSnap!], codexPolicy).pullRequests[0]?.findings.map((f) => f.code)).toContain('unreviewedHead');
+
+  // 2) 非 Codex 的 **Reviewed commit:** 留言若於 mergedAt 後才編輯，同樣不可當作合併前審查證據。
+  const postEditedMarkerRunner = makeRunner({
+    issueComments: [
+      {
+        user: { login: 'bot-example[bot]' },
+        body: `**Reviewed commit:** \`${HEAD}\``,
+        created_at: '2026-12-20T11:30:00Z',
+        updated_at: '2026-12-21T01:00:00Z',
+      },
+    ],
+    checkRuns: [
+      { id: 1, name: 'test', status: 'completed', conclusion: 'success', started_at: '2026-12-20T11:00:00Z', completed_at: '2026-12-20T11:10:00Z', app: { id: 15368 } },
+    ],
+  });
+  const [editedMarkerSnap] = collectMergedHistory(postEditedMarkerRunner, 'example/project', { limit: 1, policy: codexPolicy });
+  expect(editedMarkerSnap!.reviews).toEqual([]);
+  expect(auditHistory([editedMarkerSnap!], codexPolicy).pullRequests[0]?.findings).toEqual([{ code: 'unreviewedHead' }]);
+
+  // 3) 若僅在 mergedAt 前更新（updated_at <= mergedAt），應正常通過審查與檢查。
+  const preMergedEditRunner = makeRunner({
+    issueComments: [
+      {
+        user: { login: 'bot-example[bot]' },
+        body: validBody,
+        created_at: '2026-12-20T11:25:00Z',
+        updated_at: '2026-12-20T11:35:00Z',
+      },
+    ],
+    checkRuns: [
+      { id: 1, name: 'test', status: 'completed', conclusion: 'success', started_at: '2026-12-20T11:00:00Z', completed_at: '2026-12-20T11:10:00Z', app: { id: 15368 } },
+    ],
+  });
+  const [preMergedSnap] = collectMergedHistory(preMergedEditRunner, 'example/project', { limit: 1, policy: codexPolicy });
+  expect(auditHistory([preMergedSnap!], codexPolicy).pullRequests[0]?.clean).toBe(true);
+
+  // 4) 同名檢查同時出現舊 SUCCESS 與缺 started_at 的 queued 重跑（無論 API 回傳順序為何）皆必須保留 UNKNOWN 並擋下。
+  const successRun = { id: 1, name: 'test', status: 'completed', conclusion: 'success', started_at: '2026-12-20T11:00:00Z', completed_at: '2026-12-20T11:10:00Z', app: { id: 15368 } };
+  const queuedRun = { id: 2, name: 'test', status: 'queued', conclusion: null, started_at: null, completed_at: null, app: { id: 15368 } };
+  for (const checkRuns of [[successRun, queuedRun], [queuedRun, successRun]]) {
+    const [ambiguousSnap] = collectMergedHistory(
+      makeRunner({
+        issueComments: [{ user: { login: 'bot-example[bot]' }, body: validBody, created_at: '2026-12-20T11:25:00Z', updated_at: '2026-12-20T11:35:00Z' }],
+        checkRuns,
+      }),
+      'example/project',
+      { limit: 1, policy: codexPolicy },
+    );
+    expect(ambiguousSnap!.checks).toEqual([{ name: 'test', state: 'UNKNOWN', appId: 15368 }]);
+    expect(auditHistory([ambiguousSnap!], codexPolicy).pullRequests[0]?.findings).toEqual([{ code: 'checkFailed', detail: 'test' }]);
+  }
+});
+
 test('collectMergedHistory fails closed on repo mismatch, duplicate PRs, bad dates, non-MERGED state, and invalid limits', () => {
   expect(() => collectMergedHistory(() => ({}), 'example/project', { limit: 0 })).toThrow(InputError);
   expect(() => collectMergedHistory(() => ({}), 'example/project', { limit: 51 })).toThrow(InputError);

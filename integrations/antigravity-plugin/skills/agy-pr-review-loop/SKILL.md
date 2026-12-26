@@ -99,6 +99,7 @@ run_workflow(
         "max_seconds": 1800,
         "skip_implement": True,
         "cross_vendor_review": False,  # set True when user authorizes continuing fixes on a BLOCKED_GATE PR
+        "authorize_new_cycle": False,  # set True ONLY when user explicitly authorizes a new bounded cycle after stop_loss
         "fixer_vendor": "gemini",
         "cross_vendor_order": ["codex", "claude", "gemini", "alternate", "self"],
     },

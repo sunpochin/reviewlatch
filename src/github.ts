@@ -242,7 +242,7 @@ function collectHistoricalCheckRuns(
 ): Array<{ name: string; state: string; appId: number }> {
   // 歷史審計改以 filter=all 收集，並按 (name, appId) 保留合併時刻（asOfInstant）前最後一次啟動的執行紀錄，
   // 防止合併後補跑 CI 覆蓋合併當時的未完成或失敗狀態。
-  const byCheckKey = new Map<string, { name: string; state: string; appId: number; startedInstant: number; id: number }>();
+  const byCheckKey = new Map<string, { name: string; state: string; appId: number; startedInstant: number | null; id: number }>();
   for (const c of checks) {
     const name = nonBlankString(c.name, 'check.name');
     const appId = integer(object(c.app, 'check.app').id, 'check.app.id');
@@ -265,11 +265,19 @@ function collectHistoricalCheckRuns(
     }
 
     const id = c.id === undefined || c.id === null ? 0 : integer(c.id, 'check.id');
-    const orderInstant = startedInstant ?? -1;
     const key = `${appId}:${name}`;
     const prev = byCheckKey.get(key);
-    if (!prev || orderInstant > prev.startedInstant || (orderInstant === prev.startedInstant && id >= prev.id)) {
-      byCheckKey.set(key, { name, state, appId, startedInstant: orderInstant, id });
+    if (!prev) {
+      byCheckKey.set(key, { name, state, appId, startedInstant, id });
+      continue;
+    }
+    // 與 src/checks.ts 一致：只要同名檢查有任何一筆缺少 started_at（例如 queued 重跑），就無法確認時間先後，必須保留 UNKNOWN 失敗關閉，不能讓舊 SUCCESS 蓋過等待中或未知的重跑。
+    if (startedInstant === null || prev.startedInstant === null) {
+      byCheckKey.set(key, { name, state: 'UNKNOWN', appId, startedInstant: null, id: Math.max(prev.id, id) });
+      continue;
+    }
+    if (startedInstant > prev.startedInstant || (startedInstant === prev.startedInstant && id >= prev.id)) {
+      byCheckKey.set(key, { name, state, appId, startedInstant, id });
     }
   }
   return [...byCheckKey.values()].map(({ name, state, appId }) => ({ name, state, appId }));
@@ -312,6 +320,20 @@ function collectSnapshotInternal(
       if (asOfInstant !== undefined) {
         if (createdInstant === null) throw new OperationError('github');
         if (createdInstant > asOfInstant) continue;
+        // 合併前建立但於 mergedAt 之後被編輯過的留言，無法區分合併當下內容與事後補寫，必須在歷史審計中 fail closed。
+        const editedAfterCutoff = updatedInstant !== null && updatedInstant > asOfInstant;
+        if (editedAfterCutoff) {
+          if (isCodexSummary(comment.body)) {
+            reviews.push({
+              login,
+              state: 'COMMENTED',
+              commit: head,
+              body: '<!-- codex-pull-request-review-summary -->\nunverifiable-post-merge-edit',
+              at: new Date(createdInstant).toISOString(),
+            });
+          }
+          continue;
+        }
       }
       if (isCodexSummary(comment.body)) {
         const refInstant = updatedInstant ?? createdInstant;

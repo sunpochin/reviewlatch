@@ -1,5 +1,5 @@
 /*
-檔案用途：紅藍對抗基準與回歸測試套件（涵蓋 8 大類、320 個純合成對抗案例與良性對照組）；所在層：單元測試。
+檔案用途：紅藍對抗基準與回歸測試套件（涵蓋 8 大類、322 個純合成對抗案例與良性對照組）；所在層：單元測試。
 主要關聯：src/model.ts、src/policy.ts、src/checks.ts、src/readiness.ts、src/gate.ts、src/github.ts、src/delivery.ts、src/review-loop.ts、src/review-post.ts、src/threads-write.ts、src/cli.ts、src/i18n.ts、tests/fixtures.ts。
 */
 import { spawnSync } from 'node:child_process';
@@ -2670,5 +2670,27 @@ describe('Round 3: PR Review Loop Regression & Hardening (Codex + AGY Clean Revi
     const cleanPayload = validateReviewPayload(baseReviewPayload({ findings: [] }));
     const res = postReviewRound(() => ({ html_url: 'https://evil.example/pull/42#issuecomment-1' }), 'example/project', cleanPayload, { execute: true });
     expect(res.summaryUrl).toBeNull();
+  });
+
+  test('[R3-15] reviewedCommit strips single- and multi-line inline code spans immediately after leading HTML comments, blockquotes, indents, fences, or newlines', () => {
+    const short = HEAD.slice(0, 7);
+    const singleSpan = `\`\` **Reviewed commit:** \`${short}\` \`\``;
+    const singleTickSpan = `\`**Reviewed commit:** \`${short}\`\``;
+    const multiSpan = `\`\`\n**Reviewed commit:** \`${short}\`\n\`\``;
+    for (const prefix of ['<!-- x -->\n', '  <!-- x -->  \n', '> quote\n', '    indented\n', '\tindented\n', '```\ncode\n```\n', '\n', '  \t \n']) {
+      expect(reviewedCommit(`${prefix}${singleSpan}`)).toBeNull();
+      expect(reviewedCommit(`${prefix}${singleTickSpan}`)).toBeNull();
+      expect(reviewedCommit(`${prefix}${multiSpan}`)).toBeNull();
+    }
+    // CommonMark 空白行僅承認 ASCII space/tab，NBSP 不可將跨行 code span 拆成兩段而繞過剝除。
+    expect(reviewedCommit(`\`\`\n\u00a0\n**Reviewed commit:** \`${short}\`\n\`\``)).toBeNull();
+  });
+
+  test('[R3-16] reviewedCommit preserves real marker after leading HTML comment or stripped block plus inline example', () => {
+    const short = HEAD.slice(0, 7);
+    expect(reviewedCommit(`<!-- note -->\nExample \`**Reviewed commit:** \`0000000\`\`\n\n**Reviewed commit:** \`${short}\``)).toBe(short);
+    expect(reviewedCommit(`<!-- note -->\nExample \`\`\n**Reviewed commit:** \`0000000\`\n\`\`\n\n**Reviewed commit:** \`${short}\``)).toBe(short);
+    expect(reviewedCommit(`> quoted intro\nExample \`\` **Reviewed commit:** \`0000000\` \`\`\n\n**Reviewed commit:** \`${short}\``)).toBe(short);
+    expect(reviewedCommit(`\nExample \`\` **Reviewed commit:** \`0000000\` \`\`\n\n**Reviewed commit:** \`${short}\``)).toBe(short);
   });
 });

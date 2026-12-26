@@ -92,13 +92,24 @@ function activeMarkdownLines(body: string, options: { stripQuotesAndIndent?: boo
     active.push(rawLine);
   }
   if (!options.stripInlineCode) return active;
-  // 按空白行切分段落後再剝除跨行 inline code span，避免段落 1 未閉合的反引號吞掉段落 2 的合法審查標記。
-  const joined = active.join('\n');
-  const stripped = joined.replace(/(?:^|\n[ \t]*\n)([^\n][\s\S]*?)(?=\n[ \t]*\n|$)/g, (full, para: string) => {
-    const prefixLen = full.length - para.length;
-    return full.slice(0, prefixLen) + stripMarkerInlineCodeSpansInParagraph(para);
-  });
-  return stripped.split('\n');
+  // 依 CommonMark 空白行定義（/^[ \t]*$/）將連續非空白行組成段落並寫回原槽位：
+  // 既避免首行被剝成空字串（頂端 HTML 註解、引用、縮排、圍欄或開頭換行）時漏掉首段剝除，也防止前段未閉合反引號吞掉後段合法標記或以 NBSP 偽造分段。
+  const isBlankLine = (line: string) => /^[ \t]*$/.test(line);
+  let start = 0;
+  while (start < active.length) {
+    if (isBlankLine(active[start]!)) {
+      start++;
+      continue;
+    }
+    let end = start + 1;
+    while (end < active.length && !isBlankLine(active[end]!)) end++;
+    const strippedLines = stripMarkerInlineCodeSpansInParagraph(active.slice(start, end).join('\n')).split('\n');
+    for (let j = 0; j < strippedLines.length; j++) {
+      active[start + j] = strippedLines[j]!;
+    }
+    start = end;
+  }
+  return active;
 }
 
 const REVIEWED_COMMIT_RE = /\*\*Reviewed commit:\*\*\s*`([0-9a-f]{7,40})`/gi;

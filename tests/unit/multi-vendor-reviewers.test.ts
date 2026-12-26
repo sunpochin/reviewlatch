@@ -602,3 +602,113 @@ describe('auditHistory integration and backward compatibility', () => {
     expect(report.pullRequests[0]?.findings).toEqual([{ code: 'unreviewedHead' }]);
   });
 });
+
+describe('Round 1 hardening: list fences, raw HTML blocks, escaped backticks, codex-v1 prose, and banner bypasses', () => {
+  test('49. rejects receipt inside list-item fenced code blocks or indented receipt lines', () => {
+    const bulletFence = `- \`\`\`markdown\n${receiptBody({}, { commitLine: '' })}\n  \`\`\`\n**Reviewed commit:** \`${HEAD.slice(0, 7)}\``;
+    const orderedFence = `1. \`\`\`md\n${receiptBody({}, { commitLine: '' })}\n   \`\`\`\n**Reviewed commit:** \`${HEAD.slice(0, 7)}\``;
+    const indentedReceipt = `  ${receiptBody()}`;
+    expect(completedReviewLatchSummary(bulletFence)).toBeNull();
+    expect(completedReviewLatchSummary(orderedFence)).toBeNull();
+    expect(completedReviewLatchSummary(indentedReceipt)).toBeNull();
+  });
+
+  test('50. rejects receipts nested inside raw HTML blocks while preserving receipts after inline/same-line HTML', () => {
+    const commitLine = `**Reviewed commit:** \`${HEAD.slice(0, 7)}\``;
+    const preBlock = `<pre>\n${receiptBody({}, { commitLine: '' })}\n</pre>\n${commitLine}`;
+    const codeBlock = `<code>\n${receiptBody({}, { commitLine: '' })}\n</code>\n${commitLine}`;
+    const detailsBlankBlock = `<details>\n<summary>Example</summary>\n\n${receiptBody({}, { commitLine: '' })}\n\n</details>\n${commitLine}`;
+    const divBlock = `<div>\n${receiptBody({}, { commitLine: '' })}\n</div>\n${commitLine}`;
+    expect(completedReviewLatchSummary(preBlock)).toBeNull();
+    expect(completedReviewLatchSummary(codeBlock)).toBeNull();
+    expect(completedReviewLatchSummary(detailsBlankBlock)).toBeNull();
+    expect(completedReviewLatchSummary(divBlock)).toBeNull();
+
+    const benignInlinePre = receiptBody({}, { header: 'Note: do not put receipts inside `<pre>` or <pre>inline</pre> tags.' });
+    expect(completedReviewLatchSummary(benignInlinePre)?.commit_sha).toBe(HEAD);
+  });
+
+  test('51. handles CommonMark § 2.4 backslash-escaped backticks in activeMarkdownLines and advanceHtmlCommentState', () => {
+    // 1) 跳脫反引號不可用來剝除 HTML 註解開頭以接受註解內的假 commit 標記。
+    const commentedCommitWithEscapedTick = [
+      '\\`',
+      '<!--',
+      '`',
+      `**Reviewed commit:** \`${HEAD.slice(0, 7)}\``,
+      '-->',
+    ].join('\n');
+    expect(completedReviewLatchSummary([receiptBody({}, { commitLine: '' }), commentedCommitWithEscapedTick].join('\n'))).toBeNull();
+
+    // 2) 跳脫反引號不可在 advanceHtmlCommentState 內與後續反引號配對吞掉失敗橫幅。
+    const hiddenFailureViaEscapedTick = receiptBody({}, {
+      header: '<!-- ok --> \\`',
+      footer: '<!-- end -->` Rate limit exceeded.',
+    });
+    expect(completedReviewLatchSummary(hiddenFailureViaEscapedTick)).toBeNull();
+
+    // 3) 偶數個反斜線（跳脫反斜線本身）後的反引號仍為正常程式碼片段邊界。
+    const doubleSlashCodeSpan = receiptBody({}, {
+      header: '\\\\`<!-- literal -->`',
+    });
+    expect(completedReviewLatchSummary(doubleSlashCodeSpan)?.commit_sha).toBe(HEAD);
+  });
+
+  test('52. structured mode applies bidi and failure prose checks to codex-v1 without breaking legacy codex mode', () => {
+    const pStructured = structuredPolicy(['codex-bot[bot]'], 1);
+    const pCodex = parsePolicy({ ...policy(), review: { kind: 'codex', logins: ['codex-bot[bot]'], minimum: 1 } });
+
+    const codexTimeout = `${codexSummary(HEAD)}\nReview timed out before finishing.`;
+    const codexUnresolved = `${codexSummary(HEAD)}\nRate limit exceeded. 2 unresolved findings remain.`;
+    const codexBidi = `${codexSummary(HEAD)}\nSummary \u202e`;
+
+    for (const body of [codexTimeout, codexUnresolved, codexBidi]) {
+      expect(completedStructuredSummary(body)).toBeNull();
+      const s = snapshot();
+      s.reviews = [{ login: 'codex-bot[bot]', state: 'COMMENTED', commit: HEAD, body, at: '2026-01-02T01:00:00.000Z' }];
+      expect(currentReviewers(s, pStructured)).toEqual([]);
+    }
+
+    // 舊版 codex 模式維持既有行為不受影響。
+    const sLegacy = snapshot();
+    sLegacy.reviews = [{ login: 'codex-bot[bot]', state: 'COMMENTED', commit: HEAD, body: codexTimeout, at: '2026-01-02T01:00:00.000Z' }];
+    expect(currentReviewers(sLegacy, pCodex)).toEqual(['codex-bot[bot]']);
+  });
+
+  test('53. recognizes real CodeRabbit auto-generated banner and timeout/failed/aborted/skipped failure phrasings', () => {
+    const p = structuredPolicy(['coderabbit-bot[bot]'], 1);
+    const t = '2026-01-02T01:00:00.000Z';
+    for (const failureText of [
+      'Review failed due to timeout.',
+      'The review was aborted.',
+      'Review has been skipped because of size limits.',
+      'API timeout occurred.',
+    ]) {
+      const body = `<!-- This is an auto-generated comment: summarize by coderabbit.ai -->\n${failureText}`;
+      expect(isStructuredSummary(body)).toBe(true);
+      const s = snapshot();
+      s.reviews = [
+        { login: 'coderabbit-bot[bot]', state: 'APPROVED', commit: HEAD, body: 'Clean approval', at: t },
+        { login: 'coderabbit-bot[bot]', state: 'COMMENTED', commit: HEAD, body, at: t },
+      ];
+      expect(currentReviewers(s, p)).toEqual([]);
+    }
+  });
+
+  test('54. blocks ZWSP-collapsed, emphasized, quoted JSON, postfix unresolved, decimal/octal, and multiline banners while allowing trailing 0.', () => {
+    for (const badFooter of [
+      'Rate\u200blimit exceeded.',
+      '**Rate** limit exceeded.',
+      '**Unresolved** findings: 1',
+      '"has_unresolved_findings": true',
+      '2 issues unresolved',
+      'Unresolved findings: 0,1',
+      'Unresolved findings: 0.1',
+      'Unresolved findings: 01',
+      'No unresolved findings:\n1',
+    ]) {
+      expect(completedReviewLatchSummary(receiptBody({}, { footer: badFooter }))).toBeNull();
+    }
+
+    expect(completedReviewLatchSummary(receiptBody({}, { footer: 'Unresolved findings: 0.' }))?.commit_sha).toBe(HEAD);
+  });
+});

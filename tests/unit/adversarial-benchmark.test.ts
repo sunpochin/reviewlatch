@@ -1,5 +1,5 @@
 /*
-檔案用途：紅藍對抗基準與回歸測試套件（涵蓋 8 大類、324 個純合成對抗案例與良性對照組）；所在層：單元測試。
+檔案用途：紅藍對抗基準與回歸測試套件（涵蓋 8 大類、326 個純合成對抗案例與良性對照組）；所在層：單元測試。
 主要關聯：src/model.ts、src/policy.ts、src/checks.ts、src/readiness.ts、src/gate.ts、src/github.ts、src/delivery.ts、src/review-loop.ts、src/review-post.ts、src/threads-write.ts、src/cli.ts、src/i18n.ts、tests/fixtures.ts。
 */
 import { spawnSync } from 'node:child_process';
@@ -2712,5 +2712,26 @@ describe('Round 3: PR Review Loop Regression & Hardening (Codex + AGY Clean Revi
     expect(reviewedCommit(`**Reviewed commit:**\n    \`${short}\``)).toBeNull();
     expect(reviewedCommit(`**Reviewed commit:**\n<!-- split -->\n\`${short}\``)).toBeNull();
     expect(reviewedCommit(`**Reviewed commit:** \`\` **Reviewed commit:** \`0000000\` \`\` \`${short}\``)).toBeNull();
+  });
+
+  test('[R3-19] activeMarkdownLines respects fenced code blocks, inline code spans, quotes, and indents before stripping unclosed HTML comments', () => {
+    const short = HEAD.slice(0, 7);
+    expect(reviewedCommit(`\`\`\`html\n<!-- unclosed comment in fence\n\`\`\`\n\n**Reviewed commit:** \`${short}\``)).toBe(short);
+    expect(reviewedCommit(`Escaped \`<!--\` delimiter in receipt.\n\n**Reviewed commit:** \`${short}\``)).toBe(short);
+    expect(reviewedCommit(`> <!-- unclosed comment in quote\n\n**Reviewed commit:** \`${short}\``)).toBe(short);
+    expect(reviewedCommit(`    <!-- unclosed comment in indented block\n\n**Reviewed commit:** \`${short}\``)).toBe(short);
+    expect(reviewedCommit(`<!--\n\`\`\`\n**Reviewed commit:** \`0000000\`\n-->\n**Reviewed commit:** \`${short}\``)).toBe(short);
+    expect(reviewedCommit(`<!-- x --> \`\`\n**Reviewed commit:** \`${short}\`\n\`\``)).toBeNull();
+  });
+
+  test('[R3-20] reviewedCommit accepts benign absent-findings prose ("No review findings", "Didn\'t find issues") while rejecting completion negation', () => {
+    const short = HEAD.slice(0, 7);
+    expect(reviewedCommit(`No review findings. **Reviewed commit:** \`${short}\``)).toBe(short);
+    expect(reviewedCommit(`No review comments, **Reviewed commit:** \`${short}\``)).toBe(short);
+    expect(reviewedCommit(`Didn't find any major issues, **Reviewed commit:** \`${short}\``)).toBe(short);
+    expect(reviewedCommit(`Completed without issues — **Reviewed commit:** \`${short}\``)).toBe(short);
+    expect(reviewedCommit(`Review incomplete — **Reviewed commit:** \`${short}\``)).toBeNull();
+    expect(reviewedCommit(`Status: pending, **Reviewed commit:** \`${short}\``)).toBeNull();
+    expect(reviewedCommit(`Failed to complete **Reviewed commit:** \`${short}\``)).toBeNull();
   });
 });

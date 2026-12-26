@@ -17,112 +17,154 @@ function stripInvisible(value: string): string {
   return value.replace(INVISIBLE_RE, '');
 }
 
-// 依 CommonMark 規則在同一個段落內（可跨單一換行、不跨空白行段落邊界）配對等長反引號區段，
-// 僅移除包住 Reviewed commit 標籤的行內程式碼範例，並保留對應換行數與標籤後的單獨 SHA 反引號。
-function stripMarkerInlineCodeSpansInParagraph(paragraph: string): string {
-  let out = '';
-  let i = 0;
-  while (i < paragraph.length) {
-    if (paragraph[i] !== '`') {
-      out += paragraph[i]!;
-      i++;
-      continue;
-    }
-    let runEnd = i;
-    while (runEnd < paragraph.length && paragraph[runEnd] === '`') runEnd++;
-    const tickLen = runEnd - i;
-    let search = runEnd;
-    let closeStart = -1;
-    while (search < paragraph.length) {
-      if (paragraph[search] !== '`') { search++; continue; }
-      let closeEnd = search;
-      while (closeEnd < paragraph.length && paragraph[closeEnd] === '`') closeEnd++;
-      if (closeEnd - search === tickLen) { closeStart = search; break; }
-      search = closeEnd;
-    }
-    if (closeStart === -1) {
-      out += paragraph.slice(i, runEnd);
-      i = runEnd;
-      continue;
-    }
-    const spanContent = paragraph.slice(runEnd, closeStart);
-    if (/\*\*Reviewed commit:\*\*/i.test(spanContent)) {
-      // 以置換字元保留非空白佔位與原換行數，防止剝除後把前後殘留文字與獨立 SHA 反引號拼接成假標記。
-      out += '\ufffd' + '\n'.repeat((spanContent.match(/\n/g) ?? []).length);
-    } else {
-      out += paragraph.slice(i, closeStart + tickLen);
-    }
-    i = closeStart + tickLen;
-  }
-  return out;
-}
-
 const IS_BLANK_LINE = (line: string) => /^[ \t]*$/.test(line);
 
-// 去除 fenced code blocks（含未閉合 ~~~/```）與 HTML 註解（含未閉合），避免引用或註解裡的假標記騙過解析器。
+function isOpeningFence(rawLine: string): { ch: '`' | '~'; len: number } | null {
+  const m = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(rawLine);
+  if (!m) return null;
+  const marker = m[1]!;
+  const rest = m[2]!;
+  const ch = marker[0] as '`' | '~';
+  // 依 CommonMark § 4.5：反引號圍欄的 info string 不可含反引號（否則屬於同行的多反引號 inline code span）。
+  if (ch === '`' && rest.includes('`')) return null;
+  return { ch, len: marker.length };
+}
+
+function isClosingFence(rawLine: string, fenceChar: '`' | '~', fenceLen: number): boolean {
+  const m = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(rawLine);
+  if (!m) return false;
+  const marker = m[1]!;
+  return marker[0] === fenceChar && marker.length >= fenceLen;
+}
+
+// 依 CommonMark 順序先追蹤程式碼圍欄、引用與縮排區塊，再於有效段落內左至右同步解析 inline code span 與 HTML 註解：
+// 既避免圍欄或行內反引號中的字面 `<!--` 吞掉後續合法標記，也擋下註解、引用與程式碼區段內的假標記。
 function activeMarkdownLines(body: string, options: { stripQuotesAndIndent?: boolean; stripInlineCode?: boolean } = {}): string[] {
-  const withoutComments = body.replace(/<!--[\s\S]*?(?:-->|$)/g, (match) => '\n'.repeat((match.match(/\n/g) ?? []).length));
-  const lines = withoutComments.split('\n');
+  const workLines = body.split('\n');
   const active: string[] = [];
   let fenceChar: '`' | '~' | null = null;
   let fenceLen = 0;
-  for (const rawLine of lines) {
-    const trimmedStart = rawLine.trimStart();
-    const fenceMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(rawLine);
-    if (fenceMatch) {
-      const marker = fenceMatch[1]!;
-      const rest = fenceMatch[2]!;
-      const ch = marker[0] as '`' | '~';
-      if (fenceChar === null) {
-        // 依 CommonMark § 4.5：反引號圍欄的 info string 不可含反引號（否則屬於同行的多反引號 inline code span）。
-        if (ch === '~' || !rest.includes('`')) {
-          fenceChar = ch;
-          fenceLen = marker.length;
-          active.push('');
-          continue;
-        }
-      } else if (ch === fenceChar && marker.length >= fenceLen && /^[ \t]*$/.test(rest)) {
+  let inHtmlComment = false;
+
+  const isQuoteOrIndent = (line: string) =>
+    Boolean(options.stripQuotesAndIndent) && (/^(?: {4}|\t)/.test(line) || line.trimStart().startsWith('>'));
+
+  const isBlockBoundary = (line: string) =>
+    IS_BLANK_LINE(line) || isOpeningFence(line) !== null || isQuoteOrIndent(line) || /^ {0,3}<!--/.test(line);
+
+  let idx = 0;
+  while (idx < workLines.length) {
+    const rawLine = workLines[idx]!;
+    if (fenceChar !== null) {
+      if (isClosingFence(rawLine, fenceChar, fenceLen)) {
         fenceChar = null;
         fenceLen = 0;
-        active.push('');
-        continue;
       }
-    }
-    if (fenceChar !== null) {
       active.push('');
+      idx++;
       continue;
     }
-    if (options.stripQuotesAndIndent) {
-      if (/^(?: {4}|\t)/.test(rawLine) || trimmedStart.startsWith('>')) {
+    let resumedAfterComment = false;
+    if (inHtmlComment) {
+      const closeIdx = rawLine.indexOf('-->');
+      if (closeIdx === -1) {
         active.push('');
+        idx++;
+        continue;
+      }
+      inHtmlComment = false;
+      workLines[idx] = rawLine.slice(closeIdx + 3);
+      resumedAfterComment = true;
+    }
+    const line = workLines[idx]!;
+    if (!resumedAfterComment) {
+      const openFence = isOpeningFence(line);
+      if (openFence) {
+        fenceChar = openFence.ch;
+        fenceLen = openFence.len;
+        active.push('');
+        idx++;
+        continue;
+      }
+      if (isQuoteOrIndent(line)) {
+        active.push('');
+        idx++;
+        continue;
+      }
+      if (/^ {0,3}<!--/.test(line)) {
+        inHtmlComment = true;
+        workLines[idx] = line.slice(line.indexOf('<!--') + 4);
         continue;
       }
     }
-    active.push(rawLine);
-  }
-  if (!options.stripInlineCode) return active;
-  // 依 CommonMark 空白行定義（/^[ \t]*$/）將連續非空白行組成段落並寫回原槽位：
-  // 既避免首行被剝成空字串（頂端 HTML 註解、引用、縮排、圍欄或開頭換行）時漏掉首段剝除，也防止前段未閉合反引號吞掉後段合法標記或以 NBSP 偽造分段。
-  let start = 0;
-  while (start < active.length) {
-    if (IS_BLANK_LINE(active[start]!)) {
-      start++;
+    if (IS_BLANK_LINE(line)) {
+      active.push(line);
+      idx++;
       continue;
     }
-    let end = start + 1;
-    while (end < active.length && !IS_BLANK_LINE(active[end]!)) end++;
-    const strippedLines = stripMarkerInlineCodeSpansInParagraph(active.slice(start, end).join('\n')).split('\n');
-    for (let j = 0; j < strippedLines.length; j++) {
-      active[start + j] = strippedLines[j]!;
+    let end = idx + 1;
+    while (end < workLines.length && !isBlockBoundary(workLines[end]!)) end++;
+    const para = workLines.slice(idx, end).join('\n');
+    let out = '';
+    let p = 0;
+    while (p < para.length) {
+      if (para[p] === '`') {
+        let runEnd = p;
+        while (runEnd < para.length && para[runEnd] === '`') runEnd++;
+        const tickLen = runEnd - p;
+        let search = runEnd;
+        let closeStart = -1;
+        while (search < para.length) {
+          if (para[search] !== '`') { search++; continue; }
+          let closeEnd = search;
+          while (closeEnd < para.length && para[closeEnd] === '`') closeEnd++;
+          if (closeEnd - search === tickLen) { closeStart = search; break; }
+          search = closeEnd;
+        }
+        if (closeStart === -1) {
+          out += para.slice(p, runEnd);
+          p = runEnd;
+          continue;
+        }
+        const spanContent = para.slice(runEnd, closeStart);
+        const shouldReplaceSpan = spanContent.includes('\n')
+          || (Boolean(options.stripInlineCode) && /\*\*Reviewed commit:\*\*/i.test(spanContent))
+          || /\*\*Code Review\*\*/i.test(spanContent);
+        if (shouldReplaceSpan) {
+          // 以置換字元保留非空白佔位與原換行數，防止剝除後把前後殘留文字與獨立 SHA 反引號拼接成假標記。
+          out += '\ufffd' + '\n'.repeat((spanContent.match(/\n/g) ?? []).length);
+        } else {
+          out += para.slice(p, closeStart + tickLen);
+        }
+        p = closeStart + tickLen;
+        continue;
+      }
+      if (para.startsWith('<!--', p)) {
+        const closeComment = para.indexOf('-->', p + 4);
+        if (closeComment !== -1) {
+          const commentSlice = para.slice(p, closeComment + 3);
+          out += '\n'.repeat((commentSlice.match(/\n/g) ?? []).length);
+          p = closeComment + 3;
+          continue;
+        }
+        const restOfPara = para.slice(p);
+        out += '\n'.repeat((restOfPara.match(/\n/g) ?? []).length);
+        inHtmlComment = true;
+        break;
+      }
+      out += para[p]!;
+      p++;
     }
-    start = end;
+    active.push(...out.split('\n'));
+    idx = end;
   }
   return active;
 }
 
 const REVIEWED_COMMIT_RE = /\*\*Reviewed commit:\*\*[ \t]*(?:\n[ \t]*)?`([0-9a-f]{7,40})`/gi;
-// 避免單獨 \bno\b 誤殺 "No issues found. **Reviewed commit:** ..."，僅攔截明確否定審查完成之語句。
-const NEGATION_BEFORE_MARKER_RE = /\b(?:not|never|did\s+not|didn't|without|no\s+(?:review(?:ed)?|valid|completed?)|failed|skip(?:ped)?|incomplete|pending|unreviewed)\b/i;
+// 僅在緊鄰 **Reviewed commit:** 前方的子句尾端出現否定審查完成之語句時才拒絕，
+// 避免把 "No review findings."、"Didn't find any issues," 等描述無問題的良性摘要誤判為未完成審查。
+const NEGATION_BEFORE_MARKER_RE = /\b(?:not(?:\s+(?:a|an|yet|actually|fully|valid|completed?))?|never(?:\s+(?:completed?|finished|ran|run|reviewed))?|(?:did\s+not|didn't)(?:\s+(?:complete|finish|run|perform|pass|validate|verify|review))?|no(?:\s+(?:review(?:ed)?|valid|completed?))?|without(?:\s+(?:a|any|valid|completing|completed?|finishing|running))?|failed(?:\s+to\s+(?:complete|finish|run|review|validate|verify))?|skip(?:ped)?|incomplete|pending|unreviewed)[\s,:;\-—]*$/i;
 
 // 從原閘門抽出：只認明確且不在註解、引用、程式碼區塊、否定語句或多重衝突聲明中的 commit 證據。
 export function reviewedCommit(body: string): string | null {

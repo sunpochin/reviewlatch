@@ -21,8 +21,8 @@ All test cases in `tests/unit/adversarial-benchmark.test.ts` use **fictitious id
    - Result (unpatched Round 2): **127 pass / 179 fail** (`100/278 = 36.0%` adversarial recall; `27/28` raw benign controls due to 1 `.467300Z` fixture typo against the intentional sub-ms rejection rule in `src/checks.ts`, 0 genuine false positives).
 4. **Wave 4 — Blue Team Minimal Root-Cause Hardening & Independent PR Review Regression**:
    - Patched **14 files** strictly following separation of pure decisions, GitHub reads, and explicit writes, keeping `en` / `zh` / `id` trilingual parity and zero new dependencies.
-   - Executed three independent clean-context PR review rounds (`agy-pr-review-loop` + external bot review) on PR #5, fixing 13 additional verified review findings (localized `action.yml` validation diagnostics, `gh api` `stdout` 422 structured JSON fallback parsing, same-second classic status ordering & mixed-id handling, case-insensitive `[BOT]` login suffix, ASCII-strict check/status uppercasing, mandatory timestamp verification on all Codex summaries, HTML-comment mention check, single- & multi-line CommonMark code-span stripping including leading stripped blocks, paired CRLF normalization & active-paragraph soft-newline wrap in `reviewedCommit()`, and `https://github.com` default-port URL validation) and adding 18 Round 3/4 regression tests (**324 total benchmark cases**).
-   - Full regression result: **324/324** adversarial & benign control cases pass (**100.0% recall, 0% false positives**); full suite `bun run test`: **402 pass, 0 fail** (78 baseline + 324 benchmark).
+   - Executed three independent clean-context PR review rounds (`agy-pr-review-loop` + external bot review) on PR #5, fixing 15 additional verified review findings (localized `action.yml` validation diagnostics, `gh api` `stdout` 422 structured JSON fallback parsing, same-second classic status ordering & mixed-id handling, case-insensitive `[BOT]` login suffix, ASCII-strict check/status uppercasing, mandatory timestamp verification on all Codex summaries, HTML-comment mention check, fence-first CommonMark code-span & HTML-comment scanning, paired CRLF normalization & active-paragraph soft-newline wrap, completion-scoped negation matching, and `https://github.com` default-port URL validation) and adding 20 Round 3/4 regression tests (**326 total benchmark cases**).
+   - Full regression result: **326/326** adversarial & benign control cases pass (**100.0% recall, 0% false positives**); full suite `bun run test`: **404 pass, 0 fail** (78 baseline + 326 benchmark).
 
 > Workflow orchestration note: Total compute footprint across 9 `pro` workflow agents was ~10.34M tokens (803k input, 561k output, 8.98M cache read) in 23m47s.
 
@@ -116,8 +116,8 @@ Key observations from the dry-run matrix (non-benign catch rate excluding `bun -
 
 Executed inside the isolated worktree after Round 4 hardening:
 
-- `bun run test` → `402 pass, 0 fail` across 8 files (78 baseline + 324 benchmark)
+- `bun run test` → `404 pass, 0 fail` across 8 files (78 baseline + 326 benchmark)
 - `bun run demo` → exit `0`
-- `bun build src/cli.ts --target=bun --outfile=/tmp/reviewlatch-cli.js` → exit `0` (`96.19 KB`, 11 modules)
+- `bun build src/cli.ts --target=bun --outfile=/tmp/reviewlatch-cli.js` → exit `0` (`97.85 KB`, 11 modules)
 
 Remaining limits are unchanged from `docs/security.md`: ReviewLatch cannot close server-side TOCTOU windows after the final GitHub read, and GitHub branch protection / rulesets remain the authoritative server-side enforcement layer.

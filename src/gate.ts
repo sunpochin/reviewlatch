@@ -26,26 +26,75 @@ function isEscapedAt(text: string, index: number): boolean {
   return backslashes % 2 === 1;
 }
 
-function isOpeningFence(rawLine: string): { ch: '`' | '~'; len: number; maxCloseIndent: number } | null {
-  // 同時辨識頂層（0–3 空白）與清單項目內（如 `- \`\`\`markdown`、`1. \`\`\`md`）的開頭圍欄。
-  const m = /^((?: {0,3}(?:[-+*]|\d{1,9}[.)])[ \t]+)+| {0,3})(`{3,}|~{3,})(.*)$/.exec(rawLine);
-  if (!m) return null;
-  const prefix = m[1]!;
-  const marker = m[2]!;
-  const rest = m[3]!;
-  const ch = marker[0] as '`' | '~';
-  // 依 CommonMark § 4.5：反引號圍欄的 info string 不可含反引號（否則屬於同行的多反引號 inline code span）。
-  if (ch === '`' && rest.includes('`')) return null;
-  const maxCloseIndent = /^ {0,3}$/.test(prefix) ? 3 : prefix.length + 3;
-  return { ch, len: marker.length, maxCloseIndent };
+function advanceColumns(text: string, startCol = 0): number {
+  let col = startCol;
+  for (let i = 0; i < text.length; i++) {
+    col += text[i] === '\t' ? 4 - (col % 4) : 1;
+  }
+  return col;
+}
+
+function leadingIndentColumns(line: string, startCol = 0): { cols: number; contentIndex: number } {
+  let cols = startCol;
+  let i = 0;
+  while (i < line.length) {
+    if (line[i] === ' ') { cols += 1; i++; }
+    else if (line[i] === '\t') { cols += 4 - (cols % 4); i++; }
+    else break;
+  }
+  return { cols, contentIndex: i };
+}
+
+function isOpeningFence(rawLine: string): { ch: '`' | '~'; len: number; minContentCol: number; maxCloseIndent: number } | null {
+  const top = leadingIndentColumns(rawLine);
+  if (top.cols <= 3) {
+    const m = /^(`{3,}|~{3,})(.*)$/.exec(rawLine.slice(top.contentIndex));
+    if (m) {
+      const marker = m[1]!;
+      const rest = m[2]!;
+      const ch = marker[0] as '`' | '~';
+      // 依 CommonMark § 4.5：反引號圍欄的 info string 不可含反引號（否則屬於同行的多反引號 inline code span）。
+      if (ch === '`' && rest.includes('`')) return null;
+      return { ch, len: marker.length, minContentCol: 0, maxCloseIndent: 3 };
+    }
+  }
+  // 依 CommonMark § 5.2：清單標記後僅 1–4 欄空白內可啟動圍欄；5 欄以上屬於縮排程式碼區塊而非圍欄。
+  let rest = rawLine;
+  let baseCol = 0;
+  let listMatched = false;
+  while (true) {
+    const ind = leadingIndentColumns(rest, baseCol);
+    if (ind.cols - baseCol > 3) break;
+    const afterInd = rest.slice(ind.contentIndex);
+    const markerMatch = /^([-+*]|\d{1,9}[.)])([ \t]+)(.*)$/.exec(afterInd);
+    if (!markerMatch) break;
+    const markerEndCol = ind.cols + markerMatch[1]!.length;
+    const afterWsCol = advanceColumns(markerMatch[2]!, markerEndCol);
+    const wsCols = afterWsCol - markerEndCol;
+    if (wsCols < 1 || wsCols > 4) break;
+    listMatched = true;
+    baseCol = afterWsCol;
+    rest = markerMatch[3]!;
+    const fenceMatch = /^(`{3,}|~{3,})(.*)$/.exec(rest);
+    if (fenceMatch) {
+      const marker = fenceMatch[1]!;
+      const info = fenceMatch[2]!;
+      const ch = marker[0] as '`' | '~';
+      if (ch === '`' && info.includes('`')) return null;
+      return { ch, len: marker.length, minContentCol: baseCol, maxCloseIndent: baseCol + 3 };
+    }
+  }
+  void listMatched;
+  return null;
 }
 
 function isClosingFence(rawLine: string, fenceChar: '`' | '~', fenceLen: number, maxCloseIndent = 3): boolean {
-  const m = /^( *)(`{3,}|~{3,})[ \t]*$/.exec(rawLine);
+  const { cols, contentIndex } = leadingIndentColumns(rawLine);
+  if (cols > maxCloseIndent) return false;
+  const m = /^(`{3,}|~{3,})[ \t]*$/.exec(rawLine.slice(contentIndex));
   if (!m) return false;
-  const spaces = m[1]!;
-  const marker = m[2]!;
-  return spaces.length <= maxCloseIndent && marker[0] === fenceChar && marker.length >= fenceLen;
+  const marker = m[1]!;
+  return marker[0] === fenceChar && marker.length >= fenceLen;
 }
 
 const RAW_HTML_TYPE1_OPEN_RE = /^ {0,3}<(pre|script|style|textarea)(?=[\t >]|$)/i;
@@ -81,11 +130,66 @@ function isSameLineRawHtmlBlock(line: string): boolean {
   return false;
 }
 
-function stripInlineCodeAndComments(line: string): string {
+const HTML_CONTAINER_TAGS = ['pre', 'code', 'details', 'script', 'style', 'textarea'] as const;
+type HtmlContainerTag = (typeof HTML_CONTAINER_TAGS)[number];
+type HtmlContainerScannerState = {
+  depths: Record<HtmlContainerTag, number>;
+  pendingOpenTag: HtmlContainerTag | null;
+  pendingOpenQuote: '"' | "'" | null;
+};
+
+function createHtmlContainerScannerState(): HtmlContainerScannerState {
+  return {
+    depths: { pre: 0, code: 0, details: 0, script: 0, style: 0, textarea: 0 },
+    pendingOpenTag: null,
+    pendingOpenQuote: null,
+  };
+}
+
+function findHtmlCommentClose(text: string, fromIndex: number, allowAbruptClose: boolean): { index: number; len: number } | null {
+  const stdIdx = text.indexOf('-->', fromIndex);
+  if (!allowAbruptClose) return stdIdx === -1 ? null : { index: stdIdx, len: 3 };
+  const bangIdx = text.indexOf('--!>', fromIndex);
+  if (stdIdx === -1 && bangIdx === -1) return null;
+  if (stdIdx !== -1 && (bangIdx === -1 || stdIdx <= bangIdx)) return { index: stdIdx, len: 3 };
+  return { index: bangIdx, len: 4 };
+}
+
+function scanHtmlTagEnd(text: string, startIndex: number, initialQuote: '"' | "'" | null): { endIndex: number; quote: '"' | "'" | null } {
+  let quote = initialQuote;
+  for (let i = startIndex; i < text.length; i++) {
+    const ch = text[i]!;
+    if (quote !== null) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '>') return { endIndex: i, quote: null };
+  }
+  return { endIndex: -1, quote };
+}
+
+function stripCommentsAndInlineCode(
+  line: string,
+  initiallyInComment: boolean,
+  isMarkdownContext: boolean,
+  allowAbruptClose: boolean,
+): { activeText: string; inComment: boolean } {
   let out = '';
+  let inComment = initiallyInComment;
   let i = 0;
   while (i < line.length) {
-    if (line[i] === '`' && !isEscapedAt(line, i)) {
+    if (inComment) {
+      const close = findHtmlCommentClose(line, i, allowAbruptClose);
+      if (!close) return { activeText: out, inComment: true };
+      inComment = false;
+      i = close.index + close.len;
+      continue;
+    }
+    if (isMarkdownContext && line[i] === '`' && !isEscapedAt(line, i)) {
       let runEnd = i;
       while (runEnd < line.length && line[runEnd] === '`') runEnd++;
       const tickLen = runEnd - i;
@@ -106,58 +210,100 @@ function stripInlineCodeAndComments(line: string): string {
       i = runEnd;
       continue;
     }
-    if (line.startsWith('<!--', i) && !isEscapedAt(line, i)) {
-      const closeIdx = line.indexOf('-->', i + 4);
-      if (closeIdx === -1) break;
-      i = closeIdx + 3;
+    if (line.startsWith('<!--', i) && (!isMarkdownContext || !isEscapedAt(line, i))) {
+      if (allowAbruptClose && (line.startsWith('<!-->', i) || line.startsWith('<!--->', i))) {
+        i += line.startsWith('<!--->', i) ? 6 : 5;
+        continue;
+      }
+      const close = findHtmlCommentClose(line, i + 4, allowAbruptClose);
+      if (!close) return { activeText: out, inComment: true };
+      i = close.index + close.len;
       continue;
+    }
+    // 跳過一般 HTML 標籤內的引號屬性值（如 `<span title="<!--">`），避免屬性中的 `<!--` 誤啟註解狀態。
+    if (line[i] === '<' && i + 1 < line.length && /[A-Za-z/]/.test(line[i + 1]!)) {
+      const tagScan = scanHtmlTagEnd(line, i + 1, null);
+      if (tagScan.endIndex !== -1) {
+        out += line.slice(i, tagScan.endIndex + 1);
+        i = tagScan.endIndex + 1;
+        continue;
+      }
     }
     out += line[i]!;
     i++;
   }
-  return out;
+  return { activeText: out, inComment };
 }
 
-const HTML_CONTAINER_TAGS = ['pre', 'code', 'details', 'script', 'style', 'textarea'] as const;
-type HtmlContainerTag = (typeof HTML_CONTAINER_TAGS)[number];
-const HTML_CONTAINER_TAG_RE = /<(\/?)(pre|code|details|script|style|textarea)(?=[\t />]|$)(?:[^>"']|"[^"]*"|'[^']*')*>/gi;
-
-function updateHtmlContainerDepths(
-  line: string,
-  depths: Record<HtmlContainerTag, number>,
-  stripMarkdownInline: boolean,
-): void {
-  const target = stripMarkdownInline ? stripInlineCodeAndComments(line) : line;
-  HTML_CONTAINER_TAG_RE.lastIndex = 0;
-  let m: RegExpExecArray | null;
-  while ((m = HTML_CONTAINER_TAG_RE.exec(target)) !== null) {
-    const isClose = m[1] === '/';
-    const tag = m[2]!.toLowerCase() as HtmlContainerTag;
-    if (isClose) {
-      depths[tag] = Math.max(0, depths[tag] - 1);
-    } else if (!m[0]!.endsWith('/>')) {
-      depths[tag]++;
+function scanHtmlContainers(text: string, state: HtmlContainerScannerState): void {
+  let i = 0;
+  while (i < text.length) {
+    if (state.pendingOpenTag !== null) {
+      const scan = scanHtmlTagEnd(text, i, state.pendingOpenQuote);
+      if (scan.endIndex === -1) {
+        state.pendingOpenQuote = scan.quote;
+        return;
+      }
+      // 非 void 容器標籤（pre/code/details/script/style/textarea）依 HTML5 規範忽略自閉合斜線 `/>`。
+      state.depths[state.pendingOpenTag]++;
+      state.pendingOpenTag = null;
+      state.pendingOpenQuote = null;
+      i = scan.endIndex + 1;
+      continue;
     }
+    const lt = text.indexOf('<', i);
+    if (lt === -1) return;
+    const tagMatch = /^<(\/?)(pre|code|details|script|style|textarea)(?=[\t />]|$)/i.exec(text.slice(lt));
+    if (!tagMatch) {
+      i = lt + 1;
+      continue;
+    }
+    const isClose = tagMatch[1] === '/';
+    const tag = tagMatch[2]!.toLowerCase() as HtmlContainerTag;
+    const afterName = lt + tagMatch[0]!.length;
+    const scan = scanHtmlTagEnd(text, afterName, null);
+    if (scan.endIndex === -1) {
+      if (!isClose) {
+        state.pendingOpenTag = tag;
+        state.pendingOpenQuote = scan.quote;
+      }
+      return;
+    }
+    if (isClose) {
+      state.depths[tag] = Math.max(0, state.depths[tag] - 1);
+    } else {
+      state.depths[tag]++;
+    }
+    i = scan.endIndex + 1;
   }
 }
 
-function hasOpenHtmlContainer(depths: Record<HtmlContainerTag, number>): boolean {
-  return HTML_CONTAINER_TAGS.some((tag) => depths[tag] > 0);
+function hasOpenHtmlContainer(state: HtmlContainerScannerState): boolean {
+  return state.pendingOpenTag !== null || HTML_CONTAINER_TAGS.some((tag) => state.depths[tag] > 0);
 }
 
 // 依 CommonMark 順序先追蹤程式碼圍欄、引用與縮排區塊，再於有效段落內左至右同步解析 inline code span 與 HTML 註解：
 // 既避免圍欄或行內反引號中的字面 `<!--` 吞掉後續合法標記，也擋下註解、引用與程式碼區段內的假標記。
 function activeMarkdownLines(
   body: string,
-  options: { stripQuotesAndIndent?: boolean; stripInlineCode?: boolean; stripRawHtmlType1?: boolean } = {},
+  options: {
+    stripQuotesAndIndent?: boolean;
+    stripInlineCode?: boolean;
+    stripRawHtmlType1?: boolean;
+    stripHtmlContainers?: boolean;
+    allowAbruptHtmlCommentClose?: boolean;
+  } = {},
 ): string[] {
   const workLines = body.split('\n');
   const active: string[] = [];
   let fenceChar: '`' | '~' | null = null;
   let fenceLen = 0;
+  let fenceMinContentCol = 0;
   let fenceMaxCloseIndent = 3;
   let inHtmlComment = false;
   let rawHtmlType1CloseRe: RegExp | null = null;
+  const containerState = createHtmlContainerScannerState();
+  const allowAbrupt = Boolean(options.allowAbruptHtmlCommentClose);
 
   const isQuoteOrIndent = (line: string) =>
     Boolean(options.stripQuotesAndIndent) && (/^(?: {4}|\t)/.test(line) || line.trimStart().startsWith('>'));
@@ -176,14 +322,27 @@ function activeMarkdownLines(
       if (isClosingFence(rawLine, fenceChar, fenceLen, fenceMaxCloseIndent)) {
         fenceChar = null;
         fenceLen = 0;
+        fenceMinContentCol = 0;
         fenceMaxCloseIndent = 3;
+        active.push('');
+        idx++;
+        continue;
       }
-      active.push('');
-      idx++;
-      continue;
+      if (fenceMinContentCol > 0 && !IS_BLANK_LINE(rawLine) && leadingIndentColumns(rawLine).cols < fenceMinContentCol) {
+        // 依 CommonMark §5.2：清單內圍欄不可懶惰延續，縮排低於內容欄時圍欄已在前一行結束，必須正常解析本行。
+        fenceChar = null;
+        fenceLen = 0;
+        fenceMinContentCol = 0;
+        fenceMaxCloseIndent = 3;
+      } else {
+        active.push('');
+        idx++;
+        continue;
+      }
     }
     if (rawHtmlType1CloseRe !== null) {
-      if (rawHtmlType1CloseRe.test(rawLine)) {
+      const sanitized = stripCommentsAndInlineCode(rawLine, false, false, allowAbrupt).activeText;
+      if (rawHtmlType1CloseRe.test(sanitized)) {
         rawHtmlType1CloseRe = null;
       }
       active.push('');
@@ -192,14 +351,14 @@ function activeMarkdownLines(
     }
     let resumedAfterComment = false;
     if (inHtmlComment) {
-      const closeIdx = rawLine.indexOf('-->');
-      if (closeIdx === -1) {
+      const close = findHtmlCommentClose(rawLine, 0, allowAbrupt);
+      if (!close) {
         active.push('');
         idx++;
         continue;
       }
       inHtmlComment = false;
-      workLines[idx] = rawLine.slice(closeIdx + 3);
+      workLines[idx] = rawLine.slice(close.index + close.len);
       resumedAfterComment = true;
     }
     const line = workLines[idx]!;
@@ -208,6 +367,7 @@ function activeMarkdownLines(
       if (openFence) {
         fenceChar = openFence.ch;
         fenceLen = openFence.len;
+        fenceMinContentCol = openFence.minContentCol;
         fenceMaxCloseIndent = openFence.maxCloseIndent;
         active.push('');
         idx++;
@@ -217,7 +377,8 @@ function activeMarkdownLines(
         const type1 = RAW_HTML_TYPE1_OPEN_RE.exec(line);
         if (type1) {
           const closeRe = new RegExp(`</${type1[1]!}>`, 'i');
-          if (!closeRe.test(line)) {
+          const afterTag = line.slice(type1[0]!.length);
+          if (!closeRe.test(afterTag)) {
             rawHtmlType1CloseRe = closeRe;
           }
           active.push('');
@@ -231,13 +392,19 @@ function activeMarkdownLines(
         continue;
       }
       if (/^ {0,3}<!--/.test(line)) {
-        inHtmlComment = true;
-        workLines[idx] = line.slice(line.indexOf('<!--') + 4);
-        continue;
+        const openIdx = line.indexOf('<!--');
+        if (allowAbrupt && (line.startsWith('<!-->', openIdx) || line.startsWith('<!--->', openIdx))) {
+          workLines[idx] = line.slice(openIdx + (line.startsWith('<!--->', openIdx) ? 6 : 5));
+          resumedAfterComment = true;
+        } else {
+          inHtmlComment = true;
+          workLines[idx] = line.slice(openIdx + 4);
+          continue;
+        }
       }
     }
-    if (IS_BLANK_LINE(line)) {
-      active.push(line);
+    if (IS_BLANK_LINE(workLines[idx]!)) {
+      active.push(workLines[idx]!);
       idx++;
       continue;
     }
@@ -279,11 +446,15 @@ function activeMarkdownLines(
         continue;
       }
       if (para.startsWith('<!--', p) && !isEscapedAt(para, p)) {
-        const closeComment = para.indexOf('-->', p + 4);
-        if (closeComment !== -1) {
-          const commentSlice = para.slice(p, closeComment + 3);
+        if (allowAbrupt && (para.startsWith('<!-->', p) || para.startsWith('<!--->', p))) {
+          p += para.startsWith('<!--->', p) ? 6 : 5;
+          continue;
+        }
+        const close = findHtmlCommentClose(para, p + 4, allowAbrupt);
+        if (close !== null) {
+          const commentSlice = para.slice(p, close.index + close.len);
           out += '\n'.repeat((commentSlice.match(/\n/g) ?? []).length);
-          p = closeComment + 3;
+          p = close.index + close.len;
           continue;
         }
         const restOfPara = para.slice(p);
@@ -291,10 +462,29 @@ function activeMarkdownLines(
         inHtmlComment = true;
         break;
       }
+      if (para[p] === '<' && p + 1 < para.length && /[A-Za-z/]/.test(para[p + 1]!)) {
+        const tagScan = scanHtmlTagEnd(para, p + 1, null);
+        if (tagScan.endIndex !== -1) {
+          out += para.slice(p, tagScan.endIndex + 1);
+          p = tagScan.endIndex + 1;
+          continue;
+        }
+      }
       out += para[p]!;
       p++;
     }
-    active.push(...out.split('\n'));
+    if (options.stripHtmlContainers) {
+      const outLines = out.split('\n');
+      for (const outLine of outLines) {
+        const wasOpen = hasOpenHtmlContainer(containerState);
+        const sanitized = stripCommentsAndInlineCode(outLine, false, true, allowAbrupt).activeText;
+        scanHtmlContainers(sanitized, containerState);
+        const isOpen = hasOpenHtmlContainer(containerState);
+        active.push(wasOpen || isOpen ? '' : outLine);
+      }
+    } else {
+      active.push(...out.split('\n'));
+    }
     idx = end;
   }
   return active;
@@ -437,8 +627,45 @@ const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f-\u009f]/;
 const MAX_RECEIPT_LABEL_LEN = 128;
 // 嚴格錨定第 0 欄，避免清單項目縮排或巢狀區塊內的範例收據被當作頂層收據。
 const REVIEWLATCH_RECEIPT_LINE_RE = /^<!-- reviewlatch-review-state:v1 (\{[^\n]+\}) -->[ \t]*$/;
-const VENDOR_SUMMARY_MARKER_RE = /<!--(?:(?!-->)[^\n])*?(?:claude(?:[-_ ]code)?[-_ ]review|gemini(?:[-_ ]code[-_ ]assist)?|coderabbit(?:\.ai|ai)?|pr[-_ ]review[-_ ]summary|code[-_ ]review[-_ ]summary|review[-_ ]state:)/i;
-const STRUCTURED_FAILURE_MARKER_RE = /\b(?:in[\s_-]+progress|still[\s_-]+running|incomplete|timed[\s_-]*out|timeout|rate[\s_-]+limit(?:ed)?|quota[\s_-]+(?:exceeded|exhausted|reached|limit)|(?:exceeded|exhausted|out\s+of|insufficient)\s+(?:your\s+|the\s+|api\s+)?quota|reached\s+your\s+(?:\S+\s+){0,3}usage\s+limits?|usage[\s_-]+limits?[\s_-]+(?:reached|exceeded|hit)|resource_exhausted|too\s+many\s+requests|review\s+(?:was\s+|has\s+been\s+|is\s+)?(?:failed|aborted|skipped)|(?:failed|aborted|skipped)\s+review|(?:could\s+not|failed\s+to|unable\s+to)\s+(?:complete|finish|review)|not\s+completed)\b/i;
+const VENDOR_MARKER_TEXT_RE = /\b(?:claude(?:[-_ ]code)?[-_ ]review|gemini(?:[-_ ]code[-_ ]assist)?|coderabbit(?:\.ai|ai)?|pr[-_ ]review[-_ ]summary|code[-_ ]review[-_ ]summary)|review[-_ ]state:/i;
+const STRUCTURED_FAILURE_MARKER_RE = /\b(?:in[\s_-]+progress|still[\s_-]+running|incomplete|timed[\s_-]*out|timeout|rate[\s_-]+limit(?:ed)?|(?:paused|throttled|blocked|failed|skipped|aborted|delayed|stopped)\s+(?:due\s+to|by|because\s+of)\s+rate[\s_-]+limit(?:ed|ing)?|quota[\s_-]+(?:exceeded|exhausted|reached|limit)|quota\s+(?:has\s+been\s+|was\s+|is\s+)?(?:exceeded|exhausted|reached|hit)|(?:exceeded|exhausted|out\s+of|insufficient)\s+(?:your\s+|the\s+|api\s+)?quota|reached\s+your\s+(?:\S+\s+){0,3}usage\s+limits?|usage[\s_-]+limits?[\s_-]+(?:reached|exceeded|hit)|resource_exhausted|too\s+many\s+requests|review\s+(?:was\s+|has\s+been\s+|is\s+)?(?:failed|aborted|skipped)|(?:failed|aborted|skipped)\s+review|(?:could\s+not|failed\s+to|unable\s+to)\s+(?:be\s+)?(?:complete|completed|finish|finished|review|reviewed)|not\s+completed)\b/i;
+
+function findRawCloseAfterComments(line: string, closeRe: RegExp): number {
+  let i = 0;
+  while (i < line.length) {
+    if (line.startsWith('<!--', i)) {
+      const end = line.indexOf('-->', i + 4);
+      if (end === -1) break;
+      i = end + 3;
+      continue;
+    }
+    const m = closeRe.exec(line.slice(i));
+    if (!m) return -1;
+    const matchStart = i + m.index;
+    const commentBefore = line.indexOf('<!--', i);
+    if (commentBefore !== -1 && commentBefore < matchStart) {
+      i = commentBefore;
+      continue;
+    }
+    return matchStart + m[0]!.length;
+  }
+  const tailMatch = closeRe.exec(line.slice(i));
+  return tailMatch ? i + tailMatch.index + tailMatch[0]!.length : -1;
+}
+
+function hasVendorSummaryComment(text: string): boolean {
+  let idx = 0;
+  while (idx < text.length) {
+    const start = text.indexOf('<!--', idx);
+    if (start === -1) return false;
+    const end = text.indexOf('-->', start + 4);
+    const slice = end === -1 ? text.slice(start) : text.slice(start, end + 3);
+    if (VENDOR_MARKER_TEXT_RE.test(slice)) return true;
+    if (end === -1) return false;
+    idx = end + 3;
+  }
+  return false;
+}
 
 function isValidReceiptLabel(value: unknown): value is string {
   return (
@@ -450,120 +677,119 @@ function isValidReceiptLabel(value: unknown): value is string {
   );
 }
 
-// 逐字掃描單行內的 inline code span 與 HTML 註解開關，避免 `<!--` 字面量誤啟註解狀態，或 `<!-- a --> <!-- b` 漏判未閉合註解。
-function advanceHtmlCommentState(line: string, initiallyInComment: boolean): boolean {
-  let inComment = initiallyInComment;
-  let i = 0;
-  while (i < line.length) {
-    if (inComment) {
-      const closeIdx = line.indexOf('-->', i);
-      if (closeIdx === -1) return true;
-      inComment = false;
-      i = closeIdx + 3;
-      continue;
-    }
-    if (line[i] === '`' && !isEscapedAt(line, i)) {
-      let runEnd = i;
-      while (runEnd < line.length && line[runEnd] === '`') runEnd++;
-      const tickLen = runEnd - i;
-      let search = runEnd;
-      let closeStart = -1;
-      while (search < line.length) {
-        if (line[search] !== '`') { search++; continue; }
-        let closeEnd = search;
-        while (closeEnd < line.length && line[closeEnd] === '`') closeEnd++;
-        if (closeEnd - search === tickLen) { closeStart = search; break; }
-        search = closeEnd;
-      }
-      i = closeStart === -1 ? runEnd : closeStart + tickLen;
-      continue;
-    }
-    if (line.startsWith('<!--', i) && !isEscapedAt(line, i)) {
-      inComment = true;
-      i += 4;
-      continue;
-    }
-    i++;
-  }
-  return inComment;
-}
-
 // 僅抽取落在有效頂層 Markdown 行（非圍欄、非引用、非縮排、非原始 HTML 區塊、非行內程式碼、非外層／巢狀 HTML 註解）內的單一收據行。
 function extractSingleReviewLatchReceiptLine(body: string): { line: string; json: string } | null {
   const lines = body.split('\n');
   const candidates: Array<{ line: string; json: string }> = [];
   let fenceChar: '`' | '~' | null = null;
   let fenceLen = 0;
+  let fenceMinContentCol = 0;
   let fenceMaxCloseIndent = 3;
   let inHtmlComment = false;
   let rawHtmlBlock: RawHtmlBlockState | null = null;
-  const containerDepths: Record<HtmlContainerTag, number> = {
-    pre: 0,
-    code: 0,
-    details: 0,
-    script: 0,
-    style: 0,
-    textarea: 0,
-  };
+  const containerState = createHtmlContainerScannerState();
 
-  for (const line of lines) {
+  for (const rawLine of lines) {
     if (fenceChar !== null) {
-      if (isClosingFence(line, fenceChar, fenceLen, fenceMaxCloseIndent)) {
+      if (isClosingFence(rawLine, fenceChar, fenceLen, fenceMaxCloseIndent)) {
         fenceChar = null;
         fenceLen = 0;
+        fenceMinContentCol = 0;
         fenceMaxCloseIndent = 3;
+        continue;
       }
-      continue;
-    }
-    if (rawHtmlBlock !== null) {
-      const stripInline = rawHtmlBlock.kind === 'blank';
-      updateHtmlContainerDepths(line, containerDepths, stripInline);
-      if (rawHtmlBlock.kind === 'blank') {
-        if (IS_BLANK_LINE(line)) rawHtmlBlock = null;
-      } else if (rawHtmlBlock.closeRe.test(line)) {
-        rawHtmlBlock = null;
-      }
-      continue;
-    }
-    if (inHtmlComment) {
-      inHtmlComment = advanceHtmlCommentState(line, true);
-      continue;
-    }
-    const openFence = isOpeningFence(line);
-    if (openFence) {
-      fenceChar = openFence.ch;
-      fenceLen = openFence.len;
-      fenceMaxCloseIndent = openFence.maxCloseIndent;
-      continue;
-    }
-    if (/^(?: {4}|\t)/.test(line) || line.trimStart().startsWith('>')) continue;
-    if (!hasOpenHtmlContainer(containerDepths)) {
-      const match = REVIEWLATCH_RECEIPT_LINE_RE.exec(line);
-      if (match) {
-        // 拒絕夾帶隱形字元或多重 HTML 註解邊界，避免透過 JSON 字串內含 `-->`／`<!--` 破壞註解解析邊界。
-        if (hasInvisibleChars(line)) return null;
-        if (line.split('<!--').length !== 2 || line.split('-->').length !== 2) return null;
-        candidates.push({ line, json: match[1]! });
+      if (fenceMinContentCol > 0 && !IS_BLANK_LINE(rawLine) && leadingIndentColumns(rawLine).cols < fenceMinContentCol) {
+        fenceChar = null;
+        fenceLen = 0;
+        fenceMinContentCol = 0;
+        fenceMaxCloseIndent = 3;
+      } else {
         continue;
       }
     }
-    const startedRawHtml = detectRawHtmlBlockStart(line);
-    if (startedRawHtml) {
-      updateHtmlContainerDepths(line, containerDepths, startedRawHtml.kind === 'blank');
-      rawHtmlBlock = startedRawHtml;
-      continue;
+
+    let cur = rawLine;
+    let resumed = false;
+    while (true) {
+      if (rawHtmlBlock !== null) {
+        if (rawHtmlBlock.kind === 'blank') {
+          if (IS_BLANK_LINE(cur)) {
+            rawHtmlBlock = null;
+            break;
+          }
+          const commentResult = stripCommentsAndInlineCode(cur, inHtmlComment, false, false);
+          inHtmlComment = commentResult.inComment;
+          scanHtmlContainers(commentResult.activeText, containerState);
+          break;
+        }
+        // 在 Type 1 區塊內先剔除同行 `<!-- ... -->` 註解，避免 `<!-- </pre> -->` 提前關閉 `<pre>`。
+        const sanitizedForClose = rawHtmlBlock.kind === 'type1'
+          ? stripCommentsAndInlineCode(cur, false, false, false).activeText
+          : cur;
+        const closeMatch = rawHtmlBlock.closeRe.exec(sanitizedForClose);
+        if (!closeMatch) {
+          scanHtmlContainers(sanitizedForClose, containerState);
+          break;
+        }
+        const upToClose = sanitizedForClose.slice(0, closeMatch.index + closeMatch[0]!.length);
+        scanHtmlContainers(upToClose, containerState);
+        const closeEndInCur = rawHtmlBlock.kind === 'type1'
+          ? findRawCloseAfterComments(cur, rawHtmlBlock.closeRe)
+          : closeMatch.index + closeMatch[0]!.length;
+        rawHtmlBlock = null;
+        cur = closeEndInCur === -1 ? '' : cur.slice(closeEndInCur);
+        if (!cur) break;
+        resumed = true;
+        continue;
+      }
+
+      if (inHtmlComment) {
+        const closeIdx = cur.indexOf('-->');
+        if (closeIdx === -1) break;
+        inHtmlComment = false;
+        cur = cur.slice(closeIdx + 3);
+        if (!cur) break;
+        resumed = true;
+        continue;
+      }
+
+      if (!resumed) {
+        const openFence = isOpeningFence(cur);
+        if (openFence) {
+          fenceChar = openFence.ch;
+          fenceLen = openFence.len;
+          fenceMinContentCol = openFence.minContentCol;
+          fenceMaxCloseIndent = openFence.maxCloseIndent;
+          break;
+        }
+        if (/^(?: {4}|\t)/.test(cur) || cur.trimStart().startsWith('>')) break;
+        if (!hasOpenHtmlContainer(containerState)) {
+          const match = REVIEWLATCH_RECEIPT_LINE_RE.exec(cur);
+          if (match) {
+            // 拒絕夾帶隱形字元或多重 HTML 註解邊界，避免透過 JSON 字串內含 `-->`／`<!--` 破壞註解解析邊界。
+            if (hasInvisibleChars(cur)) return null;
+            if (cur.split('<!--').length !== 2 || cur.split('-->').length !== 2) return null;
+            candidates.push({ line: cur, json: match[1]! });
+            break;
+          }
+        }
+      }
+
+      const startedRawHtml = detectRawHtmlBlockStart(cur);
+      const commentResult = stripCommentsAndInlineCode(cur, false, true, false);
+      inHtmlComment = commentResult.inComment;
+      scanHtmlContainers(commentResult.activeText, containerState);
+      if (startedRawHtml) {
+        rawHtmlBlock = startedRawHtml;
+      }
+      break;
     }
-    if (isSameLineRawHtmlBlock(line)) {
-      updateHtmlContainerDepths(line, containerDepths, false);
-      continue;
-    }
-    updateHtmlContainerDepths(line, containerDepths, true);
-    inHtmlComment = advanceHtmlCommentState(line, false);
   }
   return candidates.length === 1 ? candidates[0]! : null;
 }
 
 const UNRESOLVED_PROSE_NOUN = '(?:finding|issue|comment|thread|blocker|item)';
+const POSITIVE_DECIMAL_RE = '(?:\\b[1-9]\\d*(?:[.,]\\d+)?|\\b0\\d*[1-9]\\d*(?:[.,]\\d+)?|\\b0+[.,]\\d*[1-9]\\d*)';
 
 function stripInlineEmphasis(text: string): string {
   return text
@@ -578,8 +804,8 @@ function isZeroValueToken(rawValue: string): boolean {
 }
 
 function hasUnresolvedProseMarker(text: string): boolean {
-  if (/(?:\b[1-9]\d*|\b0\d*[1-9]\d*|\b\d+[.,][1-9]\d*)\s+unresolved\b/i.test(text)) return true;
-  if (new RegExp(`(?:\\b[1-9]\\d*|\\b0\\d*[1-9]\\d*|\\b\\d+[.,][1-9]\\d*)\\s+${UNRESOLVED_PROSE_NOUN}s?\\s+unresolved\\b`, 'i').test(text)) {
+  if (new RegExp(`${POSITIVE_DECIMAL_RE}\\s+unresolved\\b`, 'i').test(text)) return true;
+  if (new RegExp(`${POSITIVE_DECIMAL_RE}\\s+${UNRESOLVED_PROSE_NOUN}s?\\s+unresolved\\b`, 'i').test(text)) {
     return true;
   }
   const unresolvedFieldRe = /["']?\bunresolved_findings["']?\s*[:=]\s*([^\s}]+)/gi;
@@ -587,7 +813,7 @@ function hasUnresolvedProseMarker(text: string): boolean {
   while ((fieldMatch = unresolvedFieldRe.exec(text)) !== null) {
     if (!isZeroValueToken(fieldMatch[1]!)) return true;
   }
-  if (/["']?\bhas_unresolved_findings["']?\s*[:=]\s*["']?(?:true|1)\b/i.test(text)) return true;
+  if (/["']?\bhas_unresolved_findings["']?\s*[:=]\s*["']?(?:true|yes|1)\b/i.test(text)) return true;
   if (/\bhas\s+unresolved\b/i.test(text)) return true;
   // 先擷取 `unresolved [noun] [:|=|｜]` 後的實際數值再判定，避免 `0,1`／`0.1`／`01` 混過且容許句尾 `0.`。
   const kvRe = new RegExp(`\\bunresolved(?:\\s+${UNRESOLVED_PROSE_NOUN}s?\\b)?[ \\t]*[:=|][ \\t]*(?:\\n[ \\t]*)?([^\\s|]+)`, 'gi');
@@ -600,7 +826,8 @@ function hasUnresolvedProseMarker(text: string): boolean {
     const before = text.slice(Math.max(0, m.index - 16), m.index);
     const after = text.slice(m.index + m[0]!.length);
     const hasColonOrEquals = /^[ \t]*[:=]/.test(after);
-    if (!hasColonOrEquals && /\b(?:no|zero|0|without)\s+$/i.test(before)) continue;
+    const hasNotZeroBefore = /\bnot[ \t]+(?:0|zero)[ \t]+$/i.test(before);
+    if (!hasColonOrEquals && !hasNotZeroBefore && /(?:^|[^\w.,])(?:no|zero|(?<![\d.,])0|without)[ \t]+$/i.test(before)) continue;
     const afterKv = /^[ \t]*[:=|]\s*([^\s|]+)/i.exec(after);
     if (afterKv && isZeroValueToken(afterKv[1]!)) continue;
     return true;
@@ -623,7 +850,7 @@ function hasStructuredFailureMarker(text: string): boolean {
 }
 
 function hasActiveProseFailure(body: string): boolean {
-  const activeProse = activeMarkdownLines(body).join('\n');
+  const activeProse = activeMarkdownLines(body, { allowAbruptHtmlCommentClose: true }).join('\n');
   return hasStructuredFailureMarker(activeProse);
 }
 
@@ -676,7 +903,7 @@ export function completedReviewLatchSummary(body: string): StructuredReviewRecei
   const hasUnresolvedCount = parsed.unresolved_findings !== undefined;
   const hasUnresolvedFlag = parsed.has_unresolved_findings !== undefined;
   if (!hasUnresolvedCount && !hasUnresolvedFlag) return null;
-  if (hasUnresolvedCount && (typeof parsed.unresolved_findings !== 'number' || !Number.isSafeInteger(parsed.unresolved_findings) || parsed.unresolved_findings !== 0)) {
+  if (hasUnresolvedCount && (typeof parsed.unresolved_findings !== 'number' || !Number.isSafeInteger(parsed.unresolved_findings) || parsed.unresolved_findings !== 0 || Object.is(parsed.unresolved_findings, -0))) {
     return null;
   }
   if (hasUnresolvedFlag && parsed.has_unresolved_findings !== false) return null;
@@ -692,16 +919,24 @@ export function completedReviewLatchSummary(body: string): StructuredReviewRecei
 
   const visibleCommit = reviewedCommit(body);
   if (!visibleCommit || !fullSha.startsWith(visibleCommit)) return null;
-  // 檢查可見 commit 標記行本身不含隱形字元，防止行尾或前綴藏匿混淆字元。
-  const rawActiveCommitLines = activeMarkdownLines(body, { stripQuotesAndIndent: true, stripInlineCode: true });
-  for (let i = 0; i < rawActiveCommitLines.length; i++) {
-    if (/\*\*Reviewed commit:\*\*/i.test(rawActiveCommitLines[i]!)) {
-      if (hasInvisibleChars(rawActiveCommitLines[i]!)) return null;
-      if (rawActiveCommitLines[i + 1] && /`[0-9a-f]{7,40}`/i.test(rawActiveCommitLines[i + 1]!) && hasInvisibleChars(rawActiveCommitLines[i + 1]!)) {
+  // 確認可見 commit 標記未藏於折疊容器（如 `<details>`/`<code>`/`<pre>`）內，並檢查該行無隱形字元。
+  const visibleOutsideContainers = activeMarkdownLines(body.replace(/\r\n/g, '\n'), {
+    stripQuotesAndIndent: true,
+    stripInlineCode: true,
+    stripRawHtmlType1: true,
+    stripHtmlContainers: true,
+  });
+  let foundVisibleCommitLine = false;
+  for (let i = 0; i < visibleOutsideContainers.length; i++) {
+    if (/\*\*Reviewed commit:\*\*/i.test(visibleOutsideContainers[i]!)) {
+      foundVisibleCommitLine = true;
+      if (hasInvisibleChars(visibleOutsideContainers[i]!)) return null;
+      if (visibleOutsideContainers[i + 1] && /`[0-9a-f]{7,40}`/i.test(visibleOutsideContainers[i + 1]!) && hasInvisibleChars(visibleOutsideContainers[i + 1]!)) {
         return null;
       }
     }
   }
+  if (!foundVisibleCommitLine) return null;
 
   // 檢查有效正文（排除圍欄程式碼與 HTML 註解，保留引用區塊與一般文字）不含速率限制、額度耗盡、未完成或未解意見警示。
   if (hasActiveProseFailure(body)) return null;
@@ -724,7 +959,7 @@ export function isStructuredSummary(body: string): boolean {
   if (isCodexSummary(body) || isReviewLatchSummary(body)) return true;
   const collapsed = stripInvisible(body);
   const spaced = body.replace(INVISIBLE_RE, ' ');
-  if (!VENDOR_SUMMARY_MARKER_RE.test(collapsed) && !VENDOR_SUMMARY_MARKER_RE.test(spaced)) return false;
+  if (!hasVendorSummaryComment(collapsed) && !hasVendorSummaryComment(spaced)) return false;
   // 其他已知審查機器人摘要標記若夾帶未完成／額度／速率限制／未解意見或未知 review-state: 欄位，亦須視為異常結構化摘要（fail closed）。
   return /review[-_ ]state:/i.test(collapsed) || /review[-_ ]state:/i.test(spaced) || hasStructuredFailureMarker(body);
 }
@@ -736,6 +971,15 @@ export function completedStructuredSummary(body: string): CompletedStructuredSum
     if (BIDI_CONTROL_RE.test(body)) return null;
     const codex = completedCodexSummary(body);
     if (!codex) return null;
+    // 若 Security Review 表格列明示失敗、略過、中止或仍執行中，即便 JSON 欄位宣稱完成仍必須拒收。
+    const securityRows = activeMarkdownLines(body.split('\n').slice(2).join('\n'), { stripRawHtmlType1: true })
+      .filter((line) => /^\|[^|]*\*\*Security Review\*\*[^|]*\|/i.test(line));
+    for (const row of securityRows) {
+      const statusCell = row.split('|')[2] ?? '';
+      if (/❌|⚠️|\b(?:failed|error|skipped|aborted|in[\s_-]+progress|pending|incomplete|timed[\s_-]*out)\b/i.test(statusCell)) {
+        return null;
+      }
+    }
     if (hasActiveProseFailure(body)) return null;
     return { format: 'codex-v1', provider: 'codex', sha: codex.sha, at: codex.at };
   }

@@ -10,6 +10,7 @@ import {
   isReviewLatchSummary,
   isStructuredSummary,
   parsePolicy,
+  reviewedCommit,
   structuredReviewedCommit,
   type Policy,
   type Snapshot,
@@ -710,5 +711,104 @@ describe('Round 1 hardening: list fences, raw HTML blocks, escaped backticks, co
     }
 
     expect(completedReviewLatchSummary(receiptBody({}, { footer: 'Unresolved findings: 0.' }))?.commit_sha).toBe(HEAD);
+  });
+});
+
+describe('Round 2 hardening: CommonMark list-item fence dedent/tabs, multi-line HTML containers, abrupt comments, .0 decimals, and multi-line vendor banners', () => {
+  test('55. closes list-item fences on dedent, treats 5+ space indent after list marker as indented code, and supports tab-indented closing fences', () => {
+    const short = HEAD.slice(0, 7);
+    expect(reviewedCommit(`- \`\`\`\n  foo\n\n**Reviewed commit:** \`${short}\``)).toBe(short);
+
+    for (const badBody of [
+      receiptBody({}, { footer: '- ```text\n  example\n\nRate limit exceeded!' }),
+      receiptBody({}, { footer: '- ```text\n  example\nRate limit exceeded!' }),
+      receiptBody({}, { footer: '-     ```\n  foo\nRate limit exceeded!' }),
+      receiptBody({}, { footer: '-\t```\n\tfoo\n\t```\nRate limit exceeded!' }),
+      `${codexSummary(HEAD)}\n- \`\`\`text\n  example\n\nRate limit exceeded!`,
+      `${codexSummary(HEAD)}\n-\t\`\`\`\n\tfoo\n\t\`\`\`\nRate limit exceeded!`,
+    ]) {
+      expect(completedStructuredSummary(badBody)).toBeNull();
+    }
+  });
+
+  test('56. blocks receipts inside multi-line HTML tags, commented closing tags, non-void self-closing tags, and type6 HTML comments', () => {
+    const commitLine = `**Reviewed commit:** \`${HEAD.slice(0, 7)}\``;
+    const rawReceipt = receiptBody({}, { commitLine: '' });
+    for (const hidden of [
+      `<details\n  open>\n\n${rawReceipt}\n</details>\n${commitLine}`,
+      `<details\nclass="example">\n\n${rawReceipt}\n</details>\n${commitLine}`,
+      `<code\n  class="x">\n\n${rawReceipt}\n</code>\n${commitLine}`,
+      `<details open>\n<!--\n</details>\n-->\n\n${rawReceipt}\n${commitLine}`,
+      `<div>\n<!-- open comment\n\n${rawReceipt}\n-->\n</div>\n${commitLine}`,
+      `<details/>\n\n${rawReceipt}\n</details>\n${commitLine}`,
+      `<pre>\n<!-- </pre> -->\n${rawReceipt}\n</pre>\n${commitLine}`,
+      `<pre>\n</pre> <!-- open\n${rawReceipt}\n-->\n${commitLine}`,
+      `<!-- open\n--> <code>\n${rawReceipt}\n</code>\n${commitLine}`,
+    ]) {
+      expect(completedReviewLatchSummary(hidden)).toBeNull();
+    }
+  });
+
+  test('57. rejects .0 decimal unresolved counts, "not 0 unresolved findings", and has_unresolved_findings: "yes"', () => {
+    for (const badFooter of [
+      '1.0 unresolved findings',
+      '2.0 unresolved findings',
+      '1,0 unresolved findings',
+      '10.0 unresolved issues',
+      '1.0 findings unresolved',
+      'not 0 unresolved findings',
+      'has_unresolved_findings: "yes"',
+    ]) {
+      expect(completedReviewLatchSummary(receiptBody({}, { footer: badFooter }))).toBeNull();
+      expect(completedStructuredSummary(`${codexSummary(HEAD)}\n${badFooter}`)).toBeNull();
+    }
+  });
+
+  test('58. detects multi-line vendor HTML comments, passive failure phrasings, and failed codex Security Review rows', () => {
+    const p = structuredPolicy(['coderabbit-bot[bot]', 'codex-bot[bot]'], 1);
+    const t = '2026-01-02T01:00:00.000Z';
+    for (const badVendor of [
+      '<!--\nThis is an auto-generated comment: summarize by coderabbit.ai\n-->\nReview aborted',
+      '<!--\nclaude-code-review\n-->\nAPI quota has been exceeded',
+      '<!-- coderabbit-summary -->\nPaused due to rate limiting.',
+      '<!-- claude-code-review -->\nReview could not be completed.',
+    ]) {
+      expect(isStructuredSummary(badVendor)).toBe(true);
+      const s = snapshot();
+      s.reviews = [
+        { login: 'coderabbit-bot[bot]', state: 'APPROVED', commit: HEAD, body: 'Clean approval', at: t },
+        { login: 'coderabbit-bot[bot]', state: 'COMMENTED', commit: HEAD, body: badVendor, at: t },
+      ];
+      expect(currentReviewers(s, p)).toEqual([]);
+    }
+
+    const codexFailedSecurity = `${codexSummary(HEAD)}\n| 🔒 **Security Review** | ❌ **Failed** | \`${HEAD.slice(0, 7)}\` | Error |`;
+    expect(completedStructuredSummary(codexFailedSecurity)).toBeNull();
+  });
+
+  test('59. prevents HTML5 abrupt comments and quoted attribute "<!--" from swallowing trailing failure prose', () => {
+    for (const tricky of [
+      '<!--> Rate limit exceeded!',
+      '<!---> Rate limit exceeded!',
+      '<!-- note --!> Rate limit exceeded!',
+      '<span title="<!--"></span> Rate limit exceeded!',
+    ]) {
+      expect(completedReviewLatchSummary(receiptBody({}, { footer: tricky }))).toBeNull();
+    }
+  });
+
+  test('60. rejects Reviewed commit hidden solely inside <details> and JSON -0 unresolved_findings', () => {
+    const hiddenCommit = [
+      receiptBody({}, { commitLine: '' }),
+      '<details><summary>Metadata</summary>',
+      '',
+      `**Reviewed commit:** \`${HEAD.slice(0, 7)}\``,
+      '',
+      '</details>',
+    ].join('\n');
+    expect(completedReviewLatchSummary(hiddenCommit)).toBeNull();
+
+    const negZeroJson = `{"schemaVersion":1,"provider":"claude-code","status":"completed","commit_sha":"${HEAD}","unresolved_findings":-0}`;
+    expect(completedReviewLatchSummary(receiptBody({}, { rawJson: negZeroJson }))).toBeNull();
   });
 });

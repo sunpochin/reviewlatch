@@ -13,7 +13,7 @@ Read only the area you are changing.
 | CLI and language | `src/cli.ts`, `src/i18n.ts` | README, `tests/unit/cli.test.ts` |
 | Agent integration | `action.yml`, `examples/review-gate.yml`, `integrations/antigravity-plugin/` | [Workflow](docs/agent-workflow.md), [Antigravity Plugin](integrations/antigravity-plugin/README.md), `tests/unit/review-loop.test.ts` |
 
-Run `bun run test` (isolated Bun tests) and `bun run demo`. Build smoke check: `bun build src/cli.ts --target=bun --outfile=/tmp/reviewlatch-cli.js`. No runtime or development dependencies are required for these commands.
+Run `bun run test` (isolated Bun tests) and `bun run demo`. Build smoke checks: `bun run smoke:node` (builds zero-dep Node ESM bundles `dist/cli.mjs` and `dist/index.mjs` from `src/bin.ts` and `src/index.ts`) and `bun build src/cli.ts --target=bun --outfile=/tmp/reviewlatch-cli.js`. No runtime or development dependencies are required for these commands. `src/bin.ts` exists separately from `src/cli.ts` because `bun build --target=node` compiles `import.meta.main` into `__require.main`, which fails in Node ESM; keeping `dist/` gitignored and generated via `prepack` avoids committing build artifacts to source control.
 
 The adapter invokes `gh api` with argv arrays, never a shell command. GraphQL connections are paginated separately; REST uses `--paginate --slurp`. Missing evidence is an error. Check runs keep their GitHub App identity; classic statuses have no pinned app identity. Snapshot and policy format versions are currently `1`.
 

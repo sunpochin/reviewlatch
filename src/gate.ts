@@ -118,8 +118,11 @@ const NEGATION_BEFORE_MARKER_RE = /\b(?:not|never|did\s+not|didn't|without|no\s+
 
 // 從原閘門抽出：只認明確且不在註解、引用、程式碼區塊、否定語句或多重衝突聲明中的 commit 證據。
 export function reviewedCommit(body: string): string | null {
-  if (typeof body !== 'string' || body.includes('\r')) return null;
-  const lines = activeMarkdownLines(body, { stripQuotesAndIndent: true, stripInlineCode: true });
+  if (typeof body !== 'string') return null;
+  // GitHub 網頁表單與部分 API 回應會保留配對 CRLF，先正規化為 LF；仍拒絕任何孤立裸 CR（\r）以防行邊界混淆。
+  const normalized = body.replace(/\r\n/g, '\n');
+  if (normalized.includes('\r')) return null;
+  const lines = activeMarkdownLines(normalized, { stripQuotesAndIndent: true, stripInlineCode: true });
   const matches: Array<{ sha: string; prefix: string }> = [];
   for (const line of lines) {
     REVIEWED_COMMIT_RE.lastIndex = 0;

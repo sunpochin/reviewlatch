@@ -1,5 +1,5 @@
 /*
-檔案用途：紅藍對抗基準與回歸測試套件（涵蓋 8 大類、322 個純合成對抗案例與良性對照組）；所在層：單元測試。
+檔案用途：紅藍對抗基準與回歸測試套件（涵蓋 8 大類、323 個純合成對抗案例與良性對照組）；所在層：單元測試。
 主要關聯：src/model.ts、src/policy.ts、src/checks.ts、src/readiness.ts、src/gate.ts、src/github.ts、src/delivery.ts、src/review-loop.ts、src/review-post.ts、src/threads-write.ts、src/cli.ts、src/i18n.ts、tests/fixtures.ts。
 */
 import { spawnSync } from 'node:child_process';
@@ -2692,5 +2692,14 @@ describe('Round 3: PR Review Loop Regression & Hardening (Codex + AGY Clean Revi
     expect(reviewedCommit(`<!-- note -->\nExample \`\`\n**Reviewed commit:** \`0000000\`\n\`\`\n\n**Reviewed commit:** \`${short}\``)).toBe(short);
     expect(reviewedCommit(`> quoted intro\nExample \`\` **Reviewed commit:** \`0000000\` \`\`\n\n**Reviewed commit:** \`${short}\``)).toBe(short);
     expect(reviewedCommit(`\nExample \`\` **Reviewed commit:** \`0000000\` \`\`\n\n**Reviewed commit:** \`${short}\``)).toBe(short);
+  });
+
+  test('[R3-17] reviewedCommit normalizes paired CRLF line endings while still rejecting standalone bare CR', () => {
+    const short = HEAD.slice(0, 7);
+    expect(reviewedCommit(`Review complete.\r\n\r\n**Reviewed commit:** \`${short}\``)).toBe(short);
+    expect(reviewedCommit(`<!-- header -->\r\nExample \`\` **Reviewed commit:** \`0000000\` \`\`\r\n\r\n**Reviewed commit:** \`${short}\``)).toBe(short);
+    expect(reviewedCommit(`<!-- header -->\r\n\`\`\r\n**Reviewed commit:** \`${short}\`\r\n\`\``)).toBeNull();
+    expect(reviewedCommit(`Did not complete\r**Reviewed commit:** \`${short}\``)).toBeNull();
+    expect(reviewedCommit(`Review complete.\r\r\n**Reviewed commit:** \`${short}\``)).toBeNull();
   });
 });

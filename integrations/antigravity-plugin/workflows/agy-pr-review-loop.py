@@ -13,6 +13,8 @@ import tempfile
 from urllib.parse import urlparse
 
 ALLOWED_MODELS = {"inherit", "pro", "flash", "flash_lite"}
+ALLOWED_REVIEW_VENDORS = {"codex", "claude", "gemini", "alternate", "self"}
+DEFAULT_CROSS_VENDOR_ORDER = ["codex", "claude", "alternate", "self"]
 # 使用 \Z 而非 $，避免 Python re.match 放行尾端換行字元（例如 "main\n"）。
 SHA_RE = re.compile(r"^[0-9a-f]{40}\Z")
 REPO_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9-]*/[a-zA-Z0-9][a-zA-Z0-9_.-]*\Z")
@@ -25,6 +27,18 @@ def require_model(name: str, default: str) -> str:
     if not isinstance(value, str) or value not in ALLOWED_MODELS:
         raise ValueError(f"{name} must be one of {sorted(ALLOWED_MODELS)}, got {value!r}")
     return value
+
+
+def require_vendor_order(value) -> list[str]:
+    if not isinstance(value, list) or not value:
+        raise ValueError(f"cross_vendor_order must be a non-empty list of {sorted(ALLOWED_REVIEW_VENDORS)}")
+    deduped: list[str] = []
+    for item in value:
+        if not isinstance(item, str) or item not in ALLOWED_REVIEW_VENDORS:
+            raise ValueError(f"cross_vendor_order item must be one of {sorted(ALLOWED_REVIEW_VENDORS)}, got {item!r}")
+        if item not in deduped:
+            deduped.append(item)
+    return deduped
 
 
 def require_positive_int(value, name: str) -> int:
@@ -125,6 +139,16 @@ raw_skip = args.get("skip_implement", False)
 if not isinstance(raw_skip, bool):
     raise ValueError(f"skip_implement must be a boolean, got {raw_skip!r}")
 skip_implement = raw_skip
+raw_cross_vendor = args.get("cross_vendor_review", False)
+if not isinstance(raw_cross_vendor, bool):
+    raise ValueError(f"cross_vendor_review must be a boolean, got {raw_cross_vendor!r}")
+# 跨廠商複審預設為選配（opt-in），只有在使用者明確授權對 BLOCKED_GATE 繼續修時才開啟，以維持唯讀與無 @codex 不變量。
+cross_vendor_review = raw_cross_vendor
+cross_vendor_order = (
+    require_vendor_order(args.get("cross_vendor_order"))
+    if "cross_vendor_order" in args
+    else list(DEFAULT_CROSS_VENDOR_ORDER)
+)
 
 
 PREPARE_SCHEMA = {
@@ -251,6 +275,17 @@ async def run_loop(scope):
             prev_line = f'  "previousCommentUrl": {json.dumps(previous_comment_url)},' if previous_comment_url else ""
             payload_path = os.path.join(payload_dir, f"agy-review-pr{active_pr}-r{round_idx}.json")
             q_payload = shlex.quote(payload_path)
+            cross_vendor_note = ""
+            if cross_vendor_review:
+                order_desc = " -> ".join(cross_vendor_order)
+                cross_vendor_note = f"""
+7. Cross-vendor second opinion is ENABLED (`{order_desc}`):
+   - Obtain a strictly READ-ONLY independent review from a vendor different from the fixer following `{order_desc}`:
+     - `codex` (OpenAI GPT): run `codex exec -C {q_wt} --sandbox read-only --ephemeral "Review PR #{active_pr} diff {merge_base_sha}..{head_sha} against AGENTS.md and list P0/P1/impactClass vs non-impact P2/P3 findings."` (or `codex exec review --base {q_base}`).
+     - `claude` (Anthropic Claude): run `claude -p --permission-mode plan "Review PR #{active_pr} diff {merge_base_sha}..{head_sha} in {q_wt} against AGENTS.md and list P0/P1/impactClass vs non-impact P2/P3 findings."`.
+     - `gemini` / `alternate` / `self`: perform the full clean-context review in this zero-history reviewer context (or another model tier).
+   - If a vendor fails due to quota/rate limit (`429`, `quota`, `rate limit`, `usage limit`, `capacity`, `credit balance`) or CLI unavailability, immediately fall back to the next entry in `{order_desc}` until one succeeds (ending with clean-context self review if all external reviewers fail).
+   - Record the actual reviewer vendor/model and any fallback reason inside `summary` (never include `@codex` anywhere in any posted field)."""
             review_prompt = f"""Independent clean-context PR review (Round {round_idx}/{max_rounds}) for PR #{active_pr} ({q_repo}).
 You have NO prior implementation context. Act as an adversarial read-only reviewer in {q_wt}.
 1. Read AGENTS.md and {q_cfg}.
@@ -260,7 +295,7 @@ You have NO prior implementation context. Act as an adversarial read-only review
 5. Never include "@codex" anywhere in any field.
 6. Write payload JSON to `{payload_path}` matching ReviewRoundPayload schema (`prNumber={active_pr}`, `round={round_idx}`, `maxRounds={max_rounds}`, `baseRef={json.dumps(base_ref)}`, `reviewerContext="workflow-agent"`, {prev_line} `highRiskNotice={json.dumps(high_risk)}`) and post via:
    `cd {q_wt} && bun --no-env-file {q_cli} review-post --input {q_payload} --repo {q_repo} --execute --json`
-   Do NOT modify repo files, resolve threads, or merge. Return REVIEW_SCHEMA JSON via finish."""
+   Do NOT modify repo files, resolve threads, or merge. Return REVIEW_SCHEMA JSON via finish.{cross_vendor_note}"""
 
             rev = await agent(
                 review_prompt,

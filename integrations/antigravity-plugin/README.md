@@ -31,3 +31,12 @@ cp -R integrations/antigravity-plugin/* ~/.gemini/config/plugins/agy-pr-review-l
 ```
 
 啟用後，本外掛在**已獲授權且尚未完成的審查／修復步驟**觸發上下文交接時，會要求 AI Agent 先以 `write_file` 將五段式交接草稿與續跑指令寫入 `<artifactDir>/scratch/`（`handoff-note.md` 與 `continue-prompt.txt`），再於 `handoff_session.py relay --automatic --mode continue` 中僅傳入 `--anchor-file` 與 `--continue-prompt-file` 路徑（避免將自然語言塞進 shell heredoc 或 inline `--continue-prompt` 字串而誤觸宿主靜態指令安全掃描器），帶上 `PR 編號、隔離 worktree 路徑、40 字元 HEAD SHA 與目前輪次（1..3）` 無縫續跑；但一旦抵達 **3 輪停損（`round >= 3`）、爭議審查意見、未授權合併或 `--release` 發布閘門**，仍強制退回 `--mode idle`（同樣先寫檔再傳 `--anchor-file`）停下等待人類決策，絕不因換新 Session 而重算輪次或自動升權。
+
+## BLOCKED_GATE「繼續修」跨廠商複審與配額降級
+
+<!-- 記錄使用者明確要求對 BLOCKED_GATE 繼續修之後的跨廠商審查與降級策略，避免單一模型盲點與配額鎖死。 -->
+當 PR 或工作會話停在 `BLOCKED_GATE`（例如達 3 輪停損、有爭議意見或 reviewer 配額已滿）且使用者明確指示**「繼續修」**時，修完後不得只用原開發上下文自己審自己，而會依下列順序執行唯讀複審：
+
+1. **優先找不同公司的模型複審**：預設開發為 Gemini 時，先嘗試 OpenAI GPT（本機唯讀 `codex exec --sandbox read-only --ephemeral`／`codex exec review` 或未滿配額之 `@codex review`），其次嘗試 Anthropic Claude（唯讀 `claude -p --permission-mode plan`）。
+2. **遇到 Quota / Rate Limit 自動降級**：若該廠商回報配額耗盡（`429`、`quota`、`rate limit`、`usage limit`、`capacity`）或 CLI 不可用，立即依序改用：次順位跨廠商模型 → 同廠商其他層級模型 → **乾淨上下文自身模型**（全新零歷史的 `research` subagent）。
+3. **審計留痕與安全不變量**：所有外部審查僅限唯讀檢視，嚴禁修改檔案或於 `reviewlatch` payload／回覆夾帶 `@codex`，並於審查摘要與最終回報寫明實際使用的模型與降級原因。

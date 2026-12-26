@@ -198,3 +198,17 @@ test('antigravity plugin documents conditional compaction-guard auto-continue wi
   expect(skillText).not.toMatch(/--continue-prompt\s+["'<]/);
   expect(skillText).not.toMatch(/--reply\s+["'<]/);
 });
+
+test('antigravity plugin defines opt-in cross-vendor BLOCKED_GATE re-review and quota fallback', async () => {
+  // 驗證公開外掛同時具備跨廠商複審、配額降級與唯讀／禁夾帶 @codex 不變量。
+  const skillText = await Bun.file(new URL('../../integrations/antigravity-plugin/skills/agy-pr-review-loop/SKILL.md', import.meta.url)).text();
+  expect(skillText).toContain('BLOCKED_GATE');
+  expect(skillText).toContain('Quota / availability fallback chain');
+  expect(skillText).toContain('strictly **read-only**');
+
+  const workflowText = await Bun.file(new URL('../../integrations/antigravity-plugin/workflows/agy-pr-review-loop.py', import.meta.url)).text();
+  expect(workflowText).toContain('ALLOWED_REVIEW_VENDORS');
+  expect(workflowText).toContain('cross_vendor_review');
+  expect(workflowText).toContain('cross_vendor_order');
+  expect(workflowText).toContain('--sandbox read-only');
+});

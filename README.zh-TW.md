@@ -26,7 +26,7 @@ bun run test
 ## 第一版包含什麼
 
 - 可設定的目標分支、必要 CI、可信任審查者與發布分支。
-- 人工 approval 或帶有 commit 聲明的 Codex 審查證據。
+- 人工 approval、帶有 commit 聲明的 Codex 審查證據，或 `gemini-code-assist[bot]` 零行內意見之 `gemini` 審查證據。
 - PR 狀態摘要與未結案討論清單。
 - 預設唯讀的合併預檢；真的合併必須指定完整 head SHA，送出前再查一次。
 - GitHub Actions adapter，以及可放進各種 AI 工具的工作流程。

@@ -6,7 +6,7 @@ ReviewLatch helps a cooperating caller avoid accidental delivery. It is not a sa
 ## Trusted inputs
 
 - The executable and policy must come from a trusted, reviewed revision.
-- Reviewer logins must identify people or integrations your team trusts. A bot's commit marker is a freshness signal, not a guarantee of review quality.
+- Reviewer logins must identify people or integrations your team trusts. A bot's commit marker or zero-inline-comment `## Code Review` signal is a freshness/completion check, not a guarantee of review quality. In `gemini` mode, `collectSnapshot` fetches `/pulls/<N>/comments` and fails closed if a trusted review lacks an `id` or a trusted bot inline comment lacks `pull_request_review_id`, and `evaluate` requires `inlineCommentCount === 0` so resolved old threads cannot mask new inline findings on the current head.
 - Prefer GitHub App-pinned required checks. A name-only classic status can be created by other actors with status-write access.
 - GitHub CLI authentication supplies authority. Read-only commands need access to contents, checks/statuses, and pull requests. Publishing needs commit-status write permission; merge needs the normal repository merge permission. Use the least privilege appropriate to the command.
 

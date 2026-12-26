@@ -9,7 +9,7 @@ Use [the example](../examples/reviewlatch.json) as a starting point. JSON does n
 | `baseBranches` | Nonempty allowlist of branches this tool may consider. |
 | `releaseBranches` | Subset requiring `--release` for merge readiness; may be empty. |
 | `requiredChecks` | Nonempty list of `{ "name": "test", "appId": 15368 }`. Use the actual check name and app ID from your repository. |
-| `review.kind` | `approval` for formal GitHub approvals; `codex` for explicitly versioned review evidence. |
+| `review.kind` | `approval` for formal GitHub approvals; `codex` for explicitly versioned review evidence; `gemini` for `gemini-code-assist[bot]` zero-inline-comment reviews on the current head. |
 | `review.logins` | Trusted GitHub logins, case-insensitive. PR authors cannot count as their own reviewer. |
 | `review.minimum` | Number of distinct trusted reviewers, at least one. |
 | `mergeMethod` | `merge`, `squash`, or `rebase`; the repository must allow it. |
@@ -19,6 +19,10 @@ Unknown policy keys and missing fields are errors. `requiredChecks[].appId` must
 `approval` uses the review's `commit_id`, state, author, and submission time. Ordinary later comments do not revoke an approval. A later dismissal or change request does. Retargeting the PR invalidates all earlier evidence, including retargeting away and back.
 
 `codex` additionally requires `**Reviewed commit:**` followed by a backtick-quoted 7–40 character hexadecimal SHA. Formal reviews must bind that marker to their `commit_id`; standalone comments must resolve the abbreviated SHA through GitHub to the exact full head. Only configured logins count. A version marker proves a review round occurred, not that every finding is correct or fixed: unresolved threads and changes-requested reviews are separate blockers. Reviewers remain responsible for substantive assessment.
+
+`gemini` targets bots such as `gemini-code-assist[bot]` that submit `COMMENTED` pull request reviews without a `**Reviewed commit:**` marker. It fails closed: the trusted reviewer's latest review on the exact current `head` (after `lastBaseChange`) must start with `## Code Review`, carry no quota/failure error message, and have **0 inline pull request review comments** (`inlineCommentCount === 0`) as well as 0 unresolved review threads. Any review with inline comments, missing review/comment correlation IDs, or missing `inlineCommentCount` is rejected.
+
+`review-post` and `threads` mutation inputs also block accidental `@codex` mentions and `/gemini` bot slash commands (such as `/gemini review`, `/gemini summary`, `/gemini help`, or standalone `/gemini`) so independent review comments and thread replies do not unexpectedly trigger GitHub bot reruns.
 
 Keep policy outside an untrusted PR checkout. A contributor who can replace the policy or the executable can replace the decision. Protect policy changes with CODEOWNERS/review rules appropriate to your team. This toolkit does not install repository rules automatically.
 

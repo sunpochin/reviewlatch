@@ -1,12 +1,14 @@
 /* 檔案用途：驗證獨立審查 payload、停損決策、行內 thread 降級與預設 dry-run 寫入邊界；所在層：單元測試；主要關聯：review-loop.ts、review-post.ts。 */
 import { expect, test } from 'bun:test';
 import {
+  assertNoGeminiCommand,
   buildInlineThreadApiArgs,
   evaluateRoundDecision,
   formatPrSummaryComment,
   isBlockingFinding,
   validateReviewPayload,
 } from '../../src/review-loop.ts';
+import { validateReplyBody } from '../../src/threads-write.ts';
 import { OperationError } from '../../src/github.ts';
 import { postReviewRound } from '../../src/review-post.ts';
 import { HEAD, BASE } from '../fixtures.ts';
@@ -211,15 +213,21 @@ test('antigravity plugin defines opt-in cross-vendor BLOCKED_GATE re-review and 
     expect(doc).toContain('--sandbox read-only');
     expect(doc).toContain('--disallowedTools Edit,Write,NotebookEdit,Bash');
     expect(doc).toContain('ReviewRoundPayload.reviewerModel');
+    expect(doc).toContain('gemini-code-assist[bot]');
     expect(doc).not.toContain('@codex review');
   }
   expect(skillText).toContain('Quota / availability fallback chain');
   expect(skillText).toContain('strictly **read-only**');
+  expect(skillText).toContain('trigger_gemini_review');
+  expect(readmeText).toContain('trigger_gemini_review');
 
   expect(workflowText).toContain('ALLOWED_REVIEW_VENDORS');
   expect(workflowText).toContain('ALLOWED_FIXER_VENDORS');
   expect(workflowText).toContain('cross_vendor_review');
   expect(workflowText).toContain('cross_vendor_order');
+  expect(workflowText).toContain('trigger_gemini_review');
+  expect(workflowText).toContain('build_gemini_assist_prompt');
+  expect(workflowText).toContain('GEMINI_ASSIST_SCHEMA');
   expect(workflowText).toContain('--sandbox read-only');
   expect(workflowText).toContain('--disallowedTools Edit,Write,NotebookEdit,Bash');
   expect(workflowText).toContain('ReviewRoundPayload.reviewerModel');
@@ -280,6 +288,16 @@ prompt_disabled = build_review_prompt(
 assert "4. Classify findings" in prompt_disabled
 assert "6. Write payload JSON" in prompt_disabled
 assert "Unless Step 4 failed closed" not in prompt_disabled
+assert trigger_gemini_review is False
+
+gemini_prompt = build_gemini_assist_prompt(
+    active_pr=7, q_repo="example-org/example-app", q_wt=shlex.quote(special_wt),
+    q_cfg="reviewlatch.json", q_cli="src/cli.ts", head_sha="a" * 40, round_idx=1, max_rounds=3,
+)
+assert "gemini-code-assist[bot]" in gemini_prompt
+assert "inline_comment_count == 0" in gemini_prompt
+assert "unresolved_thread_count == 0" in gemini_prompt
+assert "GEMINI_ASSIST_SCHEMA" in gemini_prompt
 `;
   const proc = Bun.spawnSync(['python3', '-B', '-c', pyCheck], {
     cwd: repoCwd,
@@ -288,9 +306,11 @@ assert "Unless Step 4 failed closed" not in prompt_disabled
   });
   expect(proc.exitCode).toBe(0);
 
-  // 驗證 cross_vendor_review 拒絕字串 "false"、不合法 fixer_vendor 與過濾後空清單。
+  // 驗證 cross_vendor_review 與 trigger_gemini_review 拒絕字串布林值、不合法 fixer_vendor 與過濾後空清單。
   for (const [badArgs, expectedMsg] of [
     [{ pr_number: 7, worktree_path: repoCwd, repo_slug: 'example-org/example-app', cross_vendor_review: 'false' }, 'cross_vendor_review must be a boolean'],
+    [{ pr_number: 7, worktree_path: repoCwd, repo_slug: 'example-org/example-app', trigger_gemini_review: 'true' }, 'trigger_gemini_review must be a boolean'],
+    [{ pr_number: 7, worktree_path: repoCwd, repo_slug: 'example-org/example-app', trigger_gemini_review: 1 }, 'trigger_gemini_review must be a boolean'],
     [{ pr_number: 7, worktree_path: repoCwd, repo_slug: 'example-org/example-app', fixer_vendor: 'openai' }, 'fixer_vendor must be one of'],
     [{ pr_number: 7, worktree_path: repoCwd, repo_slug: 'example-org/example-app', cross_vendor_review: true, fixer_vendor: 'codex', cross_vendor_order: ['codex'] }, 'no eligible reviewer'],
   ] as const) {
@@ -307,5 +327,33 @@ ${workflowText.slice(workflowText.indexOf('ALLOWED_MODELS ='), prefixEnd)}
     });
     expect(badProc.exitCode).not.toBe(0);
     expect(badProc.stderr.toString()).toContain(expectedMsg);
+  }
+});
+
+test('assertNoGeminiCommand blocks /gemini slash commands while allowing benign repo and config paths', () => {
+  for (const cmd of [
+    '/gemini review',
+    '/gemini summary',
+    '/gemini help',
+    '/gemini',
+    'Please check\n  /gemini\nthanks',
+    '/<!-- x -->gemini review',
+    '&#47;gemini review',
+    '/\u0261em\u0456n\u0456 review',
+  ]) {
+    expect(() => assertNoGeminiCommand(cmd, 'detail')).toThrow('geminiCommand:detail');
+  }
+  expect(() => validateReviewPayload(basePayload({ baseRef: '/gemini review' }))).toThrow('geminiCommand:baseRef');
+  expect(() => validateReplyBody('Fixed in abcdef1\n/gemini review')).toThrow('geminiCommand:reply');
+
+  for (const benign of [
+    '.gemini/agents/foo.md',
+    'google-gemini/gemini-cli',
+    '/Users/example/.gemini/config',
+    '/gemini/foo.ts',
+    'Fixed in abcdef1: verified with gemini-code-assist checks.',
+  ]) {
+    expect(() => assertNoGeminiCommand(benign, 'detail')).not.toThrow();
+    expect(() => validateReplyBody(benign)).not.toThrow();
   }
 });

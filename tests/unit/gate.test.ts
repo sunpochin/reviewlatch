@@ -1,6 +1,6 @@
 /* 檔案用途：驗證放行與失效邊界；所在層：單元測試；主要關聯：gate.ts。 */
 import { describe, expect, test } from 'bun:test';
-import { completedCodexSummary, evaluate, reviewedCommit } from '../../src/gate.ts';
+import { completedCodexSummary, evaluate, isCleanGeminiReview, isGeminiReview, reviewedCommit } from '../../src/gate.ts';
 import { parsePolicy } from '../../src/policy.ts';
 import { parseSnapshot } from '../../src/model.ts';
 import { HEAD, policy, snapshot } from '../fixtures.ts';
@@ -52,6 +52,103 @@ describe('review evidence', () => {
     expect(evaluate(s, p).ready).toBe(false);
     s.reviews.push({ ...s.reviews[0]!, login: 'second-example' });
     expect(evaluate(s, p).ready).toBe(true);
+  });
+  test('Gemini mode requires current-head ## Code Review with 0 inline comments and no failure banner', () => {
+    const p = parsePolicy({ ...policy(), review: { kind: 'gemini', logins: ['gemini-code-assist[bot]'], minimum: 1 } });
+    const cleanBody = [
+      '## Code Review',
+      '',
+      'This PR updates quota fallback and rate limit handling. As there are no review comments provided, I have no further feedback to offer.',
+      '',
+      '<sub>**Note:** Security Review did not run due to the size of the PR.</sub>',
+    ].join('\n');
+
+    const s = snapshot();
+    s.reviews = [{
+      login: 'gemini-code-assist[bot]',
+      state: 'COMMENTED',
+      commit: HEAD,
+      body: cleanBody,
+      at: '2026-01-02T00:00:00.000Z',
+      inlineCommentCount: 0,
+    }];
+    expect(isGeminiReview(cleanBody)).toBe(true);
+    expect(isCleanGeminiReview(s.reviews[0]!)).toBe(true);
+    expect(evaluate(s, p)).toEqual({ ready: true, reasons: [], reviewers: ['gemini-code-assist[bot]'] });
+
+    // 缺少 inlineCommentCount 時必須 fail closed。
+    const missingCount = snapshot();
+    missingCount.reviews = [{
+      login: 'gemini-code-assist[bot]',
+      state: 'COMMENTED',
+      commit: HEAD,
+      body: cleanBody,
+      at: '2026-01-02T00:00:00.000Z',
+    }];
+    expect(evaluate(missingCount, p).ready).toBe(false);
+
+    // 即使所有討論串都已結案，若該次審查附帶 inlineCommentCount > 0 仍不可放行。
+    const withInline = snapshot();
+    withInline.threads = [];
+    withInline.reviews = [{
+      login: 'gemini-code-assist[bot]',
+      state: 'COMMENTED',
+      commit: HEAD,
+      body: cleanBody,
+      at: '2026-01-02T00:00:00.000Z',
+      inlineCommentCount: 1,
+    }];
+    expect(evaluate(withInline, p).ready).toBe(false);
+
+    // 配額耗盡或無法完成審查的訊息不可通過。
+    const quotaError = snapshot();
+    quotaError.reviews = [{
+      login: 'gemini-code-assist[bot]',
+      state: 'COMMENTED',
+      commit: HEAD,
+      body: '## Code Review\n\nYou have reached your daily quota limit. Unable to complete code review.',
+      at: '2026-01-02T00:00:00.000Z',
+      inlineCommentCount: 0,
+    }];
+    expect(evaluate(quotaError, p).ready).toBe(false);
+
+    // 空留言或單純回覆留言不能當成有效審查，但較新的失敗／含行內意見審查必須覆寫同時刻或較早的乾淨審查。
+    const emptyReply = snapshot();
+    emptyReply.reviews = [{
+      login: 'gemini-code-assist[bot]',
+      state: 'COMMENTED',
+      commit: HEAD,
+      body: '',
+      at: '2026-01-02T00:00:00.000Z',
+      inlineCommentCount: 0,
+    }];
+    expect(evaluate(emptyReply, p).ready).toBe(false);
+
+    const sameTimestampTie = snapshot();
+    sameTimestampTie.reviews = [
+      { ...s.reviews[0]! },
+      { ...s.reviews[0]!, inlineCommentCount: 2 },
+    ];
+    expect(evaluate(sameTimestampTie, p).ready).toBe(false);
+
+    // 舊 commit、改過 base 分支、未受信任帳號或作者自審皆不可通過。
+    const staleCommit = snapshot();
+    staleCommit.reviews = [{ ...s.reviews[0]!, commit: 'c'.repeat(40) }];
+    expect(evaluate(staleCommit, p).ready).toBe(false);
+
+    const retargeted = snapshot();
+    retargeted.reviews = [{ ...s.reviews[0]! }];
+    retargeted.lastBaseChange = '2026-01-03T00:00:00.000Z';
+    expect(evaluate(retargeted, p).ready).toBe(false);
+
+    const untrusted = snapshot();
+    untrusted.reviews = [{ ...s.reviews[0]!, login: 'another-bot[bot]' }];
+    expect(evaluate(untrusted, p).ready).toBe(false);
+
+    const selfAuthor = snapshot();
+    selfAuthor.author = 'gemini-code-assist[bot]';
+    selfAuthor.reviews = [{ ...s.reviews[0]! }];
+    expect(evaluate(selfAuthor, p).ready).toBe(false);
   });
 });
 describe('merge conditions', () => {

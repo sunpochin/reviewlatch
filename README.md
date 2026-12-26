@@ -27,7 +27,7 @@ The ready example exits `0`; the stale-review example exits `1`. Invalid input o
 
 | Condition | Behavior |
 | --- | --- |
-| Reviewed revision | A trusted, non-author reviewer must have reviewed the exact current head. Retargeting invalidates earlier reviews. |
+| Reviewed revision | A trusted, non-author reviewer must have reviewed the exact current head (`approval`, `codex`, or zero-inline-comment `gemini` modes). Retargeting invalidates earlier reviews. |
 | Review feedback | Unresolved threads and outstanding changes-requested reviews block merging. |
 | Required CI | Every configured check must succeed; checks can be pinned to a GitHub App ID. Missing, skipped, neutral, or unknown results block. |
 | Merge readiness | PR must be open, ready for review, on an allowed base, conflict-free, and reported `CLEAN` by GitHub. |

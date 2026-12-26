@@ -109,3 +109,44 @@ test('isInvalidLineRejection accepts HTTP 422 line/diff_hunk errors and rejects 
   expect(isInvalidLineRejection('gh: Bad Gateway (HTTP 502) request 422 bytes on command line')).toBe(false);
   expect(isInvalidLineRejection('gh: Unprocessable Entity (HTTP 422)\n{"errors":[{"field":"body"}]}')).toBe(false);
 });
+test('gemini mode fetches PR review comments and populates inlineCommentCount per review id', () => {
+  const s = snapshot();
+  const p = { ...policy(), review: { kind: 'gemini' as const, logins: ['gemini-code-assist[bot]'], minimum: 1 } };
+  s.reviews = [
+    { login: 'gemini-code-assist[bot]', state: 'COMMENTED', commit: HEAD, body: '## Code Review\n\nFound an issue.', at: '2026-01-02T00:00:00.000Z' },
+    { login: 'gemini-code-assist[bot]', state: 'COMMENTED', commit: HEAD, body: '## Code Review\n\nNo feedback.', at: '2026-01-02T00:05:00.000Z' },
+  ];
+  const fake = fakeGitHub(s, {
+    reviewComments: [
+      { id: 101, pull_request_review_id: 1, user: { login: 'gemini-code-assist[bot]' } },
+      { id: 102, pull_request_review_id: 1, user: { login: 'gemini-code-assist[bot]' } },
+    ],
+  });
+  const collected = collectSnapshot(fake.run, 'example/project', 7, p);
+  expect(fake.calls.some((a) => a[0]!.includes('/pulls/7/comments?'))).toBe(true);
+  expect(collected.reviews[0]!.inlineCommentCount).toBe(2);
+  expect(collected.reviews[1]!.inlineCommentCount).toBe(0);
+
+  // 非 gemini 模式不應額外請求 /pulls/7/comments?。
+  const approvalFake = fakeGitHub(snapshot());
+  collectSnapshot(approvalFake.run, 'example/project', 7, policy());
+  expect(approvalFake.calls.some((a) => a[0]!.includes('/pulls/7/comments?'))).toBe(false);
+});
+test('gemini mode fails closed when trusted review id or inline comment review id is missing', () => {
+  const s = snapshot();
+  const p = { ...policy(), review: { kind: 'gemini' as const, logins: ['gemini-code-assist[bot]'], minimum: 1 } };
+  s.reviews = [{ login: 'gemini-code-assist[bot]', state: 'COMMENTED', commit: HEAD, body: '## Code Review', at: '2026-01-02T00:00:00.000Z' }];
+
+  const missingReviewIdRun: Runner = (args) => {
+    if (args[0]!.includes('/reviews?')) {
+      return [[{ user: { login: 'gemini-code-assist[bot]' }, state: 'COMMENTED', commit_id: HEAD, body: '## Code Review', submitted_at: '2026-01-02T00:00:00.000Z' }]];
+    }
+    return fakeGitHub(s).run(args);
+  };
+  expect(() => collectSnapshot(missingReviewIdRun, 'example/project', 7, p)).toThrow('github');
+
+  const missingCommentReviewIdFake = fakeGitHub(s, {
+    reviewComments: [{ id: 103, user: { login: 'gemini-code-assist[bot]' } }],
+  });
+  expect(() => collectSnapshot(missingCommentReviewIdFake.run, 'example/project', 7, p)).toThrow('github');
+});

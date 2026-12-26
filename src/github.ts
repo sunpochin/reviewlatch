@@ -3,7 +3,7 @@
 主要關聯：model.ts、gate.ts、delivery.ts；固定 github.com 並以 argv 呼叫，避免 shell 注入。
 */
 import { spawnSync } from 'node:child_process';
-import { array, boolean, InputError, integer, object, parseIsoInstant, parseSnapshot, repository, sha, type Snapshot } from './model.ts';
+import { array, boolean, InputError, integer, isPlainObject, object, parseIsoInstant, parseSnapshot, repository, sha, type Snapshot } from './model.ts';
 import { completedCodexSummary, isCodexSummary, reviewedCommit, sameRevision } from './gate.ts';
 import type { Policy } from './policy.ts';
 
@@ -223,10 +223,46 @@ export function collectSnapshot(run: Runner, repo: string, number: number, polic
   const head = sha(first.headRefOid, 'headRefOid');
   const firstCrossRepo = boolean(first.isCrossRepository, 'isCrossRepository');
   const endpoint = `repos/${repository(repo)}`;
-  const reviews = restPages(run, `${endpoint}/pulls/${number}/reviews?per_page=100`)
-    .filter((r) => r.state !== 'PENDING')
-    .map((r) => ({ login: object(r.user, 'review.user').login, state: r.state,
-      commit: r.commit_id, body: r.body ?? '', at: r.submitted_at }));
+  const rawReviews = restPages(run, `${endpoint}/pulls/${number}/reviews?per_page=100`)
+    .filter((r) => r.state !== 'PENDING');
+  let commentCounts: Map<number, number> | null = null;
+  if (policy.review.kind === 'gemini') {
+    // 僅在 gemini 模式抓行內審查留言並依 pull_request_review_id 計數，確保必須 0 則行內意見才算通過。
+    commentCounts = new Map<number, number>();
+    for (const c of restPages(run, `${endpoint}/pulls/${number}/comments?per_page=100`)) {
+      const reviewId = c.pull_request_review_id;
+      if (typeof reviewId === 'number' && Number.isSafeInteger(reviewId) && reviewId >= 1) {
+        commentCounts.set(reviewId, (commentCounts.get(reviewId) ?? 0) + 1);
+      } else {
+        const commentUser = isPlainObject(c.user) ? c.user.login : undefined;
+        if (typeof commentUser !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9-]*(?:\[[bB][oO][tT]\])?$/.test(commentUser)) {
+          throw new OperationError('github');
+        }
+        if (policy.review.logins.includes(commentUser.toLowerCase())) {
+          throw new OperationError('github');
+        }
+      }
+    }
+  }
+  const reviews = rawReviews.map((r) => {
+    const login = object(r.user, 'review.user').login;
+    const baseReview = {
+      login,
+      state: r.state,
+      commit: r.commit_id,
+      body: r.body ?? '',
+      at: r.submitted_at,
+    };
+    if (policy.review.kind === 'gemini') {
+      if (typeof r.id === 'number' && Number.isSafeInteger(r.id) && r.id >= 1) {
+        return { ...baseReview, inlineCommentCount: commentCounts!.get(r.id) ?? 0 };
+      }
+      if (typeof login === 'string' && policy.review.logins.includes(login.toLowerCase())) {
+        throw new OperationError('github');
+      }
+    }
+    return baseReview;
+  });
   if (policy.review.kind === 'codex') {
     const resolved = new Map<string, string>();
     for (const comment of restPages(run, `${endpoint}/issues/${number}/comments?per_page=100`)) {

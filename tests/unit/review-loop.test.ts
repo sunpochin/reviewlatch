@@ -188,4 +188,13 @@ test('antigravity plugin documents conditional compaction-guard auto-continue wi
   }
   expect(skillText).toContain('round >= 3');
   expect(skillText).toContain('Never infer new merge or release authorization from a session handoff.');
+
+  // 強制改用檔案參數（--anchor-file / --continue-prompt-file / --body-file），防止自然語言透過 shell heredoc 或 inline 參數誤觸 Host 靜態指令安全掃描器。
+  expect(skillText).toContain('--anchor-file');
+  expect(skillText).toContain('--continue-prompt-file');
+  expect(skillText).toContain('--body-file');
+  expect(readmeText).toContain('--anchor-file');
+  expect(readmeText).toContain('--continue-prompt-file');
+  expect(skillText).not.toMatch(/--continue-prompt\s+["'<]/);
+  expect(skillText).not.toMatch(/--reply\s+["'<]/);
 });

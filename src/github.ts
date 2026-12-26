@@ -193,11 +193,15 @@ function dedupClassicStatuses(statuses: Record<string, unknown>[]): Array<{ name
     }
     if (instant > prev.instant) {
       byContext.set(context, { state, instant, id, conflicted: false });
-    } else if (instant === prev.instant && id !== null && prev.id !== null) {
-      if (id > prev.id) {
-        byContext.set(context, { state, instant, id, conflicted: false });
-      } else if (id === prev.id && state !== prev.state) {
-        byContext.set(context, { state: 'FAILURE', instant, id, conflicted: true });
+    } else if (instant === prev.instant) {
+      if ((id === null) !== (prev.id === null) && state !== prev.state) {
+        byContext.set(context, { state: 'FAILURE', instant, id: prev.id ?? id, conflicted: true });
+      } else if (id !== null && prev.id !== null) {
+        if (id > prev.id) {
+          byContext.set(context, { state, instant, id, conflicted: false });
+        } else if (id === prev.id && state !== prev.state) {
+          byContext.set(context, { state: 'FAILURE', instant, id, conflicted: true });
+        }
       }
     }
   }
@@ -244,16 +248,17 @@ export function collectSnapshot(run: Runner, repo: string, number: number, polic
         const updatedInstant = parseCommentTime(comment.updated_at);
         const createdInstant = parseCommentTime(comment.created_at);
         const refInstant = updatedInstant ?? createdInstant;
+        // 不論摘要是否標示 completed，缺少 created_at 與 updated_at 都無法驗證時間偏差與新舊順序，必須立即 fail closed。
+        if (refInstant === null) throw new OperationError('github');
         const summary = completedCodexSummary(comment.body);
-        const isFutureSkewed = summary !== null && refInstant !== null && (Date.parse(summary.at) > refInstant + 86_400_000);
+        const isFutureSkewed = summary !== null && (Date.parse(summary.at) > refInstant + 86_400_000);
         if (summary && !isFutureSkewed) {
           if (summary.sha === head) {
             reviews.push({ login, state: 'COMMENTED', commit: head, body: comment.body, at: summary.at });
           }
           continue;
         }
-        // 較新的未完成、有未解意見、格式異常或時間異常的 Codex v1 摘要，必須留下失效紀錄以覆寫舊的乾淨摘要；缺時間戳記則直接中止（fail closed）。
-        if (refInstant === null) throw new OperationError('github');
+        // 較新的未完成、有未解意見、格式異常或時間異常的 Codex v1 摘要，必須留下失效紀錄以覆寫舊的乾淨摘要（fail closed）。
         const invalidBody = isFutureSkewed ? '<!-- codex-pull-request-review-summary -->\ninvalid-future-timestamp' : comment.body;
         reviews.push({ login, state: 'COMMENTED', commit: head, body: invalidBody, at: new Date(refInstant).toISOString() });
         continue;

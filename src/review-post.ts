@@ -81,21 +81,24 @@ export function postReviewRound(
       run([`repos/${owner}/${name}/issues/${prNumber}/comments`, '--method', 'POST', '-F', `body=@${summaryPath}`]),
       'issueComment',
     );
-    const summaryUrl = typeof summaryResp.html_url === 'string' ? summaryResp.html_url : null;
+    const isValidGitHubHttpsUrl = (raw: unknown): raw is string => {
+      if (typeof raw !== 'string') return false;
+      try {
+        const parsed = new URL(raw);
+        return parsed.protocol === 'https:' && parsed.hostname.toLowerCase() === 'github.com'
+          && parsed.port === '' && parsed.username === '' && parsed.password === '';
+      } catch {
+        return false;
+      }
+    };
+    const summaryUrl = isValidGitHubHttpsUrl(summaryResp.html_url) ? summaryResp.html_url : null;
 
     const postedThreads: ReviewPostResult['postedThreads'] = [];
     const failedThreads: ReviewPostResult['failedThreads'] = [];
 
     const validThreadAck = (resp: Record<string, unknown>): boolean => {
       if (resp.id !== undefined) return typeof resp.id === 'number' && Number.isSafeInteger(resp.id) && resp.id >= 1;
-      if (typeof resp.html_url !== 'string') return false;
-      try {
-        const parsed = new URL(resp.html_url);
-        return parsed.protocol === 'https:' && parsed.hostname.toLowerCase() === 'github.com'
-          && parsed.port === '' && parsed.username === '' && parsed.password === '';
-      } catch {
-        return false;
-      }
+      return isValidGitHubHttpsUrl(resp.html_url);
     };
 
     for (const [index, finding] of blockingFindings.entries()) {

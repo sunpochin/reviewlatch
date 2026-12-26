@@ -17,36 +17,39 @@ function stripInvisible(value: string): string {
   return value.replace(INVISIBLE_RE, '');
 }
 
-// 依 CommonMark 規則配對等長反引號區段（支援單、雙、多反引號），僅移除包住 Reviewed commit 標籤的行內程式碼範例，保留標籤後的單獨 SHA 反引號。
-function stripMarkerInlineCodeSpans(line: string): string {
+// 依 CommonMark 規則在同一個段落內（可跨單一換行、不跨空白行段落邊界）配對等長反引號區段，
+// 僅移除包住 Reviewed commit 標籤的行內程式碼範例，並保留對應換行數與標籤後的單獨 SHA 反引號。
+function stripMarkerInlineCodeSpansInParagraph(paragraph: string): string {
   let out = '';
   let i = 0;
-  while (i < line.length) {
-    if (line[i] !== '`') {
-      out += line[i]!;
+  while (i < paragraph.length) {
+    if (paragraph[i] !== '`') {
+      out += paragraph[i]!;
       i++;
       continue;
     }
     let runEnd = i;
-    while (runEnd < line.length && line[runEnd] === '`') runEnd++;
+    while (runEnd < paragraph.length && paragraph[runEnd] === '`') runEnd++;
     const tickLen = runEnd - i;
     let search = runEnd;
     let closeStart = -1;
-    while (search < line.length) {
-      if (line[search] !== '`') { search++; continue; }
+    while (search < paragraph.length) {
+      if (paragraph[search] !== '`') { search++; continue; }
       let closeEnd = search;
-      while (closeEnd < line.length && line[closeEnd] === '`') closeEnd++;
+      while (closeEnd < paragraph.length && paragraph[closeEnd] === '`') closeEnd++;
       if (closeEnd - search === tickLen) { closeStart = search; break; }
       search = closeEnd;
     }
     if (closeStart === -1) {
-      out += line.slice(i, runEnd);
+      out += paragraph.slice(i, runEnd);
       i = runEnd;
       continue;
     }
-    const spanContent = line.slice(runEnd, closeStart);
-    if (!/\*\*Reviewed commit:\*\*/i.test(spanContent)) {
-      out += line.slice(i, closeStart + tickLen);
+    const spanContent = paragraph.slice(runEnd, closeStart);
+    if (/\*\*Reviewed commit:\*\*/i.test(spanContent)) {
+      out += '\n'.repeat((spanContent.match(/\n/g) ?? []).length);
+    } else {
+      out += paragraph.slice(i, closeStart + tickLen);
     }
     i = closeStart + tickLen;
   }
@@ -73,17 +76,29 @@ function activeMarkdownLines(body: string, options: { stripQuotesAndIndent?: boo
         fenceChar = null;
         fenceLen = 0;
       }
+      active.push('');
       continue;
     }
-    if (fenceChar !== null) continue;
-    if (options.stripQuotesAndIndent) {
-      if (/^(?: {4}|\t)/.test(rawLine)) continue;
-      if (trimmedStart.startsWith('>')) continue;
+    if (fenceChar !== null) {
+      active.push('');
+      continue;
     }
-    const processed = options.stripInlineCode ? stripMarkerInlineCodeSpans(rawLine) : rawLine;
-    active.push(processed);
+    if (options.stripQuotesAndIndent) {
+      if (/^(?: {4}|\t)/.test(rawLine) || trimmedStart.startsWith('>')) {
+        active.push('');
+        continue;
+      }
+    }
+    active.push(rawLine);
   }
-  return active;
+  if (!options.stripInlineCode) return active;
+  // 按空白行切分段落後再剝除跨行 inline code span，避免段落 1 未閉合的反引號吞掉段落 2 的合法審查標記。
+  const joined = active.join('\n');
+  const stripped = joined.replace(/(?:^|\n[ \t]*\n)([^\n][\s\S]*?)(?=\n[ \t]*\n|$)/g, (full, para: string) => {
+    const prefixLen = full.length - para.length;
+    return full.slice(0, prefixLen) + stripMarkerInlineCodeSpansInParagraph(para);
+  });
+  return stripped.split('\n');
 }
 
 const REVIEWED_COMMIT_RE = /\*\*Reviewed commit:\*\*\s*`([0-9a-f]{7,40})`/gi;

@@ -1,5 +1,5 @@
 /*
-檔案用途：紅藍對抗基準與回歸測試套件（涵蓋 8 大類、317 個純合成對抗案例與良性對照組）；所在層：單元測試。
+檔案用途：紅藍對抗基準與回歸測試套件（涵蓋 8 大類、320 個純合成對抗案例與良性對照組）；所在層：單元測試。
 主要關聯：src/model.ts、src/policy.ts、src/checks.ts、src/readiness.ts、src/gate.ts、src/github.ts、src/delivery.ts、src/review-loop.ts、src/review-post.ts、src/threads-write.ts、src/cli.ts、src/i18n.ts、tests/fixtures.ts。
 */
 import { spawnSync } from 'node:child_process';
@@ -2637,5 +2637,38 @@ describe('Round 3: PR Review Loop Regression & Hardening (Codex + AGY Clean Revi
       expect(code).toBe(2);
       expect(out.join('\n')).toBe('Invalid input: draft');
     });
+  });
+
+  test('[R3-12] collectSnapshot rejects completed-looking Codex summary when both created_at and updated_at are missing', () => {
+    const fake = fakeGitHub();
+    const codexPol = parsePolicy({ ...policy(), review: { kind: 'codex', logins: ['reviewer-example'], minimum: 1 } });
+    const futureClean = validCodexSummary({ timestamp: '2099-01-01T00:00:00.000000Z' });
+    const runMissingBoth: Runner = (args) => args[0]!.includes('/comments?')
+      ? [[{ user: { login: 'reviewer-example' }, body: futureClean, created_at: null, updated_at: null }]]
+      : fake.run(args);
+    expect(() => collectSnapshot(runMissingBoth, 'example/project', 7, codexPol)).toThrow();
+  });
+
+  test('[R3-13] reviewedCommit rejects multi-line double-backtick CommonMark code spans within a paragraph', () => {
+    expect(reviewedCommit(`\`\`\n**Reviewed commit:** \`${HEAD.slice(0, 7)}\`\n\`\``)).toBeNull();
+    expect(reviewedCommit(`Example:\n\`\` **Reviewed commit:**\n\`${HEAD.slice(0, 7)}\` \`\``)).toBeNull();
+    // 段落 1 未閉合的反引號不可吞掉空白行之後段落 2 的合法審查標記。
+    expect(reviewedCommit(`Unclosed \`\` example\n\n**Reviewed commit:** \`${HEAD.slice(0, 7)}\``)).toBe(HEAD.slice(0, 7));
+  });
+
+  test('[R3-14] collectSnapshot marks mixed status.id presence on equal-timestamp conflicting states as FAILURE and review-post validates summaryUrl host', () => {
+    const fake = fakeGitHub();
+    const runMixedId: Runner = (args) => args[0]!.includes('/statuses?')
+      ? [[
+          { context: 'ci/mixed', state: 'success', created_at: '2026-01-02T00:00:00Z', id: null },
+          { context: 'ci/mixed', state: 'failure', created_at: '2026-01-02T00:00:00Z', id: 99 },
+        ]]
+      : fake.run(args);
+    const snap = collectSnapshot(runMixedId, 'example/project', 7, policy());
+    expect(snap.checks.find((c) => c.name === 'ci/mixed')?.state).toBe('FAILURE');
+
+    const cleanPayload = validateReviewPayload(baseReviewPayload({ findings: [] }));
+    const res = postReviewRound(() => ({ html_url: 'https://evil.example/pull/42#issuecomment-1' }), 'example/project', cleanPayload, { execute: true });
+    expect(res.summaryUrl).toBeNull();
   });
 });

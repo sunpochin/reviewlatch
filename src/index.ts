@@ -32,6 +32,11 @@ export {
   formatPrSummaryComment,
   formatInlineThreadBody,
   buildInlineThreadApiArgs,
+  parseReviewIssueComments,
+  hasRawAgyReceiptMarker,
+  parseAgyReviewReceipt,
+  deriveReviewLoopState,
+  buildHandoffPlan,
 } from './review-loop.ts';
 export type {
   ReviewSeverity,
@@ -43,4 +48,10 @@ export type {
   NextFixerRole,
   LoopStopDecision,
   AgyReviewReceiptV1,
+  ReviewIssueComment,
+  LoopStopReason,
+  ReviewLoopState,
+  HandoffRelayMode,
+  HandoffIdleReason,
+  HandoffPlan,
 } from './review-loop.ts';

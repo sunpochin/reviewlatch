@@ -30,7 +30,7 @@ cp -R integrations/antigravity-plugin/* ~/.gemini/config/plugins/agy-pr-review-l
 }
 ```
 
-啟用後，本外掛在**已獲授權且尚未完成的審查／修復步驟**觸發上下文交接時，會要求 AI Agent 先以 `write_file` 將五段式交接草稿與續跑指令寫入 `<artifactDir>/scratch/`（`handoff-note.md` 與 `continue-prompt.txt`），再於 `handoff_session.py relay --automatic --mode continue` 中僅傳入 `--anchor-file` 與 `--continue-prompt-file` 路徑（避免將自然語言塞進 shell heredoc 或 inline `--continue-prompt` 字串而誤觸宿主靜態指令安全掃描器），帶上 `PR 編號、隔離 worktree 路徑、40 字元 HEAD SHA 與目前輪次（1..3）` 無縫續跑；但一旦抵達 **3 輪停損（`round >= 3`）、爭議審查意見、未授權合併或 `--release` 發布閘門**，仍強制退回 `--mode idle`（同樣先寫檔再傳 `--anchor-file`）停下等待人類決策，絕不因換新 Session 而重算輪次或自動升權。
+啟用後，本外掛在**已獲授權且尚未完成的審查／修復步驟**觸發上下文交接時，會先執行 `reviewlatch handoff-plan <N> --repo <OWNER/REPO> --config <config> --auto-continue --anchor-out "<artifactDir>/scratch/handoff-note.md" --prompt-out "<artifactDir>/scratch/continue-prompt.txt" --json`，從 GitHub PR 上的 `agy-review-state:v1` 收據**機械還原目前輪次（1..3）與 `relayMode`** 並產出五段式交接草稿（或以 `write_file` 寫入 `<artifactDir>/scratch/`），再於 `handoff_session.py relay --automatic --mode continue`（當 `relayMode === "continue"`）中僅傳入 `--anchor-file` 與 `--continue-prompt-file` 路徑（避免將自然語言塞進 shell heredoc 或 inline `--continue-prompt` 字串而誤觸宿主靜態指令安全掃描器）；一旦抵達 **3 輪停損（`round >= 3`）、損毀收據、爭議審查意見、已過審待合併閘門（`awaiting_delivery_gate`）或 `--release` 發布邊界**，`handoff-plan` 與外掛皆強制退回 `--mode idle`（僅傳 `--anchor-file` 停下等待人類決策），絕不因換新 Session 而重算輪次或自動升權。
 
 ## BLOCKED_GATE「繼續修」跨廠商複審與配額降級
 

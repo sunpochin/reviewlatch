@@ -37,10 +37,10 @@ The ready example exits `0`; the stale-review and sample history-audit examples 
 With [GitHub CLI](https://cli.github.com/) authenticated, inspect your last 20 merged pull requests without changing anything on GitHub:
 
 ```sh
-# Baseline audit (no config needed): flags unreviewed heads, stale approvals, unresolved threads, and failing/missing checks
+# Baseline audit (no config needed): flags unreviewed heads, stale approvals, unresolved threads, and any non-SUCCESS checks (including SKIPPED/NEUTRAL/PENDING)
 bun src/cli.ts audit-history --repo OWNER/REPO --limit 20
 
-# Policy-aware audit against your trusted reviewlatch.json rules
+# Policy-aware audit against your trusted reviewlatch.json rules (recommended when repos use optional conditional workflows)
 bun src/cli.ts audit-history --repo OWNER/REPO --config /trusted/reviewlatch.json --limit 20 --json
 ```
 
@@ -87,8 +87,10 @@ The [agent workflow](docs/agent-workflow.md) includes a portable instruction blo
 
 For multi-model review orchestration, `review-post` and explicit `threads --resolve / --reply` mutations are built into `src/cli.ts` (dry-run by default; require `--execute` to write), alongside an optional project-agnostic [Antigravity plugin](integrations/antigravity-plugin/README.md).
 
+ReviewLatch stays focused on the PR delivery boundary and does not manage IDE session state. For marathon coding sessions, the optional `handoff-plan` command computes a receipt-backed 5-section handoff draft (`agy-review-state:v1` round preservation + fail-closed `idle` gates) that pairs cleanly with [`antigravity-compaction-guard`](https://github.com/Riho-He/antigravity-compaction-guard) while keeping ReviewLatch vendor-neutral.
+
 ## Status
 
 Version `0.2.0` adds a [composable pure API](docs/library.md) for integrations that keep their own delivery policy. Tests use synthetic GitHub responses and offline fixtures, including pagination and merge races. A real authenticated merge is not part of the automated test suite. Read [TECHNICAL.md](TECHNICAL.md) before extending the adapter.
 
-MIT © 2026 sunpochin. See [NOTICE.md](NOTICE.md) for provenance.
+MIT © 2026 sunpochin. See [NOTICE.md](NOTICE.md) for provenance and acknowledgments.

@@ -35,8 +35,14 @@ export function assertOwnKeys(value: Record<string, unknown>, allowed: readonly 
   }
 }
 export const INVISIBLE_CHAR_PATTERN = /[\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/;
+export const ASCII_LOGIN_RE = /^[a-zA-Z0-9][a-zA-Z0-9-]*(?:\[[bB][oO][tT]\])?$/;
+const GLOBAL_INVISIBLE_CHAR_RE = new RegExp(INVISIBLE_CHAR_PATTERN.source, 'g');
 export function hasInvisibleChars(value: string): boolean {
   return INVISIBLE_CHAR_PATTERN.test(value);
+}
+export function isReviewLatchCheckName(name: string): boolean {
+  // 先做 NFKC（將全形斜線折疊為 ASCII）再剝除隱形字元，確保 policy 與歷史審計對 reviewlatch/ 前綴判定完全一致。
+  return name.normalize('NFKC').replace(GLOBAL_INVISIBLE_CHAR_RE, '').trim().toLowerCase().startsWith('reviewlatch/');
 }
 export function string(value: unknown, field: string): string {
   if (typeof value !== 'string' || !value.length) throw new InputError(field);

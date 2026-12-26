@@ -2,7 +2,7 @@
 檔案用途：依審查版本、討論與 CI 決定是否放行；所在層：不做 I/O 的核心。
 主要關聯：model.ts、policy.ts、tests/unit/gate.test.ts；來源脈絡見 NOTICE.md。
 */
-import { hasInvisibleChars, isPlainObject, parseIsoInstant, parseStrictJson } from './model.ts';
+import { ASCII_LOGIN_RE, hasInvisibleChars, isPlainObject, parseIsoInstant, parseStrictJson } from './model.ts';
 import type { Review, Snapshot } from './model.ts';
 import type { Policy } from './policy.ts';
 import { inspectPrState, inspectThreads } from './readiness.ts';
@@ -269,12 +269,11 @@ export function codexReviewedCommit(body: string): string | null {
   return reviewedCommit(body);
 }
 
-const ASCII_LOGIN_RE = /^[a-zA-Z0-9][a-zA-Z0-9-]*(?:\[[bB][oO][tT]\])?$/;
-function reviewTimeInstant(value: string): number {
+export function reviewTimeInstant(value: string): number {
   const parsed = parseIsoInstant(value, { allowSubMsNonZero: true });
   return parsed === null ? Number.NaN : parsed;
 }
-function tiePriority(state: string, isInvalidCodex: boolean): number {
+export function reviewTiePriority(state: string, isInvalidCodex: boolean): number {
   // 同時刻衝突必須 fail closed：CHANGES_REQUESTED > DISMISSED > 無效 Codex 摘要 > APPROVED。
   if (state === 'CHANGES_REQUESTED') return 4;
   if (state === 'DISMISSED') return 3;
@@ -300,7 +299,7 @@ export function currentReviewers(snapshot: Snapshot, policy: Policy): string[] {
     // 一般 COMMENTED 不撤銷人工 approval；但在 codex 模式下，未完成／異常的 Codex v1 摘要必須覆寫舊的乾淨摘要。
     if (r.state === 'COMMENTED' && (policy.review.kind !== 'codex' || (!isInvalidCodex && !codexReviewedCommit(r.body)))) continue;
     if (!['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED', 'COMMENTED'].includes(r.state)) continue;
-    const priority = tiePriority(r.state, isInvalidCodex);
+    const priority = reviewTiePriority(r.state, isInvalidCodex);
     const prev = latest.get(login);
     if (!prev || instant > prev.instant || (instant === prev.instant && priority >= prev.priority)) {
       latest.set(login, { review: r, instant, priority });
@@ -337,7 +336,7 @@ export function evaluate(snapshot: Snapshot, policy: Policy, options: { releaseA
     const instant = reviewTimeInstant(r.at);
     if (!Number.isFinite(instant)) continue;
     const key = ASCII_LOGIN_RE.test(r.login) ? r.login.toLowerCase() : r.login;
-    const priority = tiePriority(r.state, false);
+    const priority = reviewTiePriority(r.state, false);
     const prev = latest.get(key);
     if (!prev || instant > prev.instant || (instant === prev.instant && priority >= prev.priority)) {
       latest.set(key, { state: r.state, instant, priority });

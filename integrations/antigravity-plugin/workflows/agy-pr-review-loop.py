@@ -163,6 +163,75 @@ effective_vendor_order = [v for v in cross_vendor_order if v != fixer_vendor]
 if cross_vendor_review and not effective_vendor_order:
     raise ValueError(f"cross_vendor_order has no eligible reviewer after excluding fixer_vendor={fixer_vendor!r}")
 
+raw_start_round = args.get("start_round", 1)
+start_round = require_positive_int(raw_start_round, "start_round")
+if start_round > max_rounds:
+    raise ValueError(f"start_round ({start_round}) cannot exceed max_rounds ({max_rounds}).")
+raw_init_prev_url = args.get("initial_previous_comment_url")
+initial_previous_comment_url: str | None = None
+if raw_init_prev_url is not None:
+    if not is_valid_github_https_url(raw_init_prev_url):
+        raise ValueError(f"initial_previous_comment_url must be a valid https://github.com URL, got {raw_init_prev_url!r}")
+    initial_previous_comment_url = raw_init_prev_url
+
+
+def resolve_resume_plan(
+    *,
+    start_round: int,
+    max_rounds: int,
+    initial_previous_comment_url: str | None,
+    observed_completed_rounds: int,
+    observed_stop_reason: str,
+    pending_fix_for_head: bool,
+    latest_review_comment_url: str,
+) -> dict:
+    """從 PR 上的 agy-review-state:v1 收據還原接續輪次與待修狀態，確保跨 session 交接後不重算 3 輪停損。"""
+    if isinstance(observed_completed_rounds, bool) or not isinstance(observed_completed_rounds, int) or observed_completed_rounds < 0:
+        return {"terminal_status": "needs_owner_decision", "run_pending_fix_round": None, "first_review_round": None, "previous_comment_url": None}
+    if not isinstance(pending_fix_for_head, bool) or not isinstance(observed_stop_reason, str) or not isinstance(latest_review_comment_url, str):
+        return {"terminal_status": "needs_owner_decision", "run_pending_fix_round": None, "first_review_round": None, "previous_comment_url": None}
+
+    stop_reason = observed_stop_reason.strip()
+    if stop_reason == "awaiting_delivery_gate":
+        return {"terminal_status": "clean", "run_pending_fix_round": None, "first_review_round": None, "previous_comment_url": None}
+    if stop_reason == "stop_loss":
+        return {"terminal_status": "stop_loss_reached", "run_pending_fix_round": None, "first_review_round": None, "previous_comment_url": None}
+    if stop_reason:
+        return {"terminal_status": "needs_owner_decision", "run_pending_fix_round": None, "first_review_round": None, "previous_comment_url": None}
+
+    raw_latest = latest_review_comment_url.strip()
+    if raw_latest:
+        if not is_valid_github_https_url(raw_latest):
+            return {"terminal_status": "needs_owner_decision", "run_pending_fix_round": None, "first_review_round": None, "previous_comment_url": None}
+        prev_url: str | None = raw_latest
+    else:
+        prev_url = initial_previous_comment_url
+
+    if pending_fix_for_head:
+        if observed_completed_rounds < 1 or not prev_url:
+            return {"terminal_status": "needs_owner_decision", "run_pending_fix_round": None, "first_review_round": None, "previous_comment_url": None}
+        first_review_round = max(start_round, observed_completed_rounds + 1)
+        if observed_completed_rounds >= max_rounds or first_review_round > max_rounds:
+            return {"terminal_status": "stop_loss_reached", "run_pending_fix_round": None, "first_review_round": None, "previous_comment_url": prev_url}
+        return {
+            "terminal_status": None,
+            "run_pending_fix_round": observed_completed_rounds,
+            "first_review_round": first_review_round,
+            "previous_comment_url": prev_url,
+        }
+
+    first_review_round = max(start_round, observed_completed_rounds + 1)
+    if first_review_round > max_rounds:
+        return {"terminal_status": "stop_loss_reached", "run_pending_fix_round": None, "first_review_round": None, "previous_comment_url": prev_url}
+    if first_review_round >= 2 and not prev_url:
+        return {"terminal_status": "needs_owner_decision", "run_pending_fix_round": None, "first_review_round": None, "previous_comment_url": None}
+    return {
+        "terminal_status": None,
+        "run_pending_fix_round": None,
+        "first_review_round": first_review_round,
+        "previous_comment_url": prev_url if first_review_round >= 2 else None,
+    }
+
 
 def build_review_prompt(
     *,
@@ -238,7 +307,19 @@ You have NO prior implementation context. Act as an adversarial read-only review
 
 PREPARE_SCHEMA = {
     "type": "object",
-    "required": ["pr_number", "pr_url", "branch", "head_sha", "merge_base_sha", "high_risk", "summary"],
+    "required": [
+        "pr_number",
+        "pr_url",
+        "branch",
+        "head_sha",
+        "merge_base_sha",
+        "high_risk",
+        "observed_completed_rounds",
+        "observed_stop_reason",
+        "pending_fix_for_head",
+        "latest_review_comment_url",
+        "summary",
+    ],
     "properties": {
         "pr_number": {"type": "integer", "minimum": 1},
         "pr_url": {"type": "string"},
@@ -246,6 +327,10 @@ PREPARE_SCHEMA = {
         "head_sha": {"type": "string"},
         "merge_base_sha": {"type": "string"},
         "high_risk": {"type": "boolean"},
+        "observed_completed_rounds": {"type": "integer", "minimum": 0},
+        "observed_stop_reason": {"type": "string"},
+        "pending_fix_for_head": {"type": "boolean"},
+        "latest_review_comment_url": {"type": "string"},
         "summary": {"type": "string"},
     },
 }
@@ -313,8 +398,9 @@ async def run_loop(scope):
         prep_prompt = f"""Inspect existing PR #{pr_number} in {q_wt} ({q_repo}).
 1. Read AGENTS.md and {q_cfg}.
 2. Verify git branch, `git fetch origin {q_base}`, current HEAD 40-char SHA, and `git merge-base origin/{q_base} HEAD`.
-3. Determine `high_risk` according to the repository's AGENTS.md rules.
-4. Do NOT edit files, do NOT push, and do NOT merge. Return JSON via finish."""
+3. Run `cd {q_wt} && bun --no-env-file {q_cli} handoff-plan {pr_number} --repo {q_repo} --config {q_cfg} --json` and copy `completedRounds` (`observed_completed_rounds`), `idleReason` when `stop_loss`/`needs_owner_decision`/`corrupted_receipt`/`awaiting_delivery_gate` (`observed_stop_reason`, else `""`), `pendingFixForCurrentHead` (`pending_fix_for_head`), and `previousCommentUrl` (`latest_review_comment_url`, else `""`) from its JSON output.
+4. Determine `high_risk` according to the repository's AGENTS.md rules.
+5. Do NOT edit files, do NOT push, and do NOT merge. Return JSON via finish."""
     else:
         target_parts = []
         if issue_number is not None:
@@ -327,7 +413,8 @@ async def run_loop(scope):
 2. Work ONLY inside {q_wt} on a feature/fix/chore branch based on origin/{q_base}.
 3. Run the repository's standard tests/typecheck/lint checks.
 4. Commit cleanly, push ONCE to origin, and open/update a non-Draft PR targeting `{base_ref}`.
-5. Record exact 40-char `head_sha`, `merge_base_sha` (`git merge-base origin/{q_base} HEAD`), and `high_risk`. Do NOT merge."""
+5. If an existing PR already had `agy-review-state:v1` comments, run `cd {q_wt} && bun --no-env-file {q_cli} handoff-plan <PR> --repo {q_repo} --config {q_cfg} --json` to populate `observed_completed_rounds`, `observed_stop_reason`, `pending_fix_for_head`, and `latest_review_comment_url` (or `0`, `""`, `false`, `""` for a brand-new PR).
+6. Record exact 40-char `head_sha`, `merge_base_sha` (`git merge-base origin/{q_base} HEAD`), and `high_risk`. Do NOT merge."""
 
     prep = await agent(
         prep_prompt,
@@ -347,71 +434,117 @@ async def run_loop(scope):
     if not SHA_RE.match(head_sha) or not SHA_RE.match(merge_base_sha):
         raise RuntimeError(f"Invalid SHA from prep: head={head_sha!r}, merge_base={merge_base_sha!r}")
 
-    final_status = "unknown"
-    previous_comment_url = None
-    rounds_completed = 0
+    resume = resolve_resume_plan(
+        start_round=start_round,
+        max_rounds=max_rounds,
+        initial_previous_comment_url=initial_previous_comment_url,
+        observed_completed_rounds=prep["observed_completed_rounds"],
+        observed_stop_reason=prep["observed_stop_reason"],
+        pending_fix_for_head=prep["pending_fix_for_head"],
+        latest_review_comment_url=prep["latest_review_comment_url"],
+    )
 
-    # 為每次 workflow 執行配置獨立暫存目錄並於 finally 清除，避免同機平行審查互蓋或殘留暫存檔。
-    payload_dir = tempfile.mkdtemp(prefix="agy-review-loop-")
+    final_status = resume["terminal_status"] or "unknown"
+    previous_comment_url = resume["previous_comment_url"]
+    rounds_completed = prep["observed_completed_rounds"]
 
-    try:
-        for round_idx in range(1, max_rounds + 1):
-            phase(f"Round {round_idx}: Independent Review")
-            payload_path = os.path.join(payload_dir, f"agy-review-pr{active_pr}-r{round_idx}.json")
-            review_prompt = build_review_prompt(
-                active_pr=active_pr,
-                q_repo=q_repo,
-                q_wt=q_wt,
-                q_cfg=q_cfg,
-                q_cli=q_cli,
-                q_base=q_base,
-                base_ref=base_ref,
-                head_sha=head_sha,
-                merge_base_sha=merge_base_sha,
-                round_idx=round_idx,
-                max_rounds=max_rounds,
-                payload_path=payload_path,
-                high_risk=high_risk,
-                previous_comment_url=previous_comment_url,
-                cross_vendor_review=cross_vendor_review,
-                effective_vendor_order=effective_vendor_order,
-                fixer_vendor=fixer_vendor,
-            )
+    if resume["terminal_status"] is None:
+        # 為每次 workflow 執行配置獨立暫存目錄並於 finally 清除，避免同機平行審查互蓋或殘留暫存檔。
+        payload_dir = tempfile.mkdtemp(prefix="agy-review-loop-")
 
-            rev = await agent(
-                review_prompt,
-                schema=REVIEW_SCHEMA,
-                role=f"Reviewer R{round_idx}",
-                workspace="inherit",
-                model=reviewer_model,
-            )
-            rounds_completed = round_idx
+        try:
+            proceed_to_review = True
+            pending_fix_round = resume["run_pending_fix_round"]
+            if pending_fix_round is not None:
+                phase(f"Round {pending_fix_round}: Resume Pending Auto-Fix")
+                fixer_model = escalated_fixer_model if pending_fix_round >= 2 else implementer_model
+                pending_fix_prompt = f"""Verify and fix blocking review findings on PR #{active_pr} ({q_repo}) in {q_wt}.
+1. Read unresolved threads: `cd {q_wt} && bun --no-env-file {q_cli} threads {active_pr} --repo {q_repo} --config {q_cfg} --json`
+2. Validate each finding against code and tests. Fix verified blockers, run repository checks, commit, and push ONCE.
+   (For disputed findings, keep thread unresolved and reply with `--reply-ids <IDS> --body-file <file>`, without `@codex`, and increment `disputed_count`.)
+3. Resolve and reply to verified threads using a temp `--body-file` (no `@codex`):
+   `cd {q_wt} && bun --no-env-file {q_cli} threads {active_pr} --repo {q_repo} --resolve <IDS> --body-file <file> --execute --json`
+4. Do NOT merge. Return JSON via finish."""
+                pending_fix = await agent(
+                    pending_fix_prompt,
+                    schema=FIX_SCHEMA,
+                    role=f"Fixer R{pending_fix_round}",
+                    workspace="inherit",
+                    model=fixer_model,
+                )
+                new_sha = pending_fix["new_head_sha"].strip()
+                if (
+                    not SHA_RE.match(new_sha)
+                    or new_sha == head_sha
+                    or new_sha == merge_base_sha
+                    or pending_fix["disputed_count"] > 0
+                    or not isinstance(pending_fix["tests_passed"], bool)
+                    or not pending_fix["tests_passed"]
+                ):
+                    final_status = "needs_owner_decision"
+                    proceed_to_review = False
+                else:
+                    head_sha = new_sha
+                    rounds_completed = pending_fix_round
 
-            summary_url = rev["summary_url"].strip() if isinstance(rev.get("summary_url"), str) else ""
-            consistent_counts = (
-                rev["blocking_count"] >= rev["p0_count"] + rev["p1_count"]
-                and (rev["blocking_count"] == 0 or rev["posted_thread_count"] >= rev["blocking_count"] or rev["failed_thread_count"] > 0)
-            )
-            if (
-                rev["reviewed_head_sha"].strip() != head_sha
-                or rev["failed_thread_count"] > 0
-                or not is_valid_github_https_url(summary_url)
-                or not consistent_counts
-            ):
-                final_status = "needs_owner_decision"
-                break
+            if proceed_to_review:
+                for round_idx in range(resume["first_review_round"], max_rounds + 1):
+                    phase(f"Round {round_idx}: Independent Review")
+                    payload_path = os.path.join(payload_dir, f"agy-review-pr{active_pr}-r{round_idx}.json")
+                    review_prompt = build_review_prompt(
+                        active_pr=active_pr,
+                        q_repo=q_repo,
+                        q_wt=q_wt,
+                        q_cfg=q_cfg,
+                        q_cli=q_cli,
+                        q_base=q_base,
+                        base_ref=base_ref,
+                        head_sha=head_sha,
+                        merge_base_sha=merge_base_sha,
+                        round_idx=round_idx,
+                        max_rounds=max_rounds,
+                        payload_path=payload_path,
+                        high_risk=high_risk,
+                        previous_comment_url=previous_comment_url,
+                        cross_vendor_review=cross_vendor_review,
+                        effective_vendor_order=effective_vendor_order,
+                        fixer_vendor=fixer_vendor,
+                    )
 
-            previous_comment_url = summary_url
-            if rev["blocking_count"] == 0 and rev["p0_count"] == 0 and rev["p1_count"] == 0:
-                final_status = "clean"
-                break
-            if round_idx >= max_rounds:
-                final_status = "stop_loss_reached"
-                break
+                    rev = await agent(
+                        review_prompt,
+                        schema=REVIEW_SCHEMA,
+                        role=f"Reviewer R{round_idx}",
+                        workspace="inherit",
+                        model=reviewer_model,
+                    )
+                    rounds_completed = round_idx
 
-            phase(f"Round {round_idx}: Verify & Auto-Fix")
-            fixer_model = escalated_fixer_model if round_idx >= 2 else implementer_model
-            fix_prompt = f"""Verify and fix blocking review findings on PR #{active_pr} ({q_repo}) in {q_wt}.
+                    summary_url = rev["summary_url"].strip() if isinstance(rev.get("summary_url"), str) else ""
+                    consistent_counts = (
+                        rev["blocking_count"] >= rev["p0_count"] + rev["p1_count"]
+                        and (rev["blocking_count"] == 0 or rev["posted_thread_count"] >= rev["blocking_count"] or rev["failed_thread_count"] > 0)
+                    )
+                    if (
+                        rev["reviewed_head_sha"].strip() != head_sha
+                        or rev["failed_thread_count"] > 0
+                        or not is_valid_github_https_url(summary_url)
+                        or not consistent_counts
+                    ):
+                        final_status = "needs_owner_decision"
+                        break
+
+                    previous_comment_url = summary_url
+                    if rev["blocking_count"] == 0 and rev["p0_count"] == 0 and rev["p1_count"] == 0:
+                        final_status = "clean"
+                        break
+                    if round_idx >= max_rounds:
+                        final_status = "stop_loss_reached"
+                        break
+
+                    phase(f"Round {round_idx}: Verify & Auto-Fix")
+                    fixer_model = escalated_fixer_model if round_idx >= 2 else implementer_model
+                    fix_prompt = f"""Verify and fix blocking review findings on PR #{active_pr} ({q_repo}) in {q_wt}.
 1. Read unresolved threads: `cd {q_wt} && bun --no-env-file {q_cli} threads {active_pr} --repo {q_repo} --config {q_cfg} --json`
 2. Validate each finding against code and tests. Fix verified blockers, run repository checks, commit, and push ONCE.
    (For disputed findings, keep thread unresolved and reply with `--reply-ids <IDS> --body-file <file>`, without `@codex`, and increment `disputed_count`.)
@@ -419,27 +552,27 @@ async def run_loop(scope):
    `cd {q_wt} && bun --no-env-file {q_cli} threads {active_pr} --repo {q_repo} --resolve <IDS> --body-file <file> --execute --json`
 4. Do NOT merge. Return JSON via finish."""
 
-            fix = await agent(
-                fix_prompt,
-                schema=FIX_SCHEMA,
-                role=f"Fixer R{round_idx}",
-                workspace="inherit",
-                model=fixer_model,
-            )
-            new_sha = fix["new_head_sha"].strip()
-            if (
-                not SHA_RE.match(new_sha)
-                or new_sha == head_sha
-                or new_sha == merge_base_sha
-                or fix["disputed_count"] > 0
-                or not isinstance(fix["tests_passed"], bool)
-                or not fix["tests_passed"]
-            ):
-                final_status = "needs_owner_decision"
-                break
-            head_sha = new_sha
-    finally:
-        shutil.rmtree(payload_dir, ignore_errors=True)
+                    fix = await agent(
+                        fix_prompt,
+                        schema=FIX_SCHEMA,
+                        role=f"Fixer R{round_idx}",
+                        workspace="inherit",
+                        model=fixer_model,
+                    )
+                    new_sha = fix["new_head_sha"].strip()
+                    if (
+                        not SHA_RE.match(new_sha)
+                        or new_sha == head_sha
+                        or new_sha == merge_base_sha
+                        or fix["disputed_count"] > 0
+                        or not isinstance(fix["tests_passed"], bool)
+                        or not fix["tests_passed"]
+                    ):
+                        final_status = "needs_owner_decision"
+                        break
+                    head_sha = new_sha
+        finally:
+            shutil.rmtree(payload_dir, ignore_errors=True)
 
     phase("Check Delivery Readiness")
     delivery = await agent(

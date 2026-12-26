@@ -3,10 +3,11 @@
 主要關聯：model.ts、gate.ts、delivery.ts；固定 github.com 並以 argv 呼叫，避免 shell 注入。
 */
 import { spawnSync } from 'node:child_process';
-import { array, boolean, InputError, integer, object, parseIsoInstant, parseSnapshot, repository, sha, type Snapshot } from './model.ts';
+import { array, boolean, InputError, integer, nonBlankString, object, parseIsoInstant, parseSnapshot, repository, sha, type Snapshot } from './model.ts';
 import { completedCodexSummary, isCodexSummary, reviewedCommit, sameRevision } from './gate.ts';
 import { DEFAULT_HISTORY_LIMIT, MAX_HISTORY_LIMIT } from './history.ts';
 import { parsePolicy, type Policy } from './policy.ts';
+import { parseReviewIssueComments, type ReviewIssueComment } from './review-loop.ts';
 
 export type Runner = (args: string[]) => unknown;
 export class OperationError extends Error {
@@ -224,7 +225,7 @@ function collectSnapshotInternal(
   repo: string,
   number: number,
   policy: Policy | null,
-  options: { includeDependents: boolean },
+  options: { includeDependents: boolean; retainHistoricalCodexSummaries?: boolean },
 ): Snapshot {
   const first = readRevision(run, repo, number);
   const head = sha(first.headRefOid, 'headRefOid');
@@ -262,6 +263,9 @@ function collectSnapshotInternal(
         if (summary && !isFutureSkewed) {
           if (summary.sha === head) {
             reviews.push({ login, state: 'COMMENTED', commit: head, body: comment.body, at: summary.at });
+          } else if (options.retainHistoricalCodexSummaries === true) {
+            // 歷史審計需要保留舊版已完成的 Codex 摘要，才能區分「審後再推（staleReview）」與「從未審查（unreviewedHead）」。
+            reviews.push({ login, state: 'COMMENTED', commit: summary.sha, body: comment.body, at: summary.at });
           }
           continue;
         }
@@ -340,6 +344,61 @@ export function collectSnapshot(run: Runner, repo: string, number: number, polic
   return collectSnapshotInternal(run, repo, number, policy, { includeDependents: true });
 }
 
+export function collectOptionalPolicySnapshot(
+  run: Runner,
+  repo: string,
+  number: number,
+  policy: Policy | null = null,
+): Snapshot {
+  const validatedPolicy = policy === null ? null : parsePolicy(policy);
+  return collectSnapshotInternal(run, repo, number, validatedPolicy, { includeDependents: true });
+}
+
+export function collectPrIssueComments(run: Runner, repo: string, number: number): ReviewIssueComment[] {
+  const endpoint = `repos/${repository(repo)}/issues/${integer(number, 'number')}/comments?per_page=100`;
+  const rawComments = restPages(run, endpoint);
+  const items = rawComments.map((comment) => {
+    let login = 'ghost';
+    let authorAssociation = 'NONE';
+    if (comment.user !== null) {
+      try {
+        login = nonBlankString(object(comment.user, 'comment.user').login, 'comment.user.login');
+      } catch {
+        throw new OperationError('github');
+      }
+      authorAssociation = typeof comment.author_association === 'string' ? comment.author_association : 'NONE';
+    }
+    if (comment.body !== null && comment.body !== undefined && typeof comment.body !== 'string') {
+      throw new OperationError('github');
+    }
+    const body = typeof comment.body === 'string' ? comment.body : '';
+    const parseTimestamp = (raw: unknown): number | null => {
+      if (raw === undefined || raw === null) return null;
+      if (typeof raw !== 'string') throw new OperationError('github');
+      const instant = parseIsoInstant(raw, { allowSubMsNonZero: true });
+      if (instant === null) throw new OperationError('github');
+      return instant;
+    };
+    const updatedInstant = parseTimestamp(comment.updated_at);
+    const createdInstant = parseTimestamp(comment.created_at);
+    const refInstant = updatedInstant ?? createdInstant;
+    if (refInstant === null) throw new OperationError('github');
+    if (typeof comment.html_url !== 'string' || !comment.html_url.trim()) throw new OperationError('github');
+    return {
+      login,
+      authorAssociation,
+      body,
+      url: comment.html_url,
+      at: new Date(refInstant).toISOString(),
+    };
+  });
+  try {
+    return parseReviewIssueComments(items);
+  } catch {
+    throw new OperationError('github');
+  }
+}
+
 const MERGED_PRS_PAGE_SIZE = 100;
 const MAX_MERGED_PR_PAGES = 20;
 const MERGED_UPDATED_SKEW_MS = 60_000;
@@ -375,7 +434,7 @@ export function collectMergedHistory(
     const info = object(prs.pageInfo, 'pageInfo');
     if (nodes.length === 0 && info.hasNextPage === true) throw new OperationError('github');
 
-    let pageLastUpdatedInstant: number | null = null;
+    let pageMinUpdatedInstant: number | null = null;
     for (const rawNode of nodes) {
       const node = object(rawNode, 'node');
       if (typeof node.id === 'string') {
@@ -390,7 +449,8 @@ export function collectMergedHistory(
       const updatedInstant = parseIsoInstant(node.updatedAt, { allowSubMsNonZero: true });
       if (mergedInstant === null || updatedInstant === null) throw new OperationError('github');
       candidates.push({ number: num, mergedInstant });
-      pageLastUpdatedInstant = updatedInstant;
+      // 取整頁最小 updatedAt 而非最後一筆，防止回傳陣列微幅亂序導致過早停止分頁。
+      pageMinUpdatedInstant = pageMinUpdatedInstant === null ? updatedInstant : Math.min(pageMinUpdatedInstant, updatedInstant);
     }
 
     if (info.hasNextPage === false) {
@@ -406,12 +466,12 @@ export function collectMergedHistory(
       throw new OperationError('github');
     }
 
-    if (candidates.length >= limit && pageLastUpdatedInstant !== null) {
+    if (candidates.length >= limit && pageMinUpdatedInstant !== null) {
       const sortedTop = [...candidates].sort((a, b) => b.mergedInstant - a.mergedInstant || b.number - a.number);
       const kthMergedInstant = sortedTop[limit - 1]!.mergedInstant;
       // GitHub GraphQL 僅支援 UPDATED_AT 排序；合併後任何互動只會推高 updatedAt >= mergedAt，
-      // 因此當頁尾 updatedAt（含 60 秒時鐘誤差寬限）仍早於第 K 大 mergedAt 時，後續頁不可能再出現更新的合併。
-      if (pageLastUpdatedInstant + MERGED_UPDATED_SKEW_MS < kthMergedInstant) {
+      // 因此當本頁最小 updatedAt（含 60 秒時鐘誤差寬限）仍早於第 K 大 mergedAt 時，後續頁不可能再出現更新的合併。
+      if (pageMinUpdatedInstant + MERGED_UPDATED_SKEW_MS < kthMergedInstant) {
         completed = true;
         break;
       }
@@ -429,7 +489,10 @@ export function collectMergedHistory(
 
   const snapshots: Snapshot[] = [];
   for (const candidate of selected) {
-    const snap = collectSnapshotInternal(run, targetRepo, candidate.number, policy, { includeDependents: false });
+    const snap = collectSnapshotInternal(run, targetRepo, candidate.number, policy, {
+      includeDependents: false,
+      retainHistoricalCodexSummaries: true,
+    });
     if (snap.state !== 'MERGED') throw new OperationError('github');
     snapshots.push(snap);
   }

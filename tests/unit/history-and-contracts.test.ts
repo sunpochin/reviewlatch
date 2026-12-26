@@ -12,6 +12,7 @@ import { auditHistory, parseHistoryBundle } from '../../src/history.ts';
 import { InputError, type Snapshot } from '../../src/model.ts';
 import type { Policy } from '../../src/policy.ts';
 import { BASE, HEAD, policy, snapshot } from '../fixtures.ts';
+import { OperationError } from '../../src/github.ts';
 
 const ALT_HEAD_1 = 'c'.repeat(40);
 const ALT_HEAD_2 = 'd'.repeat(40);
@@ -301,6 +302,98 @@ test('collectMergedHistory handles UPDATED_AT DESC pagination, stops early safel
   expect(calls.some((c) => c[0]?.includes('/pulls?state=open'))).toBe(false);
 });
 
+test('collectMergedHistory uses minimum page updatedAt for early-stop and preserves historical codex summaries as staleReview', () => {
+  const calls: string[][] = [];
+  const oldSummaryBody = codexSummaryBody(ALT_HEAD_1, '2026-10-05T10:00:00.000Z', false);
+  const run = (args: string[]) => {
+    calls.push(args);
+    const endpoint = args[0]!;
+    if (endpoint === 'graphql') {
+      const query = args.find((a) => a.startsWith('query='))!;
+      if (query.includes('pullRequests(states:[MERGED]')) {
+        const cursor = args.find((a) => a.startsWith('cursor='))?.slice('cursor='.length);
+        if (!cursor) {
+          // 刻意把 page 最後一筆 updatedAt 設得很早（10 月），但前筆為 12-26；因使用整頁最小值仍應確保不會在誤排序下提早停在舊資料前（本頁含 12-26 時不應停於錯誤最大值）。
+          return {
+            data: {
+              repository: {
+                nameWithOwner: 'example/project',
+                pullRequests: {
+                  nodes: [
+                    { id: 'PR_21', number: 21, mergedAt: '2026-12-26T10:00:00Z', updatedAt: '2026-12-26T10:00:05Z' },
+                    { id: 'PR_20', number: 20, mergedAt: '2026-12-25T10:00:00Z', updatedAt: '2026-12-25T10:00:05Z' },
+                  ],
+                  pageInfo: { hasNextPage: true, endCursor: 'page-2' },
+                },
+              },
+            },
+          };
+        }
+        return {
+          data: {
+            repository: {
+              nameWithOwner: 'example/project',
+              pullRequests: {
+                nodes: [
+                  { id: 'PR_19', number: 19, mergedAt: '2026-12-25T12:00:00Z', updatedAt: '2026-12-25T12:00:05Z' },
+                ],
+                pageInfo: { hasNextPage: false, endCursor: null },
+              },
+            },
+          },
+        };
+      }
+      if (query.includes('reviewThreads(')) {
+        return { data: { repository: { pullRequest: { reviewThreads: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } } } };
+      }
+      if (query.includes('timelineItems(')) {
+        return { data: { repository: { pullRequest: { timelineItems: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } } } };
+      }
+      const prNumber = Number(args.find((a) => a.startsWith('number='))!.slice('number='.length));
+      return {
+        data: {
+          repository: {
+            nameWithOwner: 'example/project',
+            pullRequest: {
+              number: prNumber,
+              author: { login: 'author-example' },
+              state: 'MERGED',
+              isDraft: false,
+              isCrossRepository: false,
+              headRefOid: HEAD,
+              headRefName: 'feature/codex-stale',
+              baseRefOid: BASE,
+              baseRefName: 'main',
+              mergeable: 'UNKNOWN',
+              mergeStateStatus: 'UNKNOWN',
+            },
+          },
+        },
+      };
+    }
+    if (endpoint.includes('/reviews?')) return [[]];
+    if (endpoint.includes('/comments?')) {
+      return [[{
+        user: { login: 'bot-example[bot]' },
+        body: oldSummaryBody,
+        created_at: '2026-10-05T10:00:00Z',
+        updated_at: '2026-10-05T10:00:00Z',
+      }]];
+    }
+    if (endpoint.includes('/check-runs?')) {
+      return [{ check_runs: [{ name: 'test', status: 'completed', conclusion: 'success', app: { id: 15368 } }] }];
+    }
+    if (endpoint.includes('/statuses?')) return [[]];
+    throw new Error(`Unexpected endpoint: ${endpoint}`);
+  };
+
+  const codexPol: Policy = { ...policy(), review: { kind: 'codex', logins: ['bot-example[bot]'], minimum: 1 } };
+  const snaps = collectMergedHistory(run, 'example/project', { limit: 2, policy: codexPol });
+  expect(snaps.map((s) => s.number)).toEqual([21, 19]);
+  const report = auditHistory(snaps, codexPol);
+  expect(report.pullRequests[0]?.findings).toEqual([{ code: 'staleReview' }]);
+});
+
 test('collectMergedHistory fails closed on repo mismatch, duplicate PRs, bad dates, non-MERGED state, and invalid limits', () => {
   expect(() => collectMergedHistory(() => ({}), 'example/project', { limit: 0 })).toThrow(InputError);
   expect(() => collectMergedHistory(() => ({}), 'example/project', { limit: 51 })).toThrow(InputError);
@@ -336,6 +429,56 @@ test('collectMergedHistory fails closed on repo mismatch, duplicate PRs, bad dat
       },
     },
   }), 'example/project')).toThrow();
+
+  // 清單回傳 MERGED，但後續重讀單一 PR 卻顯示為 OPEN 時必須 fail closed。
+  expect(() => collectMergedHistory((args) => {
+    const endpoint = args[0]!;
+    if (endpoint === 'graphql') {
+      const query = args.find((a) => a.startsWith('query='))!;
+      if (query.includes('pullRequests(states:[MERGED]')) {
+        return {
+          data: {
+            repository: {
+              nameWithOwner: 'example/project',
+              pullRequests: {
+                nodes: [{ id: 'PR_1', number: 1, mergedAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z' }],
+                pageInfo: { hasNextPage: false, endCursor: null },
+              },
+            },
+          },
+        };
+      }
+      if (query.includes('reviewThreads(')) {
+        return { data: { repository: { pullRequest: { reviewThreads: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } } } };
+      }
+      if (query.includes('timelineItems(')) {
+        return { data: { repository: { pullRequest: { timelineItems: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } } } };
+      }
+      return {
+        data: {
+          repository: {
+            nameWithOwner: 'example/project',
+            pullRequest: {
+              number: 1,
+              author: { login: 'author-example' },
+              state: 'OPEN',
+              isDraft: false,
+              isCrossRepository: false,
+              headRefOid: HEAD,
+              headRefName: 'feature/open',
+              baseRefOid: BASE,
+              baseRefName: 'main',
+              mergeable: 'MERGEABLE',
+              mergeStateStatus: 'CLEAN',
+            },
+          },
+        },
+      };
+    }
+    if (endpoint.includes('/reviews?') || endpoint.includes('/statuses?')) return [[]];
+    if (endpoint.includes('/check-runs?')) return [{ check_runs: [] }];
+    throw new Error(`Unexpected endpoint: ${endpoint}`);
+  }, 'example/project')).toThrow(OperationError);
 });
 
 test.each(['en', 'zh', 'id'] as const)('CLI audit-history runs offline in baseline and policy modes in %s', (locale) => {
@@ -367,6 +510,13 @@ test('CLI audit-history returns 0 when all merged PRs are clean and rejects inva
     const out: string[] = [];
     expect(main(['audit-history', '--snapshots', cleanFile, '--config', 'examples/reviewlatch.json', '--json'], () => { throw new Error('network'); }, (l) => out.push(l))).toBe(0);
     expect(JSON.parse(out[0]!).summary.riskyMerged).toBe(0);
+
+    const emptyFile = join(dir, 'empty.json');
+    writeFileSync(emptyFile, JSON.stringify({ schemaVersion: 1, snapshots: [] }));
+    const emptyOut: string[] = [];
+    expect(main(['audit-history', '--snapshots', emptyFile, '--locale', 'zh'], () => { throw new Error('network'); }, (l) => emptyOut.push(l))).toBe(0);
+    expect(emptyOut[0]).toBe('(基線審計)');
+    expect(emptyOut[2]).toContain('沒有找到可審計的已合併 PR');
 
     const badInvocations = [
       ['audit-history', '--snapshots', cleanFile, '--repo', 'example/project'],

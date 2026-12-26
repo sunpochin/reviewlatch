@@ -2,7 +2,20 @@
 檔案用途：多模型獨立 PR 審查的純函式契約（payload 驗證、阻擋判定、停損決策、留言與行內 thread 組裝）；所在層：純決策。
 主要關聯：review-post.ts、cli.ts、index.ts；不直接呼叫外部指令或讀寫檔案系統。
 */
-import { assertOwnKeys, denseArray, hasInvisibleChars, InputError, isPlainObject, sha } from './model.ts';
+import {
+  ASCII_LOGIN_RE,
+  assertOwnKeys,
+  denseArray,
+  hasInvisibleChars,
+  InputError,
+  isPlainObject,
+  parseIsoInstant,
+  parseSnapshot,
+  parseStrictJson,
+  sha,
+  type Snapshot,
+} from './model.ts';
+import { parsePolicy, type Policy } from './policy.ts';
 
 export type ReviewSeverity = 'P0' | 'P1' | 'P2' | 'P3';
 export type ReviewerContext = 'clean-subagent' | 'workflow-agent';
@@ -63,6 +76,57 @@ export type AgyReviewReceiptV1 = {
   p1: number;
   blocking: number;
   status: LoopAction;
+};
+
+export type ReviewIssueComment = {
+  login: string;
+  authorAssociation: string;
+  body: string;
+  url: string;
+  at: string;
+};
+
+export type LoopStopReason =
+  | 'stop_loss'
+  | 'needs_owner_decision'
+  | 'corrupted_receipt'
+  | 'awaiting_delivery_gate';
+
+export type ReviewLoopState = {
+  maxRounds: number;
+  completedRounds: number;
+  validReceiptCount: number;
+  latestReceipt: AgyReviewReceiptV1 | null;
+  latestCommentUrl: string | null;
+  nextRound: number | null;
+  pendingFixForCurrentHead: boolean;
+  stopReason: LoopStopReason | null;
+};
+
+export type HandoffRelayMode = 'continue' | 'idle';
+
+export type HandoffIdleReason =
+  | 'auto_continue_disabled'
+  | 'pr_not_open_or_draft'
+  | 'disputed_findings'
+  | LoopStopReason;
+
+export type HandoffPlan = {
+  repository: string;
+  prNumber: number;
+  headSha: string;
+  baseBranch: string;
+  baseSha: string;
+  relayMode: HandoffRelayMode;
+  idleReason: HandoffIdleReason | null;
+  completedRounds: number;
+  maxRounds: number;
+  nextRound: number | null;
+  pendingFixForCurrentHead: boolean;
+  previousCommentUrl: string | null;
+  unresolvedThreadIds: string[];
+  anchorMarkdown: string;
+  continuePrompt: string | null;
 };
 
 // 最多 3 輪停損上限，避免自動審查與修正之間無止盡重開 commit。
@@ -223,6 +287,28 @@ function validateFinding(raw: unknown, index: number): ReviewFinding {
   return finding;
 }
 
+function validateGithubHttpsUrl(raw: unknown, fieldName: string): string {
+  const urlText = requireNonEmptyString(raw, fieldName);
+  if (/[\s()<>[\]{}"'\\]/.test(urlText)) throw new InputError(fieldName);
+  let decoded = urlText;
+  try { decoded = decodeURIComponent(urlText); } catch { throw new InputError(fieldName); }
+  assertNoCodexMention(decoded, fieldName);
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(urlText);
+  } catch {
+    throw new InputError(fieldName);
+  }
+  if (
+    parsedUrl.protocol !== 'https:'
+    || parsedUrl.hostname.toLowerCase() !== 'github.com'
+    || parsedUrl.port !== ''
+    || parsedUrl.username !== ''
+    || parsedUrl.password !== ''
+  ) throw new InputError(fieldName);
+  return parsedUrl.toString();
+}
+
 export function validateReviewPayload(raw: unknown): ReviewRoundPayload {
   if (!isPlainObject(raw)) throw new InputError('payload');
   assertOwnKeys(raw, [
@@ -259,25 +345,7 @@ export function validateReviewPayload(raw: unknown): ReviewRoundPayload {
   let previousCommentUrl: string | undefined;
   if (raw.previousCommentUrl !== undefined) {
     if (round === 1) throw new InputError('previousCommentUrl');
-    const urlText = requireNonEmptyString(raw.previousCommentUrl, 'previousCommentUrl');
-    if (/[\s()<>[\]{}"'\\]/.test(urlText)) throw new InputError('previousCommentUrl');
-    let decoded = urlText;
-    try { decoded = decodeURIComponent(urlText); } catch { throw new InputError('previousCommentUrl'); }
-    assertNoCodexMention(decoded, 'previousCommentUrl');
-    let parsedUrl: URL;
-    try {
-      parsedUrl = new URL(urlText);
-    } catch {
-      throw new InputError('previousCommentUrl');
-    }
-    if (
-      parsedUrl.protocol !== 'https:'
-      || parsedUrl.hostname.toLowerCase() !== 'github.com'
-      || parsedUrl.port !== ''
-      || parsedUrl.username !== ''
-      || parsedUrl.password !== ''
-    ) throw new InputError('previousCommentUrl');
-    previousCommentUrl = parsedUrl.toString();
+    previousCommentUrl = validateGithubHttpsUrl(raw.previousCommentUrl, 'previousCommentUrl');
   }
 
   let highRiskNotice: boolean | undefined;
@@ -575,4 +643,450 @@ export function buildInlineThreadApiArgs(
     return [...baseArgs, '-F', `line=${line}`, '-f', `side=${side}`];
   }
   return [...baseArgs, '-f', 'subject_type=file'];
+}
+
+const VALID_LOOP_ACTIONS: ReadonlySet<string> = new Set(['clean', 'fix_and_continue', 'stop_loss', 'needs_owner_decision']);
+const TRUSTED_COMMENT_ASSOCIATIONS: ReadonlySet<string> = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
+
+export function parseReviewIssueComments(raw: unknown): ReviewIssueComment[] {
+  const list = denseArray(raw, 'comments');
+  return list.map((item, idx) => {
+    if (!isPlainObject(item)) throw new InputError(`comments[${idx}]`);
+    assertOwnKeys(item, ['login', 'authorAssociation', 'body', 'url', 'at'], `comments[${idx}].keys`);
+    const login = requireNonEmptyString(item.login, `comments[${idx}].login`);
+    if (hasInvisibleChars(login)) throw new InputError(`comments[${idx}].login`);
+    if (typeof item.authorAssociation !== 'string') throw new InputError(`comments[${idx}].authorAssociation`);
+    if (typeof item.body !== 'string') throw new InputError(`comments[${idx}].body`);
+    const url = validateGithubHttpsUrl(item.url, `comments[${idx}].url`);
+    if (typeof item.at !== 'string') throw new InputError(`comments[${idx}].at`);
+    const instant = parseIsoInstant(item.at, { allowSubMsNonZero: true });
+    if (instant === null) throw new InputError(`comments[${idx}].at`);
+    return {
+      login,
+      authorAssociation: item.authorAssociation,
+      body: item.body,
+      url,
+      at: new Date(instant).toISOString(),
+    };
+  });
+}
+
+function replaceInlineCodeSpans(line: string): string {
+  let out = '';
+  let i = 0;
+  while (i < line.length) {
+    if (line[i] !== '`') {
+      out += line[i]!;
+      i++;
+      continue;
+    }
+    let runEnd = i;
+    while (runEnd < line.length && line[runEnd] === '`') runEnd++;
+    const tickLen = runEnd - i;
+    let search = runEnd;
+    let closeStart = -1;
+    while (search < line.length) {
+      if (line[search] !== '`') { search++; continue; }
+      let closeEnd = search;
+      while (closeEnd < line.length && line[closeEnd] === '`') closeEnd++;
+      if (closeEnd - search === tickLen) { closeStart = search; break; }
+      search = closeEnd;
+    }
+    if (closeStart === -1) {
+      out += line.slice(i, runEnd);
+      i = runEnd;
+    } else {
+      out += '\ufffd';
+      i = closeStart + tickLen;
+    }
+  }
+  return out;
+}
+
+function activeReceiptLines(body: string): string[] | null {
+  if (typeof body !== 'string') return null;
+  const normalized = body.replace(/\r\n/g, '\n');
+  if (normalized.includes('\r')) return null;
+  const lines = normalized.split('\n');
+  const active: string[] = [];
+  let fenceChar: '`' | '~' | null = null;
+  let fenceLen = 0;
+
+  for (const line of lines) {
+    if (fenceChar !== null) {
+      const closeMatch = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
+      if (closeMatch && closeMatch[1]![0] === fenceChar && closeMatch[1]!.length >= fenceLen) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+      continue;
+    }
+    const openMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (openMatch) {
+      const marker = openMatch[1]!;
+      const rest = openMatch[2]!;
+      if (!(marker[0] === '`' && rest.includes('`'))) {
+        fenceChar = marker[0] as '`' | '~';
+        fenceLen = marker.length;
+        continue;
+      }
+    }
+    // 排除 blockquote 與縮排程式碼區塊，避免引用他人收據或貼範例時誤判成真實審查收據。
+    if (/^(?: {4}|\t)/.test(line) || line.trimStart().startsWith('>')) continue;
+    active.push(line);
+  }
+  return active;
+}
+
+export function hasRawAgyReceiptMarker(body: string): boolean {
+  const lines = activeReceiptLines(body);
+  // 含孤立 CR（\r）的留言視同異常輸入：若內文出現收據標記，回傳 true 交由上層 fail closed 判為 corrupted_receipt。
+  if (lines === null) {
+    return typeof body === 'string' && body.replace(INVISIBLE_FORMAT_RE, '').toLowerCase().includes('agy-review-state:');
+  }
+  return lines.some((line) => replaceInlineCodeSpans(line).replace(INVISIBLE_FORMAT_RE, '').toLowerCase().includes('agy-review-state:'));
+}
+
+export function parseAgyReviewReceipt(body: string): AgyReviewReceiptV1 | null {
+  const lines = activeReceiptLines(body);
+  if (!lines) return null;
+  const matching = lines.filter((line) =>
+    replaceInlineCodeSpans(line).replace(INVISIBLE_FORMAT_RE, '').toLowerCase().includes('agy-review-state:'),
+  );
+  if (matching.length !== 1) return null;
+  const line = matching[0]!.replace(/[ \t]+$/, '');
+  const match = /^ {0,3}<!-- agy-review-state:v1 (\{[^\n]+\}) -->$/.exec(line);
+  if (!match) return null;
+  try {
+    const parsed = parseStrictJson(match[1]!, 'agyReceipt');
+    if (!isPlainObject(parsed)) return null;
+    assertOwnKeys(
+      parsed,
+      ['round', 'head_sha', 'base_ref', 'merge_base_sha', 'reviewer_model', 'p0', 'p1', 'blocking', 'status'],
+      'agyReceipt.keys',
+    );
+    const round = requirePositiveInteger(parsed.round, 'round');
+    if (round > MAX_AGY_REVIEW_ROUNDS) return null;
+    const head_sha = sha(parsed.head_sha, 'head_sha');
+    const merge_base_sha = sha(parsed.merge_base_sha, 'merge_base_sha');
+    if (head_sha === merge_base_sha) return null;
+    const checkText = (val: unknown): string | null => {
+      if (typeof val !== 'string' || !val.trim() || val.length > MAX_FIELD_CHARS || hasInvisibleChars(val) || /[\r\n]/.test(val)) {
+        return null;
+      }
+      return val;
+    };
+    const base_ref = checkText(parsed.base_ref);
+    const reviewer_model = checkText(parsed.reviewer_model);
+    if (base_ref === null || reviewer_model === null) return null;
+    const checkCount = (val: unknown): number | null =>
+      typeof val === 'number' && Number.isSafeInteger(val) && val >= 0 ? val : null;
+    const p0 = checkCount(parsed.p0);
+    const p1 = checkCount(parsed.p1);
+    const blocking = checkCount(parsed.blocking);
+    if (p0 === null || p1 === null || blocking === null || blocking < p0 + p1) return null;
+    if (typeof parsed.status !== 'string' || !VALID_LOOP_ACTIONS.has(parsed.status)) return null;
+    const status = parsed.status as LoopAction;
+    if (status === 'clean' && (blocking !== 0 || p0 !== 0 || p1 !== 0)) return null;
+    if (blocking === 0 && (p0 > 0 || p1 > 0)) return null;
+    if (round === MAX_AGY_REVIEW_ROUNDS && blocking > 0 && status === 'fix_and_continue') return null;
+    return { round, head_sha, base_ref, merge_base_sha, reviewer_model, p0, p1, blocking, status };
+  } catch {
+    return null;
+  }
+}
+
+export function deriveReviewLoopState(
+  commentsInput: readonly ReviewIssueComment[],
+  options: { currentHeadSha: string; prAuthor: string; trustedLogins?: readonly string[]; maxRounds?: number },
+): ReviewLoopState {
+  const comments = parseReviewIssueComments(commentsInput);
+  const currentHeadSha = sha(options.currentHeadSha, 'currentHeadSha');
+  const prAuthor = requireNonEmptyString(options.prAuthor, 'prAuthor');
+  if (hasInvisibleChars(prAuthor)) throw new InputError('prAuthor');
+  const maxRounds = options.maxRounds === undefined ? MAX_AGY_REVIEW_ROUNDS : requirePositiveInteger(options.maxRounds, 'maxRounds');
+  if (maxRounds > MAX_AGY_REVIEW_ROUNDS) throw new InputError('maxRounds');
+
+  const trustedSet = new Set<string>();
+  if (options.trustedLogins !== undefined) {
+    for (const rawLogin of denseArray(options.trustedLogins, 'trustedLogins')) {
+      if (typeof rawLogin !== 'string' || !ASCII_LOGIN_RE.test(rawLogin)) throw new InputError('trustedLogins');
+      trustedSet.add(rawLogin.toLowerCase());
+    }
+  }
+
+  // 僅採計倉庫成員／擁有者、PR 作者本人或政策信任名單發出的收據，防止公開 repo 陌生路人留言偽造 stop_loss 或重置輪次。
+  const eligible = comments
+    .map((comment, index) => ({ comment, index, instant: parseIsoInstant(comment.at, { allowSubMsNonZero: true })! }))
+    .filter(({ comment }) => {
+      if (!ASCII_LOGIN_RE.test(comment.login)) return false;
+      const lower = comment.login.toLowerCase();
+      return (
+        TRUSTED_COMMENT_ASSOCIATIONS.has(comment.authorAssociation.toUpperCase())
+        || lower === prAuthor.toLowerCase()
+        || trustedSet.has(lower)
+      );
+    })
+    .sort((a, b) => a.instant - b.instant || a.index - b.index);
+
+  let corrupted = false;
+  const valid: Array<{ receipt: AgyReviewReceiptV1; url: string }> = [];
+  for (const { comment } of eligible) {
+    if (!hasRawAgyReceiptMarker(comment.body)) continue;
+    const receipt = parseAgyReviewReceipt(comment.body);
+    if (receipt === null) {
+      corrupted = true;
+    } else {
+      valid.push({ receipt, url: comment.url });
+    }
+  }
+
+  const validReceiptCount = valid.length;
+  const highestDeclared = valid.reduce((m, entry) => Math.max(m, entry.receipt.round), 0);
+  // 同時取宣告輪次與有效收據總數的最大值，防止異常 agent 每次都貼 round: 1 繞過 3 輪停損上限。
+  const completedRounds = Math.max(highestDeclared, validReceiptCount);
+  const latest = valid.at(-1) ?? null;
+
+  if (corrupted) {
+    return {
+      maxRounds,
+      completedRounds,
+      validReceiptCount,
+      latestReceipt: latest?.receipt ?? null,
+      latestCommentUrl: latest?.url ?? null,
+      nextRound: null,
+      pendingFixForCurrentHead: false,
+      stopReason: 'corrupted_receipt',
+    };
+  }
+
+  if (!latest) {
+    return {
+      maxRounds,
+      completedRounds: 0,
+      validReceiptCount: 0,
+      latestReceipt: null,
+      latestCommentUrl: null,
+      nextRound: 1,
+      pendingFixForCurrentHead: false,
+      stopReason: null,
+    };
+  }
+
+  const status = latest.receipt.status;
+  if (status === 'needs_owner_decision' || status === 'stop_loss') {
+    return {
+      maxRounds,
+      completedRounds,
+      validReceiptCount,
+      latestReceipt: latest.receipt,
+      latestCommentUrl: latest.url,
+      nextRound: null,
+      pendingFixForCurrentHead: false,
+      stopReason: status,
+    };
+  }
+
+  if (status === 'clean') {
+    if (latest.receipt.head_sha === currentHeadSha) {
+      return {
+        maxRounds,
+        completedRounds,
+        validReceiptCount,
+        latestReceipt: latest.receipt,
+        latestCommentUrl: latest.url,
+        nextRound: null,
+        pendingFixForCurrentHead: false,
+        stopReason: 'awaiting_delivery_gate',
+      };
+    }
+    if (completedRounds >= maxRounds) {
+      return {
+        maxRounds,
+        completedRounds,
+        validReceiptCount,
+        latestReceipt: latest.receipt,
+        latestCommentUrl: latest.url,
+        nextRound: null,
+        pendingFixForCurrentHead: false,
+        stopReason: 'stop_loss',
+      };
+    }
+    return {
+      maxRounds,
+      completedRounds,
+      validReceiptCount,
+      latestReceipt: latest.receipt,
+      latestCommentUrl: latest.url,
+      nextRound: completedRounds + 1,
+      pendingFixForCurrentHead: false,
+      stopReason: null,
+    };
+  }
+
+  if (completedRounds >= maxRounds) {
+    return {
+      maxRounds,
+      completedRounds,
+      validReceiptCount,
+      latestReceipt: latest.receipt,
+      latestCommentUrl: latest.url,
+      nextRound: null,
+      pendingFixForCurrentHead: false,
+      stopReason: 'stop_loss',
+    };
+  }
+
+  return {
+    maxRounds,
+    completedRounds,
+    validReceiptCount,
+    latestReceipt: latest.receipt,
+    latestCommentUrl: latest.url,
+    nextRound: completedRounds + 1,
+    pendingFixForCurrentHead: latest.receipt.head_sha === currentHeadSha,
+    stopReason: null,
+  };
+}
+
+export function buildHandoffPlan(input: {
+  snapshot: Snapshot;
+  comments: readonly ReviewIssueComment[];
+  policy?: Policy | null;
+  autoContinueEnabled?: boolean;
+  disputedCount?: number;
+  maxRounds?: number;
+  worktreePath?: string;
+}): HandoffPlan {
+  if (!isPlainObject(input)) throw new InputError('handoffPlanInput');
+  const snapshot = parseSnapshot(input.snapshot);
+  const policy = input.policy === undefined || input.policy === null ? null : parsePolicy(input.policy);
+  if (input.autoContinueEnabled !== undefined && typeof input.autoContinueEnabled !== 'boolean') {
+    throw new InputError('autoContinueEnabled');
+  }
+  const disputedCount = input.disputedCount ?? 0;
+  if (typeof disputedCount !== 'number' || !Number.isSafeInteger(disputedCount) || disputedCount < 0) {
+    throw new InputError('disputedCount');
+  }
+  let worktreePath: string | undefined;
+  if (input.worktreePath !== undefined) {
+    const wt = requireNonEmptyString(input.worktreePath, 'worktreePath');
+    if (hasInvisibleChars(wt) || /[\u0000-\u001f\u007f]/.test(wt)) throw new InputError('worktreePath');
+    assertNoCodexMention(wt, 'worktreePath');
+    worktreePath = wt;
+  }
+
+  const loopState = deriveReviewLoopState(input.comments, {
+    currentHeadSha: snapshot.head,
+    prAuthor: snapshot.author,
+    trustedLogins: policy?.review.logins,
+    maxRounds: input.maxRounds,
+  });
+
+  let relayMode: HandoffRelayMode = 'continue';
+  let idleReason: HandoffIdleReason | null = null;
+  if (loopState.stopReason !== null) {
+    relayMode = 'idle';
+    idleReason = loopState.stopReason;
+  } else if (disputedCount > 0) {
+    relayMode = 'idle';
+    idleReason = 'disputed_findings';
+  } else if (snapshot.state !== 'OPEN' || snapshot.draft !== false) {
+    relayMode = 'idle';
+    idleReason = 'pr_not_open_or_draft';
+  } else if (input.autoContinueEnabled !== true) {
+    relayMode = 'idle';
+    idleReason = 'auto_continue_disabled';
+  }
+
+  const unresolvedThreads = snapshot.threads.filter((t) => !t.resolved);
+  const unresolvedThreadIds = unresolvedThreads.map((t) => t.id);
+  const uniquePaths = [...new Set(unresolvedThreads.map((t) => sanitizeMarkdown(t.path).replaceAll('`', "'")))];
+  const nonPassingChecks = snapshot.checks
+    .filter((c) => c.state !== 'SUCCESS')
+    .map((c) => `${sanitizeMarkdown(c.name)}:${sanitizeMarkdown(c.state)}`);
+  const safeRepo = sanitizeMarkdown(snapshot.repository);
+  const safeBaseBranch = sanitizeMarkdown(snapshot.baseBranch).replaceAll('`', "'");
+  const safeReceiptUrl = loopState.latestCommentUrl ? sanitizeMarkdown(loopState.latestCommentUrl) : 'none';
+  const safeWorktree = worktreePath ? sanitizeMarkdown(worktreePath).replaceAll('`', "'") : 'use isolated PR branch/worktree';
+
+  let nextActionText: string;
+  if (relayMode === 'idle') {
+    if (idleReason === 'awaiting_delivery_gate') {
+      nextActionText = `HEAD ${snapshot.head} already has clean Round ${loopState.completedRounds}/${loopState.maxRounds} review; verify CI/threads with \`reviewlatch status ${snapshot.number} --repo ${safeRepo}\` and stop for owner merge authorization.`;
+    } else if (idleReason === 'auto_continue_disabled') {
+      nextActionText = `Wait for user \`continue\` in successor chat (auto_continue disabled); resume Round ${loopState.nextRound}/${loopState.maxRounds} at HEAD ${snapshot.head}.`;
+    } else {
+      nextActionText = `Stop in IDLE mode (${idleReason}); present evidence to the repository owner before resuming or merging.`;
+    }
+  } else if (loopState.pendingFixForCurrentHead) {
+    nextActionText = `Fix verified blocking findings from Round ${loopState.completedRounds}/${loopState.maxRounds} at HEAD ${snapshot.head}, run checks, push once, resolve threads via \`--body-file\`, and run clean-context Round ${loopState.nextRound}/${loopState.maxRounds} review.`;
+  } else {
+    nextActionText = `Run clean-context Round ${loopState.nextRound}/${loopState.maxRounds} independent review on ${safeRepo} PR #${snapshot.number} at HEAD ${snapshot.head} and post via \`review-post --input <file> --execute\`.`;
+  }
+
+  const threadPreview = unresolvedThreadIds.length
+    ? unresolvedThreadIds.slice(0, 6).map((id) => sanitizeMarkdown(id)).join(', ')
+      + (unresolvedThreadIds.length > 6 ? ` (+${unresolvedThreadIds.length - 6} more)` : '')
+    : 'none';
+
+  const anchorLines = [
+    '## 1. Goal and constraints',
+    `- Repository: \`${safeRepo}\` | PR: \`#${snapshot.number}\` | State: \`${snapshot.state}\` (draft=\`${snapshot.draft}\`)`,
+    `- Head SHA: \`${snapshot.head}\` | Base: \`${safeBaseBranch}\` (\`${snapshot.base}\`)`,
+    `- Review loop round: \`${loopState.completedRounds}/${loopState.maxRounds}\` completed | Relay mode: \`${relayMode}\` (\`${idleReason ?? 'authorized_active_loop'}\`)`,
+    '- Guardrail: Preserve the 3-round stop-loss counter. Never infer merge or `--release` authorization from a session handoff.',
+    '',
+    '## 2. Changed files and symbols',
+    `- Active thread paths: ${uniquePaths.length ? uniquePaths.map((p) => `\`${p}\``).join(', ') : 'none recorded in snapshot'}`,
+    `- Latest review receipt: ${safeReceiptUrl}`,
+    '',
+    '## 3. Open failures and checks',
+    `- Unresolved threads (${unresolvedThreadIds.length}): ${threadPreview}`,
+    `- Non-passing checks: ${nonPassingChecks.length ? nonPassingChecks.join(', ') : 'none'}`,
+    `- Disputed findings: ${disputedCount}`,
+    '',
+    '## 4. Rejected approaches',
+    '- Do not reset `round` to 1 across session relays; `agy-review-state:v1` receipts on GitHub are the source of truth.',
+    '- Do not pass free-form text via shell heredocs or inline `--continue-prompt` / `--reply` strings; use file-input flags (`--anchor-file`, `--continue-prompt-file`, `--body-file`).',
+    '',
+    '## 5. Next steps and active files',
+    `- Worktree: \`${safeWorktree}\``,
+    `- Next action: ${nextActionText}`,
+  ];
+  const anchorMarkdown = anchorLines.join('\n');
+  assertNoCodexMention(anchorMarkdown, 'anchorMarkdown');
+
+  let continuePrompt: string | null = null;
+  if (relayMode === 'continue') {
+    const promptThreadIds = unresolvedThreadIds.length
+      ? unresolvedThreadIds.slice(0, 3).map((id) => sanitizeMarkdown(id)).join(',')
+        + (unresolvedThreadIds.length > 3 ? `,+${unresolvedThreadIds.length - 3}` : '')
+      : 'check-threads';
+    if (loopState.pendingFixForCurrentHead) {
+      continuePrompt = `Resume authorized PR review loop on ${safeRepo} PR #${snapshot.number} at HEAD ${snapshot.head} (Round ${loopState.completedRounds}/${loopState.maxRounds} findings pending fix; receipt: ${safeReceiptUrl}). Fix verified blocking threads (${promptThreadIds}), run repo checks, push once, resolve threads via --body-file, then run clean-context Round ${loopState.nextRound}/${loopState.maxRounds} review. Do not merge without explicit owner authorization.`;
+    } else {
+      const prevPart = loopState.latestCommentUrl ? ` (previousCommentUrl: ${safeReceiptUrl})` : '';
+      continuePrompt = `Resume authorized PR review loop on ${safeRepo} PR #${snapshot.number} at HEAD ${snapshot.head}: run clean-context Round ${loopState.nextRound}/${loopState.maxRounds} independent review${prevPart} and post via review-post --input <file> --execute. Stop at round ${loopState.maxRounds} or green delivery check; do not merge without explicit owner authorization.`;
+    }
+    assertNoCodexMention(continuePrompt, 'continuePrompt');
+  }
+
+  return {
+    repository: snapshot.repository,
+    prNumber: snapshot.number,
+    headSha: snapshot.head,
+    baseBranch: snapshot.baseBranch,
+    baseSha: snapshot.base,
+    relayMode,
+    idleReason,
+    completedRounds: loopState.completedRounds,
+    maxRounds: loopState.maxRounds,
+    nextRound: loopState.nextRound,
+    pendingFixForCurrentHead: loopState.pendingFixForCurrentHead,
+    previousCommentUrl: loopState.latestCommentUrl,
+    unresolvedThreadIds,
+    anchorMarkdown,
+    continuePrompt,
+  };
 }

@@ -1,16 +1,27 @@
 #!/usr/bin/env bun
 /*
-檔案用途：可獨立安裝的命令列入口；所在層：CLI；主要關聯：policy、github、delivery、review-post、threads-write、i18n。
+檔案用途：可獨立安裝的命令列入口；所在層：CLI；主要關聯：policy、github、delivery、history、review-loop、review-post、threads-write、i18n。
 */
-import { lstatSync, readFileSync } from 'node:fs';
+import { lstatSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { evaluate } from './gate.ts';
-import { collectMergedHistory, collectSnapshot, OperationError, publishStatus, readRevision, runGh, type Runner } from './github.ts';
+import {
+  collectMergedHistory,
+  collectOptionalPolicySnapshot,
+  collectPrIssueComments,
+  collectSnapshot,
+  OperationError,
+  publishStatus,
+  readRevision,
+  runGh,
+  type Runner,
+} from './github.ts';
 import { auditHistory, MAX_HISTORY_LIMIT, parseHistoryBundle } from './history.ts';
 import { mergePullRequest } from './delivery.ts';
 import { InputError, integer, parseSnapshot, parseStrictJson, repository, sha } from './model.ts';
 import { parsePolicy } from './policy.ts';
 import { detectLocale, hasMessageKey, text, type Locale } from './i18n.ts';
-import { validateReviewPayload } from './review-loop.ts';
+import { buildHandoffPlan, parseReviewIssueComments, validateReviewPayload } from './review-loop.ts';
 import { postReviewRound } from './review-post.ts';
 import { mutateReviewThreads } from './threads-write.ts';
 
@@ -19,6 +30,7 @@ const MAX_BODY_FILE_BYTES = 65_536;
 const VALUE_FLAGS = new Set([
   '--config', '--repo', '--snapshot', '--snapshots', '--limit', '--locale', '--expect-head',
   '--input', '--resolve', '--reply-ids', '--reply', '--body-file',
+  '--comments', '--disputed', '--anchor-out', '--prompt-out',
 ]);
 
 type Args = {
@@ -29,6 +41,11 @@ type Args = {
   snapshot?: string;
   snapshots?: string;
   limit?: number;
+  comments?: string;
+  disputed?: number;
+  anchorOut?: string;
+  promptOut?: string;
+  autoContinue: boolean;
   input?: string;
   resolveIds: string[];
   replyIds: string[];
@@ -103,8 +120,9 @@ export function parseArgs(argv: string[]): Args | null {
     execute: false,
     publish: false,
     release: false,
+    autoContinue: false,
   };
-  if (!['check', 'status', 'threads', 'merge', 'gate', 'review-post', 'audit-history'].includes(result.command)) throw new InputError('command');
+  if (!['check', 'status', 'threads', 'merge', 'gate', 'review-post', 'audit-history', 'handoff-plan'].includes(result.command)) throw new InputError('command');
   const flags = new Set<string>();
   for (let i = 1; i < argv.length; i++) {
     const key = argv[i]!;
@@ -115,6 +133,7 @@ export function parseArgs(argv: string[]): Args | null {
     else if (key === '--execute') result.execute = true;
     else if (key === '--publish') result.publish = true;
     else if (key === '--release') result.release = true;
+    else if (key === '--auto-continue') result.autoContinue = true;
     else if (VALUE_FLAGS.has(key)) {
       const value = argv[++i];
       // 拒絕缺值、雙破折號旗標、單獨 '-' 與 '-h' 誤當作檔案路徑或回覆內容。
@@ -129,6 +148,13 @@ export function parseArgs(argv: string[]): Args | null {
         if (n > MAX_HISTORY_LIMIT) throw new InputError('limit');
         result.limit = n;
       }
+      if (key === '--comments') result.comments = value;
+      if (key === '--disputed') {
+        if (!/^(?:0|[1-9]\d*)$/.test(value)) throw new InputError('disputed');
+        result.disputed = integer(Number(value), 'disputed', 0);
+      }
+      if (key === '--anchor-out') result.anchorOut = value;
+      if (key === '--prompt-out') result.promptOut = value;
       if (key === '--input') result.input = value;
       if (key === '--resolve') result.resolveIds = parseCsvIds(value, 'resolve');
       if (key === '--reply-ids') result.replyIds = parseCsvIds(value, 'reply-ids');
@@ -148,6 +174,37 @@ export function parseArgs(argv: string[]): Args | null {
   if (result.command !== 'review-post' && result.input !== undefined) throw new InputError('input');
   if (result.command !== 'audit-history' && (result.snapshots !== undefined || result.limit !== undefined)) {
     throw new InputError('auditHistoryMode');
+  }
+  const hasHandoffPlanFlag =
+    result.comments !== undefined
+    || result.disputed !== undefined
+    || result.anchorOut !== undefined
+    || result.promptOut !== undefined
+    || result.autoContinue;
+  if (result.command !== 'handoff-plan' && hasHandoffPlanFlag) {
+    throw new InputError('handoffPlanMode');
+  }
+
+  if (result.command === 'handoff-plan') {
+    if (
+      result.input !== undefined
+      || hasThreadMutation
+      || result.execute
+      || result.publish
+      || result.release
+      || result.expectedHead !== undefined
+      || result.snapshots !== undefined
+      || result.limit !== undefined
+    ) {
+      throw new InputError('handoffPlanMode');
+    }
+    const isLive = result.number > 0 && Boolean(result.repo) && result.snapshot === undefined && result.comments === undefined;
+    const isOffline = result.snapshot !== undefined && result.number === 0 && !result.repo;
+    if (!isLive && !isOffline) throw new InputError('handoffPlanMode');
+    if (result.anchorOut !== undefined && result.anchorOut === result.promptOut) {
+      throw new InputError('handoffPlanOut');
+    }
+    return result;
   }
 
   if (result.command === 'audit-history') {
@@ -217,6 +274,28 @@ function jsonFile(path: string): unknown {
   return parseStrictJson(raw, 'JSON file');
 }
 
+function writeRegularFileSafe(path: string, content: string, field: string): void {
+  if (Buffer.byteLength(content, 'utf8') > MAX_BODY_FILE_BYTES) throw new InputError(field);
+  let dirStat;
+  try { dirStat = lstatSync(dirname(path)); } catch { throw new InputError(field); }
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) throw new InputError(field);
+  let existingStat: ReturnType<typeof lstatSync> | null = null;
+  try {
+    existingStat = lstatSync(path);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code !== 'ENOENT') throw new InputError(field);
+  }
+  if (existingStat && (existingStat.isSymbolicLink() || !existingStat.isFile())) {
+    throw new InputError(field);
+  }
+  try {
+    writeFileSync(path, content, { encoding: 'utf8', mode: 0o600 });
+  } catch {
+    throw new InputError(field);
+  }
+}
+
 function safeTerminal(value: string): string {
   // PR 路徑與遠端名稱是資料，剝除控制碼、雙向控制與零寬隱形字元防止偽造終端機輸出。
   return value.replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g, '?');
@@ -252,14 +331,19 @@ export function main(argv: string[], run: Runner = runGh, write: (line: string) 
         write(JSON.stringify({ schemaVersion: 1, ...report }));
       } else {
         const modeLabel = text(report.mode === 'policy' ? 'historyModePolicy' : 'historyModeBaseline', locale);
-        write(`${safeTerminal(report.repository ?? args.repo)} (${modeLabel})`);
+        const repoPrefix = safeTerminal(report.repository ?? args.repo);
+        write(repoPrefix ? `${repoPrefix} (${modeLabel})` : `(${modeLabel})`);
         write(
           `${text('historySummary', locale)}: ${report.summary.totalMerged} ${text('historyTotal', locale)}, `
           + `${report.summary.cleanMerged} ${text('historyClean', locale)}, `
           + `${report.summary.riskyMerged} ${text('historyRisky', locale)}, `
           + `${report.summary.unpinnedCheckPrs} ${text('historyUnpinned', locale)}`,
         );
-        write(text(report.summary.riskyMerged === 0 ? 'historyAllClean' : 'historyGapsFound', locale));
+        write(
+          report.summary.totalMerged === 0
+            ? text('historyEmpty', locale)
+            : text(report.summary.riskyMerged === 0 ? 'historyAllClean' : 'historyGapsFound', locale),
+        );
         for (const pr of report.pullRequests) {
           if (pr.clean) continue;
           const details = pr.findings
@@ -269,6 +353,45 @@ export function main(argv: string[], run: Runner = runGh, write: (line: string) 
         }
       }
       return report.summary.riskyMerged === 0 ? 0 : 1;
+    }
+
+    if (args.command === 'handoff-plan') {
+      const policy = args.config ? parsePolicy(jsonFile(args.config)) : null;
+      const snapshot = args.snapshot
+        ? parseSnapshot(jsonFile(args.snapshot))
+        : collectOptionalPolicySnapshot(run, args.repo, args.number, policy);
+      const comments = args.comments
+        ? parseReviewIssueComments(jsonFile(args.comments))
+        : args.snapshot
+          ? []
+          : collectPrIssueComments(run, args.repo, args.number);
+      const plan = buildHandoffPlan({
+        snapshot,
+        comments,
+        policy,
+        autoContinueEnabled: args.autoContinue,
+        disputedCount: args.disputed,
+      });
+      if (args.anchorOut !== undefined) {
+        writeRegularFileSafe(args.anchorOut, `${plan.anchorMarkdown}\n`, 'anchorOut');
+      }
+      const promptWritten = args.promptOut !== undefined && plan.continuePrompt !== null;
+      if (promptWritten) {
+        writeRegularFileSafe(args.promptOut!, `${plan.continuePrompt}\n`, 'promptOut');
+      }
+      if (args.json) {
+        write(JSON.stringify({
+          schemaVersion: 1,
+          ...plan,
+          anchorWritten: args.anchorOut !== undefined,
+          promptWritten,
+        }));
+      } else {
+        write(text(plan.relayMode === 'continue' ? 'handoffContinue' : 'handoffIdle', locale));
+        const nextDisplay = plan.nextRound !== null ? `next=${plan.nextRound}/${plan.maxRounds}` : `stop=${plan.idleReason}`;
+        write(`${safeTerminal(plan.repository)} #${plan.prNumber} ${plan.headSha.slice(0, 10)} round=${plan.completedRounds}/${plan.maxRounds} ${nextDisplay}`);
+      }
+      return 0;
     }
 
     const hasThreadMutation = args.resolveIds.length > 0 || args.replyIds.length > 0 || args.reply !== undefined || args.bodyFile !== undefined;

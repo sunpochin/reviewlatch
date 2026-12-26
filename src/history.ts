@@ -3,11 +3,12 @@
 主要關聯：model.ts、policy.ts、gate.ts、github.ts、cli.ts、index.ts。
 */
 import {
+  ASCII_LOGIN_RE,
   assertOwnKeys,
   denseArray,
   hasInvisibleChars,
-  INVISIBLE_CHAR_PATTERN,
   InputError,
+  isReviewLatchCheckName,
   object,
   parseIsoInstant,
   parseSnapshot,
@@ -15,7 +16,14 @@ import {
   type Snapshot,
 } from './model.ts';
 import { parsePolicy, type Policy } from './policy.ts';
-import { codexReviewedCommit, completedCodexSummary, currentReviewers, isCodexSummary } from './gate.ts';
+import {
+  codexReviewedCommit,
+  completedCodexSummary,
+  currentReviewers,
+  isCodexSummary,
+  reviewTiePriority,
+  reviewTimeInstant,
+} from './gate.ts';
 
 export const DEFAULT_HISTORY_LIMIT = 20;
 export const MAX_HISTORY_LIMIT = 50;
@@ -61,29 +69,6 @@ export type HistoryAuditReport = {
   summary: HistorySummary;
   pullRequests: AuditedPullRequest[];
 };
-
-const ASCII_LOGIN_RE = /^[a-zA-Z0-9][a-zA-Z0-9-]*(?:\[[bB][oO][tT]\])?$/;
-const GLOBAL_INVISIBLE_RE = new RegExp(INVISIBLE_CHAR_PATTERN.source, 'g');
-
-function reviewTimeInstant(value: string): number {
-  const parsed = parseIsoInstant(value, { allowSubMsNonZero: true });
-  return parsed === null ? Number.NaN : parsed;
-}
-
-function tiePriority(state: string, isInvalidCodex: boolean): number {
-  // 與核心 gate 一致，同時刻衝突一律 fail closed：CHANGES_REQUESTED > DISMISSED > 無效 Codex 摘要 > APPROVED。
-  if (state === 'CHANGES_REQUESTED') return 4;
-  if (state === 'DISMISSED') return 3;
-  if (isInvalidCodex) return 2;
-  if (state === 'APPROVED') return 1;
-  return 0;
-}
-
-function isReviewLatchContext(name: string): boolean {
-  // 先剝除隱形字元並做 NFKC 折疊，避免與 policy.ts 的遞迴檢查規則出現不同口徑。
-  const normalized = name.replace(GLOBAL_INVISIBLE_RE, '').normalize('NFKC').trim();
-  return /^reviewlatch\//i.test(normalized);
-}
 
 function validateMergedSnapshots(snapshotsInput: unknown): Snapshot[] {
   const raw = denseArray(snapshotsInput, 'snapshots');
@@ -134,7 +119,7 @@ function evaluateReviewCoverage(
       const isInvalidCodex = isCodexSum && !completedCodexSummary(r.body);
       if (r.state === 'COMMENTED' && (policy.review.kind !== 'codex' || (!isInvalidCodex && !codexReviewedCommit(r.body)))) continue;
       if (!['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED', 'COMMENTED'].includes(r.state)) continue;
-      const priority = tiePriority(r.state, isInvalidCodex);
+      const priority = reviewTiePriority(r.state, isInvalidCodex);
       const prev = latest.get(login);
       if (!prev || instant > prev.instant || (instant === prev.instant && priority >= prev.priority)) {
         latest.set(login, { review: r, instant, priority, isInvalidCodex });
@@ -167,7 +152,7 @@ function evaluateReviewCoverage(
     if (r.state !== 'APPROVED' && r.state !== 'CHANGES_REQUESTED' && r.state !== 'DISMISSED') continue;
     const instant = reviewTimeInstant(r.at);
     if (!Number.isFinite(instant)) continue;
-    const priority = tiePriority(r.state, false);
+    const priority = reviewTiePriority(r.state, false);
     const prev = latestFormal.get(login);
     if (!prev || instant > prev.instant || (instant === prev.instant && priority >= prev.priority)) {
       latestFormal.set(login, { review: r, instant, priority });
@@ -195,7 +180,7 @@ function hasOutstandingChangesRequested(snapshot: Snapshot): boolean {
     const instant = reviewTimeInstant(r.at);
     if (!Number.isFinite(instant)) continue;
     const key = ASCII_LOGIN_RE.test(r.login) ? r.login.toLowerCase() : r.login;
-    const priority = tiePriority(r.state, false);
+    const priority = reviewTiePriority(r.state, false);
     const prev = latest.get(key);
     if (!prev || instant > prev.instant || (instant === prev.instant && priority >= prev.priority)) {
       latest.set(key, { state: r.state, instant, priority });
@@ -238,7 +223,7 @@ export function auditHistory(snapshotsInput: readonly Snapshot[], policyInput?: 
         else if (found.some((c) => c.state !== 'SUCCESS')) findings.push({ code: 'checkFailed', detail: required.name });
       }
     } else {
-      const ciChecks = snapshot.checks.filter((c) => !isReviewLatchContext(c.name));
+      const ciChecks = snapshot.checks.filter((c) => !isReviewLatchCheckName(c.name));
       if (ciChecks.length === 0) {
         findings.push({ code: 'checkMissing' });
       } else {
@@ -248,7 +233,7 @@ export function auditHistory(snapshotsInput: readonly Snapshot[], policyInput?: 
     }
 
     // unpinnedChecks 僅作來源透明度提示，不在 baseline 或 policy 單獨構成阻擋，避免把既有 classic status repo 全部判紅。
-    const unpinnedChecks = snapshot.checks.some((c) => c.appId === null && !isReviewLatchContext(c.name));
+    const unpinnedChecks = snapshot.checks.some((c) => c.appId === null && !isReviewLatchCheckName(c.name));
     const clean = findings.length === 0;
     if (clean) cleanMerged++;
     else riskyMerged++;

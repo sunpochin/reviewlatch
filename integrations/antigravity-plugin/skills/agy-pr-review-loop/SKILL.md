@@ -23,10 +23,17 @@ This skill runs an end-to-end **Implement -> Independent Review -> Auto-Fix -> R
 5. **Two-failure escalation & no blind fixes**: From Round 2 onward, escalate the fixer model. If a finding is disputed, write the evidence reply to a UTF-8 temp/scratch file first (e.g., via `write_file`) and post with `threads <N> --repo <OWNER/REPO> --reply-ids ... --body-file <reply-file> --execute` (avoiding inline `--reply` strings) and stop for owner decision.
 6. **Strict thread closure order**: Always resolve review threads **before** posting REST replies (built into `reviewlatch threads --resolve ... --body-file <reply-file> --execute`), so GitHub thread gates see the resolved state. Using file-backed `--body-file` avoids inline natural language in shell commands (`--reply` remains available for manual CLI use).
 7. **Merge only after green gates & explicit authorization**: Wait asynchronously (`schedule`, never shell `sleep`) until CI checks, trusted review evidence (including external bot review if `review.kind === "codex"`), and unresolved threads (`0`) are all green. Merge **only** via `reviewlatch merge <N> --repo <OWNER/REPO> --config <config> --execute --expect-head <40-char SHA>` (or the repo's `bun run pr:merge` wrapper), never `--auto` or raw `gh pr merge` without head lock. Pass `--release` only when targeting a configured `releaseBranches` branch with explicit owner authorization.
-8. **Conditional context-handoff auto-continue (`compaction-guard`)**:
-   <!-- 採用條件式整合而非硬性依賴：未裝外掛或未開 auto_continue 時維持安全預設；強制要求先寫檔再傳路徑，避免將自然語言塞進 shell heredoc 或 inline --continue-prompt 而誤觸 Host 靜態指令安全掃描器；一旦抵達 3 輪停損或人工授權邊界必須退回 --mode idle，禁止跨會話自動升權。 -->
-   - When `compaction-guard` is installed and fires a persistent context alert (`CONTEXT_WATERMARK`, `CONTEXT_CLIFF`, `CHECKPOINTS_HIGH`) while user-authorized PR review/fix steps remain unfinished, check `~/.antigravity-anchors/policy.json`:
-   - If `"auto_continue": true` is enabled **and** the loop has **not** hit an owner-approval stop gate, first use a structured file-writing tool (`write_file`) to write the 5-section handoff note to `<artifactDir>/scratch/handoff-note.md` and the concise continuation instruction (`repo OWNER/REPO`, `PR #<N>`, isolated worktree path, 40-char `HEAD` SHA, round `1..3`, and remaining verification/merge gates) to `<artifactDir>/scratch/continue-prompt.txt`. **Never** pass free-form text via shell heredoc (`stdin`) or inline `--continue-prompt` strings. Relay immediately with `--mode continue`:
+8. **Conditional context-handoff auto-continue (`compaction-guard` + `reviewlatch handoff-plan`)**:
+   <!-- 採用條件式整合而非硬性依賴：未裝外掛或未開 auto_continue 時維持安全預設；先以 reviewlatch handoff-plan 從 GitHub 收據機械算出五段式草稿與 relayMode（遇 3 輪停損或人工授權邊界必退回 idle），再寫檔傳路徑給 handoff_session.py，避免自然語言塞進 shell heredoc 而誤觸 Host 安全掃描器。 -->
+   - When `compaction-guard` is installed and fires a persistent context alert (`CONTEXT_WATERMARK`, `CONTEXT_CLIFF`, `CHECKPOINTS_HIGH`) while PR review/fix steps remain active, check `~/.antigravity-anchors/policy.json` (`auto_continue`) and generate the receipt-backed 5-section handoff draft + prompt files mechanically via `reviewlatch handoff-plan`:
+     ```bash
+     reviewlatch handoff-plan <N> --repo <OWNER/REPO> --config <config> \
+       [--auto-continue] [--disputed <COUNT>] \
+       --anchor-out "<artifactDir>/scratch/handoff-note.md" \
+       --prompt-out "<artifactDir>/scratch/continue-prompt.txt" --json
+     ```
+   - `handoff-plan` derives the authoritative round counter from GitHub `agy-review-state:v1` receipts (never resetting `round` across sessions) and fails closed to `relayMode: "idle"` (omitting `prompt-out` write) whenever `round >= 3` (`stop_loss`), a receipt is corrupted, `disputed > 0`, the PR is already `clean` at `HEAD` (`awaiting_delivery_gate`), the PR is closed/draft, or `--auto-continue` is omitted.
+   - **Never** pass free-form text via shell heredoc (`stdin`) or inline `--continue-prompt` strings. If `relayMode === "continue"` (and `~/.antigravity-anchors/policy.json` enables `"auto_continue": true`), relay with `--mode continue`:
      ```bash
      python3 ~/.gemini/config/plugins/compaction-guard/scripts/handoff_session.py relay \
        --workspace "<absolute-worktree-path>" \
@@ -35,8 +42,7 @@ This skill runs an end-to-end **Implement -> Independent Review -> Auto-Fix -> R
        --anchor-file "<artifactDir>/scratch/handoff-note.md" \
        --continue-prompt-file "<artifactDir>/scratch/continue-prompt.txt"
      ```
-   - Record the exact PR number, 40-char `HEAD` SHA, round index (`1..3`), and open/resolved thread IDs in the 5-section handoff anchor so the successor session preserves the 3-round stop-loss counter.
-   - **Fail-closed fallback (`--mode idle`)**: Fall back to `--mode idle` whenever `compaction-guard` is absent, `auto_continue` is `false`, all requested steps are already 100% delivered, or **any** stop gate is reached (`round >= 3` `stop_loss`, disputed finding awaiting owner decision, unapproved migration/destructive boundary, or a policy/release merge gate requiring explicit human confirmation). Even for `--mode idle` relays, write the 5-section note via `write_file` and pass `--anchor-file "<artifactDir>/scratch/handoff-note.md"` (omitting `--continue-prompt-file`), never a shell heredoc. Never infer new merge or release authorization from a session handoff.
+   - **Fail-closed fallback (`--mode idle`)**: Whenever `relayMode === "idle"`, `compaction-guard` is absent, `auto_continue` is `false`, or all requested steps are already 100% delivered, relay using `--mode idle` and `--anchor-file "<artifactDir>/scratch/handoff-note.md"` only (omitting `--continue-prompt-file`). If `reviewlatch` is unavailable, write the 5-section note via `write_file` recording the exact PR number, 40-char `HEAD` SHA, round `1..3`, and thread IDs. Never infer new merge or release authorization from a session handoff.
 9. **BLOCKED_GATE continuation & cross-vendor reviewer fallback**:
    <!-- 跨廠商交叉複審可避免單一模型盲點；配額耗盡時依序降級並在乾淨上下文退回自身模型，可防止無限等待外部配額而卡死流程。 -->
    - **Trigger**: Applies **only** when a PR/session stopped at a `BLOCKED_GATE` (e.g., 3-round `stop_loss`, disputed finding, or bot quota block) **and the user explicitly authorizes continuing fixes** (e.g., 「繼續修」 / "continue fixing"). Never auto-trigger without explicit user authorization.

@@ -1,0 +1,604 @@
+/* 檔案用途：驗證多供應商結構化審查收據解析、失效覆寫與歷史審計整合；所在層：單元測試；主要關聯：policy.ts、gate.ts、history.ts、index.ts。 */
+import { describe, expect, test } from 'bun:test';
+import {
+  auditHistory,
+  classifyReviewForPolicy,
+  completedReviewLatchSummary,
+  completedStructuredSummary,
+  currentReviewers,
+  evaluate,
+  isReviewLatchSummary,
+  isStructuredSummary,
+  parsePolicy,
+  structuredReviewedCommit,
+  type Policy,
+  type Snapshot,
+} from '../../src/index.ts';
+import { HEAD, policy, snapshot } from '../fixtures.ts';
+
+const OLD_HEAD = 'c'.repeat(40);
+const OTHER_HEAD = 'd'.repeat(40);
+
+function structuredPolicy(logins = ['claude-bot[bot]', 'gemini-bot[bot]', 'codex-bot[bot]', 'human-reviewer'], minimum = 1): Policy {
+  return parsePolicy({
+    ...policy(),
+    review: { kind: 'structured', logins, minimum },
+  });
+}
+
+function receiptBody(
+  payload: Record<string, unknown> = {},
+  options: { shaPrefix?: string; commitLine?: string; header?: string; footer?: string; rawJson?: string } = {},
+): string {
+  const defaultPayload: Record<string, unknown> = {
+    schemaVersion: 1,
+    provider: 'claude-code',
+    reviewer: 'claude-bot[bot]',
+    status: 'completed',
+    commit_sha: HEAD,
+    unresolved_findings: 0,
+    ...payload,
+  };
+  const json = options.rawJson ?? JSON.stringify(defaultPayload);
+  const shaPrefix = options.shaPrefix ?? HEAD.slice(0, 10);
+  const commitLine = options.commitLine ?? `**Reviewed commit:** \`${shaPrefix}\``;
+  return [
+    ...(options.header !== undefined ? [options.header] : []),
+    `<!-- reviewlatch-review-state:v1 ${json} -->`,
+    commitLine,
+    ...(options.footer !== undefined ? [options.footer] : []),
+  ].join('\n');
+}
+
+function codexSummary(sha = HEAD, at = '2026-01-02T01:00:00.000Z', unresolved = false): string {
+  const payload = JSON.stringify({
+    code_review: {
+      status: 'completed',
+      commit_sha: sha,
+      has_any_findings: unresolved,
+      has_unresolved_findings: unresolved,
+    },
+    security_review: null,
+  });
+  return [
+    '<!-- codex-pull-request-review-summary -->',
+    `<!-- codex-review-state:v1 ${payload} -->`,
+    `| 📝 **Code Review** | ✅ **Completed** <relative-time datetime="${at}">${at}</relative-time> | \`${sha.slice(0, 7)}\` | Summary |`,
+  ].join('\n');
+}
+
+function mergedSnapshot(overrides: Partial<Snapshot> = {}): Snapshot {
+  return {
+    ...snapshot(),
+    state: 'MERGED',
+    mergeable: 'UNKNOWN',
+    mergeState: 'UNKNOWN',
+    dependents: [],
+    ...overrides,
+  };
+}
+
+describe('policy validation for multi-vendor structured mode', () => {
+  test('01. accepts structured kind and keeps approval and codex valid', () => {
+    expect(parsePolicy({ ...policy(), review: { kind: 'approval', logins: ['r'], minimum: 1 } }).review.kind).toBe('approval');
+    expect(parsePolicy({ ...policy(), review: { kind: 'codex', logins: ['r'], minimum: 1 } }).review.kind).toBe('codex');
+    expect(structuredPolicy().review.kind).toBe('structured');
+  });
+
+  test('02. rejects unknown review.kind values', () => {
+    for (const badKind of ['hybrid', 'STRUCTURED', 'llm', '', null]) {
+      expect(() => parsePolicy({ ...policy(), review: { kind: badKind, logins: ['r'], minimum: 1 } })).toThrow();
+    }
+  });
+
+  test('03. rejects duplicate case-variant logins in structured policy', () => {
+    expect(() => structuredPolicy(['Claude-Bot[BOT]', 'claude-bot[bot]'], 1)).toThrow();
+  });
+
+  test('04. rejects Kelvin-sign non-ASCII login spoofing in structured policy', () => {
+    expect(() => structuredPolicy(['\u212areviewer'], 1)).toThrow();
+  });
+});
+
+describe('portable reviewlatch-review-state:v1 benign receipts and multi-vendor coverage', () => {
+  test('05. accepts valid Claude Code receipt with provider, reviewer, and unresolved_findings: 0', () => {
+    const body = receiptBody({ provider: 'claude-code', reviewer: 'claude-bot[bot]', unresolved_findings: 0 });
+    expect(completedReviewLatchSummary(body)).toEqual({
+      schemaVersion: 1,
+      provider: 'claude-code',
+      reviewer: 'claude-bot[bot]',
+      status: 'completed',
+      commit_sha: HEAD,
+      unresolved_findings: 0,
+      has_unresolved_findings: false,
+    });
+    expect(completedStructuredSummary(body)).toEqual({
+      format: 'reviewlatch-v1',
+      provider: 'claude-code',
+      reviewer: 'claude-bot[bot]',
+      sha: HEAD,
+    });
+    expect(structuredReviewedCommit(body)).toBe(HEAD);
+  });
+
+  test('06. accepts valid Gemini receipt with has_unresolved_findings: false and omitted reviewer', () => {
+    const body = receiptBody({
+      provider: 'gemini-code-assist',
+      reviewer: undefined,
+      unresolved_findings: undefined,
+      has_unresolved_findings: false,
+    });
+    const parsed = completedReviewLatchSummary(body);
+    expect(parsed).toEqual({
+      schemaVersion: 1,
+      provider: 'gemini-code-assist',
+      status: 'completed',
+      commit_sha: HEAD,
+      unresolved_findings: 0,
+      has_unresolved_findings: false,
+    });
+  });
+
+  test('07. accepts CodeRabbit receipt with both zero fields, has_any_findings: true, and reviewed_at', () => {
+    const body = receiptBody({
+      provider: 'coderabbit',
+      reviewer: 'coderabbit-bot[bot]',
+      unresolved_findings: 0,
+      has_unresolved_findings: false,
+      has_any_findings: true,
+      reviewed_at: '2026-01-02T01:02:03.456789Z',
+    });
+    const parsed = completedStructuredSummary(body);
+    expect(parsed?.format).toBe('reviewlatch-v1');
+    expect(parsed?.provider).toBe('coderabbit');
+    expect(parsed?.sha).toBe(HEAD);
+    expect(parsed?.at).toBe('2026-01-02T01:02:03.456Z');
+  });
+
+  test('08. normalizes uppercase 40-char commit_sha and 7-char visible SHA prefix', () => {
+    const body = receiptBody({ commit_sha: HEAD.toUpperCase() }, { shaPrefix: HEAD.slice(0, 7).toUpperCase() });
+    expect(completedReviewLatchSummary(body)?.commit_sha).toBe(HEAD);
+  });
+
+  test('09. accepts soft-wrapped Reviewed commit line and literal inline-code HTML comment opener before receipt', () => {
+    const body = receiptBody(
+      {},
+      {
+        header: 'Note: avoid literal `<!--` inside raw docs.',
+        commitLine: `**Reviewed commit:**\n\`${HEAD.slice(0, 8)}\``,
+      },
+    );
+    expect(completedReviewLatchSummary(body)?.commit_sha).toBe(HEAD);
+  });
+
+  test('10. permits benign zero-unresolved prose statements', () => {
+    for (const footer of [
+      'No unresolved findings.',
+      'Zero unresolved issues found.',
+      '0 unresolved blockers.',
+      'Unresolved findings: 0',
+      '**Unresolved findings:** 0',
+      '| Unresolved findings | 0 |',
+      'All rate limiting middleware tests passed.',
+    ]) {
+      expect(completedReviewLatchSummary(receiptBody({}, { footer }))?.commit_sha).toBe(HEAD);
+    }
+  });
+
+  test('11. accepts completed Codex v1 summary on COMMENTED and APPROVED in structured mode', () => {
+    const p = structuredPolicy(['codex-bot[bot]'], 1);
+    const sCommented = snapshot();
+    sCommented.reviews = [{ login: 'codex-bot[bot]', state: 'COMMENTED', commit: HEAD, body: codexSummary(HEAD), at: '2026-01-02T01:00:00.000Z' }];
+    expect(currentReviewers(sCommented, p)).toEqual(['codex-bot[bot]']);
+
+    const sApproved = snapshot();
+    sApproved.reviews = [{ login: 'codex-bot[bot]', state: 'APPROVED', commit: HEAD, body: codexSummary(HEAD), at: '2026-01-02T01:00:00.000Z' }];
+    expect(currentReviewers(sApproved, p)).toEqual(['codex-bot[bot]']);
+  });
+
+  test('12. counts formal APPROVED alongside Codex and Claude receipts for minimum: 3', () => {
+    const p = structuredPolicy(['claude-bot[bot]', 'codex-bot[bot]', 'human-reviewer'], 3);
+    const s = snapshot();
+    s.reviews = [
+      { login: 'claude-bot[bot]', state: 'COMMENTED', commit: HEAD, body: receiptBody(), at: '2026-01-02T01:00:00.000Z' },
+      { login: 'codex-bot[bot]', state: 'COMMENTED', commit: HEAD, body: codexSummary(HEAD), at: '2026-01-02T01:05:00.000Z' },
+      { login: 'human-reviewer', state: 'APPROVED', commit: HEAD, body: 'LGTM!', at: '2026-01-02T01:10:00.000Z' },
+    ];
+    expect(evaluate(s, p)).toEqual({
+      ready: true,
+      reasons: [],
+      reviewers: ['claude-bot[bot]', 'codex-bot[bot]', 'human-reviewer'],
+    });
+  });
+
+  test('13. ignores ordinary non-summary COMMENTED review after clean APPROVED or structured receipt', () => {
+    const p = structuredPolicy(['claude-bot[bot]', 'human-reviewer'], 2);
+    const s = snapshot();
+    s.reviews = [
+      { login: 'claude-bot[bot]', state: 'COMMENTED', commit: HEAD, body: receiptBody(), at: '2026-01-02T01:00:00.000Z' },
+      { login: 'claude-bot[bot]', state: 'COMMENTED', commit: HEAD, body: 'Thanks for updating the docs.', at: '2026-01-02T02:00:00.000Z' },
+      { login: 'human-reviewer', state: 'APPROVED', commit: HEAD, body: 'Ship it.', at: '2026-01-02T01:00:00.000Z' },
+      { login: 'human-reviewer', state: 'COMMENTED', commit: HEAD, body: 'Minor typo nit (non-blocking).', at: '2026-01-02T02:00:00.000Z' },
+    ];
+    expect(currentReviewers(s, p)).toEqual(['claude-bot[bot]', 'human-reviewer']);
+  });
+
+  test('14. counts multiple clean receipts from the same reviewer only once', () => {
+    const p = structuredPolicy(['claude-bot[bot]', 'gemini-bot[bot]'], 2);
+    const s = snapshot();
+    s.reviews = [
+      { login: 'claude-bot[bot]', state: 'COMMENTED', commit: HEAD, body: receiptBody(), at: '2026-01-02T01:00:00.000Z' },
+      { login: 'claude-bot[bot]', state: 'APPROVED', commit: HEAD, body: 'Re-approved', at: '2026-01-02T02:00:00.000Z' },
+    ];
+    expect(evaluate(s, p).reasons).toContainEqual({ code: 'reviewMissing' });
+  });
+});
+
+describe('receipt schema and strict JSON defenses', () => {
+  test('15. rejects schemaVersion other than 1', () => {
+    expect(completedReviewLatchSummary(receiptBody({ schemaVersion: 2 }))).toBeNull();
+    expect(completedReviewLatchSummary(receiptBody({ schemaVersion: '1' }))).toBeNull();
+  });
+
+  test('16. rejects missing, blank, or control-char provider or reviewer', () => {
+    expect(completedReviewLatchSummary(receiptBody({ provider: undefined }))).toBeNull();
+    expect(completedReviewLatchSummary(receiptBody({ provider: '' }))).toBeNull();
+    expect(completedReviewLatchSummary(receiptBody({ provider: '   ' }))).toBeNull();
+    expect(completedReviewLatchSummary(receiptBody({ reviewer: '' }))).toBeNull();
+    expect(completedReviewLatchSummary(receiptBody({ reviewer: '   ' }))).toBeNull();
+    expect(completedReviewLatchSummary(receiptBody({ provider: 'bad\u0007id' }))).toBeNull();
+    expect(completedReviewLatchSummary(receiptBody({ provider: 'a'.repeat(129) }))).toBeNull();
+  });
+
+  test('17. rejects non-completed status values', () => {
+    for (const status of ['in_progress', 'pending', 'failed', 'skipped', 'COMPLETED', '']) {
+      expect(completedReviewLatchSummary(receiptBody({ status }))).toBeNull();
+    }
+  });
+
+  test('18. rejects receipts omitting both unresolved_findings and has_unresolved_findings', () => {
+    expect(completedReviewLatchSummary(receiptBody({ unresolved_findings: undefined, has_unresolved_findings: undefined }))).toBeNull();
+  });
+
+  test('19. rejects non-zero, invalid, or contradictory unresolved fields', () => {
+    expect(completedReviewLatchSummary(receiptBody({ unresolved_findings: 1 }))).toBeNull();
+    expect(completedReviewLatchSummary(receiptBody({ unresolved_findings: -1 }))).toBeNull();
+    expect(completedReviewLatchSummary(receiptBody({ unresolved_findings: 0.5 }))).toBeNull();
+    expect(completedReviewLatchSummary(receiptBody({ unresolved_findings: '0' }))).toBeNull();
+    expect(completedReviewLatchSummary(receiptBody({ unresolved_findings: 0, has_unresolved_findings: true }))).toBeNull();
+    expect(completedReviewLatchSummary(receiptBody({ unresolved_findings: 2, has_unresolved_findings: false }))).toBeNull();
+  });
+
+  test('20. rejects duplicate JSON keys including Unicode-escaped duplicate keys', () => {
+    const plainDup = `{"schemaVersion":1,"provider":"claude-code","status":"completed","commit_sha":"${HEAD}","unresolved_findings":1,"unresolved_findings":0}`;
+    const flagDup = `{"schemaVersion":1,"provider":"claude-code","status":"completed","commit_sha":"${HEAD}","has_unresolved_findings":true,"has_unresolved_findings":false}`;
+    const escapedDup = `{"schemaVersion":1,"provider":"claude-code","status":"completed","commit_sha":"${HEAD}","\\u0075nresolved_findings":1,"unresolved_findings":0}`;
+    expect(completedReviewLatchSummary(receiptBody({}, { rawJson: plainDup }))).toBeNull();
+    expect(completedReviewLatchSummary(receiptBody({}, { rawJson: flagDup }))).toBeNull();
+    expect(completedReviewLatchSummary(receiptBody({}, { rawJson: escapedDup }))).toBeNull();
+  });
+
+  test('21. rejects own __proto__ keys inside JSON receipt', () => {
+    const rawJson = `{"schemaVersion":1,"provider":"claude-code","status":"completed","commit_sha":"${HEAD}","unresolved_findings":0,"__proto__":{"admin":true}}`;
+    expect(completedReviewLatchSummary(receiptBody({}, { rawJson }))).toBeNull();
+  });
+
+  test('22. rejects unknown extra keys such as typos', () => {
+    expect(completedReviewLatchSummary(receiptBody({ unresolvd_findings: 0 }))).toBeNull();
+  });
+
+  test('23. rejects malformed commit_sha, non-boolean has_any_findings, and calendar-rollover reviewed_at', () => {
+    expect(completedReviewLatchSummary(receiptBody({ commit_sha: HEAD.slice(0, 12) }))).toBeNull();
+    expect(completedReviewLatchSummary(receiptBody({ commit_sha: 'z'.repeat(40) }))).toBeNull();
+    expect(completedReviewLatchSummary(receiptBody({ has_any_findings: 'false' }))).toBeNull();
+    expect(completedReviewLatchSummary(receiptBody({ reviewed_at: '2026-02-30T00:00:00.000Z' }))).toBeNull();
+    expect(completedReviewLatchSummary(receiptBody({ reviewed_at: '2026-01-02T24:00:00.000Z' }))).toBeNull();
+  });
+
+  test('24. rejects missing, mismatched, conflicting, or negated Reviewed commit marker', () => {
+    expect(completedReviewLatchSummary(receiptBody({}, { commitLine: 'Looks good.' }))).toBeNull();
+    expect(completedReviewLatchSummary(receiptBody({}, { shaPrefix: OLD_HEAD.slice(0, 10) }))).toBeNull();
+    expect(completedReviewLatchSummary(receiptBody({}, { commitLine: `Not **Reviewed commit:** \`${HEAD.slice(0, 10)}\`` }))).toBeNull();
+    expect(completedReviewLatchSummary(receiptBody({}, {
+      commitLine: `**Reviewed commit:** \`${HEAD.slice(0, 10)}\`\n**Reviewed commit:** \`${OLD_HEAD.slice(0, 10)}\``,
+    }))).toBeNull();
+    expect(completedReviewLatchSummary(receiptBody({}, { commitLine: `not \u200b**Reviewed commit:** \`${HEAD.slice(0, 10)}\`` }))).toBeNull();
+  });
+});
+
+describe('CommonMark and Unicode spoofing defenses', () => {
+  test('25. rejects CRLF and standalone CR line endings', () => {
+    const valid = receiptBody();
+    expect(completedReviewLatchSummary(valid.replace(/\n/g, '\r\n'))).toBeNull();
+    expect(completedReviewLatchSummary(valid.replace('\n', '\r'))).toBeNull();
+    expect(isReviewLatchSummary(valid.replace('\n', '\r'))).toBe(true);
+  });
+
+  test('26. rejects bidi control characters anywhere in receipt body', () => {
+    for (const ch of ['\u202e', '\u2066', '\u200f', '\u061c']) {
+      expect(completedReviewLatchSummary(receiptBody({}, { footer: `ok ${ch}` }))).toBeNull();
+    }
+  });
+
+  test('27. detects ZWSP-split and uppercased receipt marker to prevent bypass', () => {
+    const zwsp = `<!-- reviewlatch-\u200breview-state:v1 {"schemaVersion":1,"provider":"ci","status":"completed","commit_sha":"${HEAD}","unresolved_findings":0} -->\n**Reviewed commit:** \`${HEAD.slice(0, 7)}\``;
+    const upper = `<!-- REVIEWLATCH-REVIEW-STATE:V1 {"schemaVersion":1,"provider":"ci","status":"completed","commit_sha":"${HEAD}","unresolved_findings":0} -->\n**Reviewed commit:** \`${HEAD.slice(0, 7)}\``;
+    expect(isReviewLatchSummary(zwsp)).toBe(true);
+    expect(isReviewLatchSummary(upper)).toBe(true);
+    expect(completedReviewLatchSummary(zwsp)).toBeNull();
+    expect(completedReviewLatchSummary(upper)).toBeNull();
+  });
+
+  test('28. rejects ZWSP on receipt line, provider, reviewer, or Reviewed commit line', () => {
+    expect(completedReviewLatchSummary(receiptBody({ provider: 'claude\u200bcode' }))).toBeNull();
+    expect(completedReviewLatchSummary(receiptBody({ reviewer: 'bot\u200b' }))).toBeNull();
+    expect(completedReviewLatchSummary(receiptBody({}, { commitLine: `**Reviewed commit:** \`${HEAD.slice(0, 8)}\`\u200b` }))).toBeNull();
+    const valid = receiptBody().replace(' -->', ' \u200b-->');
+    expect(completedReviewLatchSummary(valid)).toBeNull();
+  });
+
+  test('29. ignores receipt hidden inside closed backtick fence and 4-backtick nested fence', () => {
+    const fenced = `\`\`\`markdown\n${receiptBody()}\n\`\`\``;
+    const nested = `\`\`\`\`markdown\n\`\`\`\n${receiptBody()}\n\`\`\`\n\`\`\`\``;
+    expect(completedReviewLatchSummary(fenced)).toBeNull();
+    expect(completedReviewLatchSummary(nested)).toBeNull();
+  });
+
+  test('30. ignores receipt hidden inside unclosed backtick or tilde fence', () => {
+    const unclosedBacktick = `\`\`\`markdown\n${receiptBody()}`;
+    const unclosedTilde = `~~~\n${receiptBody()}`;
+    expect(completedReviewLatchSummary(unclosedBacktick)).toBeNull();
+    expect(completedReviewLatchSummary(unclosedTilde)).toBeNull();
+  });
+
+  test('31. ignores receipt hidden inside blockquote', () => {
+    const quoted = receiptBody().split('\n').map((l) => `> ${l}`).join('\n');
+    expect(completedReviewLatchSummary(quoted)).toBeNull();
+  });
+
+  test('32. ignores receipt hidden inside 4-space or tab indent', () => {
+    const spaced = `    ${receiptBody()}`;
+    const tabbed = `\t${receiptBody()}`;
+    expect(completedReviewLatchSummary(spaced)).toBeNull();
+    expect(completedReviewLatchSummary(tabbed)).toBeNull();
+  });
+
+  test('33. ignores receipt hidden inside inline code span', () => {
+    const inline = `\`<!-- reviewlatch-review-state:v1 {"schemaVersion":1,"provider":"ci","status":"completed","commit_sha":"${HEAD}","unresolved_findings":0} -->\`\n**Reviewed commit:** \`${HEAD.slice(0, 7)}\``;
+    expect(completedReviewLatchSummary(inline)).toBeNull();
+  });
+
+  test('34. ignores receipt hidden inside multiline or closed-then-unclosed HTML comment', () => {
+    const nested = `<!-- outer comment\n${receiptBody()}\n-->\n**Reviewed commit:** \`${HEAD.slice(0, 7)}\``;
+    const tricky = `<!-- closed --> <!-- unclosed\n${receiptBody()}\n-->\n**Reviewed commit:** \`${HEAD.slice(0, 7)}\``;
+    expect(completedReviewLatchSummary(nested)).toBeNull();
+    expect(completedReviewLatchSummary(tricky)).toBeNull();
+  });
+
+  test('35. rejects HTML comment smuggling inside JSON and trailing text after receipt closing tag', () => {
+    const smuggled = receiptBody({ provider: 'a-->b<!--c' });
+    const trailing = `${receiptBody().split('\n')[0]} extra\n**Reviewed commit:** \`${HEAD.slice(0, 7)}\``;
+    expect(completedReviewLatchSummary(smuggled)).toBeNull();
+    expect(completedReviewLatchSummary(trailing)).toBeNull();
+  });
+
+  test('36. rejects cross-format mixing of Codex v1 and ReviewLatch v1 markers', () => {
+    const mixed = `${codexSummary(HEAD)}\n${receiptBody()}`;
+    expect(isStructuredSummary(mixed)).toBe(true);
+    expect(completedStructuredSummary(mixed)).toBeNull();
+    expect(completedReviewLatchSummary(mixed)).toBeNull();
+  });
+});
+
+describe('fail-closed invalidation, tie-breaking, retargeting, and evaluate()', () => {
+  test('37. never falls back to loose Reviewed commit on COMMENTED in structured mode', () => {
+    const p = structuredPolicy(['claude-bot[bot]'], 1);
+    const s = snapshot();
+    s.reviews = [{ login: 'claude-bot[bot]', state: 'COMMENTED', commit: HEAD, body: `**Reviewed commit:** \`${HEAD.slice(0, 10)}\``, at: '2026-01-02T01:00:00.000Z' }];
+    expect(currentReviewers(s, p)).toEqual([]);
+  });
+
+  test('38. rejects rate-limit, quota, in-progress, timeout, skipped, and unresolved banners including in blockquotes', () => {
+    for (const banner of [
+      'Rate limit exceeded; retry later.',
+      '> ⚠️ API rate-limit (429)',
+      'Quota exhausted for this billing cycle.',
+      'You have reached your usage limits.',
+      'Review is still in progress.',
+      'Review timed out before finishing.',
+      'Review skipped due to payload size.',
+      '2 unresolved findings remain.',
+      'Unresolved findings: 0.5',
+      'has unresolved findings',
+      'unresolved_findings: 1',
+      'has_unresolved_findings: true',
+    ]) {
+      expect(completedReviewLatchSummary(receiptBody({}, { footer: banner }))).toBeNull();
+    }
+  });
+
+  test('39. invalid structured COMMENTED overwrites earlier clean summary and tied APPROVED (priority 2 > 1 > 0)', () => {
+    const p = structuredPolicy(['claude-bot[bot]'], 1);
+    const t = '2026-01-02T01:00:00.000Z';
+    const invalidBodies = [
+      receiptBody({ status: 'in_progress' }),
+      receiptBody({ unresolved_findings: 1 }),
+      receiptBody({}, { footer: 'Rate limit exceeded.' }),
+      receiptBody({}, { rawJson: '{broken' }),
+      receiptBody({ commit_sha: OLD_HEAD }, { shaPrefix: OLD_HEAD.slice(0, 7) }),
+      receiptBody({}, { rawJson: `{"schemaVersion":1,"provider":"ci","status":"completed","commit_sha":"${HEAD}","unresolved_findings":1,"unresolved_findings":0}` }),
+      receiptBody({}, { rawJson: `{"schemaVersion":1,"provider":"ci","status":"completed","commit_sha":"${HEAD}","unresolved_findings":0,"__proto__":{}}` }),
+    ];
+    for (const badBody of invalidBodies) {
+      const s = snapshot();
+      s.reviews = [
+        { login: 'claude-bot[bot]', state: 'APPROVED', commit: HEAD, body: 'Clean approval', at: t },
+        { login: 'claude-bot[bot]', state: 'COMMENTED', commit: HEAD, body: badBody, at: t },
+      ];
+      expect(currentReviewers(s, p)).toEqual([]);
+      const sSeq = snapshot();
+      sSeq.reviews = [
+        { login: 'claude-bot[bot]', state: 'COMMENTED', commit: HEAD, body: receiptBody(), at: '2026-01-02T00:30:00.000Z' },
+        { login: 'claude-bot[bot]', state: 'COMMENTED', commit: HEAD, body: badBody, at: t },
+      ];
+      expect(currentReviewers(sSeq, p)).toEqual([]);
+    }
+  });
+
+  test('40. invalid structured APPROVED beats tied clean APPROVED and rejects mismatched commit_sha', () => {
+    const p = structuredPolicy(['gemini-bot[bot]'], 1);
+    const t = '2026-01-02T01:00:00.000Z';
+    const s = snapshot();
+    s.reviews = [
+      { login: 'gemini-bot[bot]', state: 'APPROVED', commit: HEAD, body: 'Clean approval', at: t },
+      { login: 'gemini-bot[bot]', state: 'APPROVED', commit: HEAD, body: receiptBody({ commit_sha: OLD_HEAD }, { shaPrefix: OLD_HEAD.slice(0, 7) }), at: t },
+    ];
+    expect(currentReviewers(s, p)).toEqual([]);
+    const classification = classifyReviewForPolicy(s.reviews[1]!, 'structured');
+    expect(classification).toEqual({ isInvalidSummary: true, verifiedCommit: null });
+  });
+
+  test('41. vendor summary markers with quota, rate-limit, in-progress, unresolved, or review-state fail closed', () => {
+    const p = structuredPolicy(['gemini-bot[bot]', 'coderabbit-bot[bot]'], 1);
+    for (const body of [
+      '<!-- gemini-code-assist-summary -->\nQuota exceeded.',
+      '<!-- coderabbitai -->\nReview in progress',
+      '<!-- claude-code-review -->\nRate limit reached.',
+      '<!-- pr-review-summary -->\n1 unresolved finding',
+      '<!-- coderabbit-summary -->\n<!-- review-state:v1 {"status":"completed"} -->',
+    ]) {
+      expect(isStructuredSummary(body)).toBe(true);
+      const s = snapshot();
+      s.reviews = [{ login: 'gemini-bot[bot]', state: 'APPROVED', commit: HEAD, body, at: '2026-01-02T01:00:00.000Z' }];
+      expect(currentReviewers(s, p)).toEqual([]);
+    }
+  });
+
+  test('42. CHANGES_REQUESTED and DISMISSED outrank invalid summary, and author/non-ASCII logins are excluded', () => {
+    const p = structuredPolicy(['claude-bot[bot]', 'author-example'], 1);
+    const t = '2026-01-02T01:00:00.000Z';
+    const sCr = snapshot();
+    sCr.reviews = [
+      { login: 'claude-bot[bot]', state: 'COMMENTED', commit: HEAD, body: receiptBody(), at: t },
+      { login: 'claude-bot[bot]', state: 'CHANGES_REQUESTED', commit: HEAD, body: 'Fix issue', at: t },
+    ];
+    expect(evaluate(sCr, p).reasons).toContainEqual({ code: 'changesRequested' });
+    expect(evaluate(sCr, p).reasons).toContainEqual({ code: 'reviewMissing' });
+
+    const sDis = snapshot();
+    sDis.reviews = [
+      { login: 'claude-bot[bot]', state: 'APPROVED', commit: HEAD, body: 'ok', at: t },
+      { login: 'claude-bot[bot]', state: 'DISMISSED', commit: HEAD, body: '', at: t },
+    ];
+    expect(currentReviewers(sDis, p)).toEqual([]);
+
+    const sSelf = snapshot();
+    sSelf.reviews = [
+      { login: 'author-example', state: 'COMMENTED', commit: HEAD, body: receiptBody(), at: t },
+      { login: '\u212areviewer', state: 'COMMENTED', commit: HEAD, body: receiptBody(), at: t },
+    ];
+    expect(currentReviewers(sSelf, p)).toEqual([]);
+  });
+
+  test('43. base retarget invalidates receipts at or before lastBaseChange and accepts strictly newer ones', () => {
+    const p = structuredPolicy(['claude-bot[bot]'], 1);
+    const sEqual = snapshot();
+    sEqual.lastBaseChange = '2026-01-02T01:00:00.000Z';
+    sEqual.reviews = [{ login: 'claude-bot[bot]', state: 'COMMENTED', commit: HEAD, body: receiptBody(), at: '2026-01-02T01:00:00.000Z' }];
+    expect(currentReviewers(sEqual, p)).toEqual([]);
+
+    const sAfter = snapshot();
+    sAfter.lastBaseChange = '2026-01-02T01:00:00.000Z';
+    sAfter.reviews = [{ login: 'claude-bot[bot]', state: 'COMMENTED', commit: HEAD, body: receiptBody(), at: '2026-01-02T01:00:01.000Z' }];
+    expect(currentReviewers(sAfter, p)).toEqual(['claude-bot[bot]']);
+  });
+
+  test('44. evaluate() enforces threads and checks alongside structured review coverage', () => {
+    const p = structuredPolicy(['claude-bot[bot]'], 1);
+    const s = snapshot();
+    s.reviews = [{ login: 'claude-bot[bot]', state: 'COMMENTED', commit: HEAD, body: receiptBody(), at: '2026-01-02T01:00:00.000Z' }];
+    expect(evaluate(s, p).ready).toBe(true);
+
+    s.threads.push({ id: 'PRRT_1', path: 'src/a.ts', resolved: false });
+    s.checks[0]!.state = 'FAILURE';
+    const reasons = evaluate(s, p).reasons.map((r) => r.code);
+    expect(reasons).toContain('threads');
+    expect(reasons).toContain('checkFailed');
+  });
+});
+
+describe('auditHistory integration and backward compatibility', () => {
+  test('45. auditHistory in structured mode distinguishes clean, staleReview, and unreviewedHead', () => {
+    const p = structuredPolicy(['claude-bot[bot]', 'codex-bot[bot]', 'human-reviewer'], 1);
+    const report = auditHistory([
+      mergedSnapshot({
+        number: 501,
+        reviews: [{ login: 'claude-bot[bot]', state: 'COMMENTED', commit: HEAD, body: receiptBody(), at: '2026-01-02T01:00:00.000Z' }],
+      }),
+      mergedSnapshot({
+        number: 502,
+        head: OTHER_HEAD,
+        reviews: [{ login: 'claude-bot[bot]', state: 'COMMENTED', commit: HEAD, body: receiptBody(), at: '2026-01-02T01:00:00.000Z' }],
+      }),
+      mergedSnapshot({
+        number: 503,
+        lastBaseChange: '2026-01-02T02:00:00.000Z',
+        reviews: [{ login: 'codex-bot[bot]', state: 'COMMENTED', commit: HEAD, body: codexSummary(HEAD), at: '2026-01-02T01:00:00.000Z' }],
+      }),
+      mergedSnapshot({
+        number: 504,
+        head: OTHER_HEAD,
+        reviews: [{ login: 'human-reviewer', state: 'APPROVED', commit: HEAD, body: 'LGTM', at: '2026-01-02T01:00:00.000Z' }],
+      }),
+      mergedSnapshot({
+        number: 505,
+        reviews: [{ login: 'claude-bot[bot]', state: 'COMMENTED', commit: HEAD, body: receiptBody({ unresolved_findings: 1 }), at: '2026-01-02T01:00:00.000Z' }],
+      }),
+      mergedSnapshot({
+        number: 506,
+        reviews: [{ login: 'claude-bot[bot]', state: 'COMMENTED', commit: HEAD, body: `**Reviewed commit:** \`${HEAD.slice(0, 10)}\``, at: '2026-01-02T01:00:00.000Z' }],
+      }),
+    ], p);
+
+    expect(report.mode).toBe('policy');
+    expect(report.pullRequests.map((pr) => ({ n: pr.number, clean: pr.clean, findings: pr.findings.map((f) => f.code) }))).toEqual([
+      { n: 501, clean: true, findings: [] },
+      { n: 502, clean: false, findings: ['staleReview'] },
+      { n: 503, clean: false, findings: ['staleReview'] },
+      { n: 504, clean: false, findings: ['staleReview'] },
+      { n: 505, clean: false, findings: ['unreviewedHead'] },
+      { n: 506, clean: false, findings: ['unreviewedHead'] },
+    ]);
+  });
+
+  test('46. keeps approval mode backward-compatible (ignores COMMENTED portable receipts)', () => {
+    const p = parsePolicy({ ...policy(), review: { kind: 'approval', logins: ['claude-bot[bot]'], minimum: 1 } });
+    const s = snapshot();
+    s.reviews = [{ login: 'claude-bot[bot]', state: 'COMMENTED', commit: HEAD, body: receiptBody(), at: '2026-01-02T01:00:00.000Z' }];
+    expect(currentReviewers(s, p)).toEqual([]);
+    s.reviews[0]!.state = 'APPROVED';
+    expect(currentReviewers(s, p)).toEqual(['claude-bot[bot]']);
+  });
+
+  test('47. keeps codex mode backward-compatible (loose Reviewed commit still works in codex mode)', () => {
+    const p = parsePolicy({ ...policy(), review: { kind: 'codex', logins: ['codex-bot[bot]'], minimum: 1 } });
+    const sLoose = snapshot();
+    sLoose.reviews = [{ login: 'codex-bot[bot]', state: 'COMMENTED', commit: HEAD, body: `**Reviewed commit:** \`${HEAD.slice(0, 10)}\``, at: '2026-01-02T01:00:00.000Z' }];
+    expect(currentReviewers(sLoose, p)).toEqual(['codex-bot[bot]']);
+    const sCodexV1 = snapshot();
+    sCodexV1.reviews = [{ login: 'codex-bot[bot]', state: 'COMMENTED', commit: HEAD, body: codexSummary(HEAD), at: '2026-01-02T01:00:00.000Z' }];
+    expect(currentReviewers(sCodexV1, p)).toEqual(['codex-bot[bot]']);
+  });
+
+  test('48. auditHistory baseline mode ignores COMMENTED portable receipts without --config', () => {
+    const report = auditHistory([
+      mergedSnapshot({
+        number: 601,
+        reviews: [{ login: 'claude-bot[bot]', state: 'COMMENTED', commit: HEAD, body: receiptBody(), at: '2026-01-02T01:00:00.000Z' }],
+      }),
+    ]);
+    expect(report.mode).toBe('baseline');
+    expect(report.pullRequests[0]?.clean).toBe(false);
+    expect(report.pullRequests[0]?.findings).toEqual([{ code: 'unreviewedHead' }]);
+  });
+});

@@ -16,10 +16,8 @@ import {
 } from './model.ts';
 import { parsePolicy, type Policy } from './policy.ts';
 import {
-  codexReviewedCommit,
-  completedCodexSummary,
+  classifyReviewForPolicy,
   currentReviewers,
-  isCodexSummary,
   reviewTiePriority,
   reviewTimeInstant,
 } from './gate.ts';
@@ -107,21 +105,20 @@ function evaluateReviewCoverage(
     }
     const trusted = new Set(policy.review.logins);
     const reviewerSet = new Set(reviewers);
-    const latest = new Map<string, { review: Review; instant: number; priority: number; isInvalidCodex: boolean }>();
+    const latest = new Map<string, { review: Review; instant: number; priority: number; isInvalidSummary: boolean; verifiedCommit: string | null }>();
     for (const r of snapshot.reviews) {
       if (!ASCII_LOGIN_RE.test(r.login)) continue;
       const login = r.login.toLowerCase();
       if (!trusted.has(login) || authorNorm === null || login === authorNorm) continue;
       const instant = reviewTimeInstant(r.at);
       if (!Number.isFinite(instant)) continue;
-      const isCodexSum = policy.review.kind === 'codex' && isCodexSummary(r.body);
-      const isInvalidCodex = isCodexSum && !completedCodexSummary(r.body);
-      if (r.state === 'COMMENTED' && (policy.review.kind !== 'codex' || (!isInvalidCodex && !codexReviewedCommit(r.body)))) continue;
+      const { isInvalidSummary, verifiedCommit } = classifyReviewForPolicy(r, policy.review.kind);
+      if (r.state === 'COMMENTED' && (policy.review.kind === 'approval' || (!isInvalidSummary && !verifiedCommit))) continue;
       if (!['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED', 'COMMENTED'].includes(r.state)) continue;
-      const priority = reviewTiePriority(r.state, isInvalidCodex);
+      const priority = reviewTiePriority(r.state, isInvalidSummary);
       const prev = latest.get(login);
       if (!prev || instant > prev.instant || (instant === prev.instant && priority >= prev.priority)) {
-        latest.set(login, { review: r, instant, priority, isInvalidCodex });
+        latest.set(login, { review: r, instant, priority, isInvalidSummary, verifiedCommit });
       }
     }
     let hasStalePositive = false;
@@ -130,9 +127,14 @@ function evaluateReviewCoverage(
       const r = entry.review;
       if (policy.review.kind === 'approval') {
         if (r.state === 'APPROVED') { hasStalePositive = true; break; }
+      } else if (policy.review.kind === 'codex') {
+        if (['APPROVED', 'COMMENTED'].includes(r.state) && !entry.isInvalidSummary && Boolean(entry.verifiedCommit && r.commit.startsWith(entry.verifiedCommit))) {
+          hasStalePositive = true;
+          break;
+        }
       } else {
-        const stated = codexReviewedCommit(r.body);
-        if (['APPROVED', 'COMMENTED'].includes(r.state) && !entry.isInvalidCodex && Boolean(stated && r.commit.startsWith(stated))) {
+        if (r.state === 'APPROVED' && !entry.isInvalidSummary) { hasStalePositive = true; break; }
+        if (r.state === 'COMMENTED' && !entry.isInvalidSummary && entry.verifiedCommit === r.commit) {
           hasStalePositive = true;
           break;
         }

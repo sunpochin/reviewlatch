@@ -193,7 +193,7 @@ export function reviewedCommit(body: string): string | null {
     start = end;
   }
   if (matches.length !== 1) return null;
-  if (NEGATION_BEFORE_MARKER_RE.test(matches[0]!.prefix)) return null;
+  if (NEGATION_BEFORE_MARKER_RE.test(stripInvisible(matches[0]!.prefix))) return null;
   return matches[0]!.sha;
 }
 
@@ -269,6 +269,298 @@ export function codexReviewedCommit(body: string): string | null {
   return reviewedCommit(body);
 }
 
+export type StructuredReviewReceiptV1 = {
+  schemaVersion: 1;
+  provider: string;
+  reviewer?: string;
+  status: 'completed';
+  commit_sha: string;
+  unresolved_findings: 0;
+  has_unresolved_findings: false;
+  has_any_findings?: boolean;
+  reviewed_at?: string;
+};
+
+export type CompletedStructuredSummary = {
+  format: 'codex-v1' | 'reviewlatch-v1';
+  provider: string;
+  reviewer?: string;
+  sha: string;
+  at?: string;
+};
+
+const BIDI_CONTROL_RE = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/;
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f-\u009f]/;
+const MAX_RECEIPT_LABEL_LEN = 128;
+const REVIEWLATCH_RECEIPT_LINE_RE = /^ {0,3}<!-- reviewlatch-review-state:v1 (\{[^\n]+\}) -->[ \t]*$/;
+const VENDOR_SUMMARY_MARKER_RE = /<!--\s*(?:claude(?:[-_ ]code)?[-_ ]review|gemini(?:[-_ ]code[-_ ]assist)?|coderabbit(?:ai)?|pr[-_ ]review[-_ ]summary|code[-_ ]review[-_ ]summary|review[-_ ]state:)/i;
+const STRUCTURED_FAILURE_MARKER_RE = /\b(?:in[\s_-]+progress|still[\s_-]+running|incomplete|timed[\s_-]*out|rate[\s_-]+limit(?:ed)?|quota[\s_-]+(?:exceeded|exhausted|reached|limit)|(?:exceeded|exhausted|out\s+of|insufficient)\s+(?:your\s+|the\s+|api\s+)?quota|reached\s+your\s+(?:\S+\s+){0,3}usage\s+limits?|usage[\s_-]+limits?[\s_-]+(?:reached|exceeded|hit)|resource_exhausted|too\s+many\s+requests|review\s+skipped|skipped\s+review|(?:could\s+not|failed\s+to|unable\s+to)\s+(?:complete|finish|review)|review\s+aborted|not\s+completed)\b/i;
+
+function isValidReceiptLabel(value: unknown): value is string {
+  return (
+    typeof value === 'string'
+    && value.trim().length > 0
+    && value.length <= MAX_RECEIPT_LABEL_LEN
+    && !hasInvisibleChars(value)
+    && !CONTROL_CHAR_RE.test(value)
+  );
+}
+
+// 逐字掃描單行內的 inline code span 與 HTML 註解開關，避免 `<!--` 字面量誤啟註解狀態，或 `<!-- a --> <!-- b` 漏判未閉合註解。
+function advanceHtmlCommentState(line: string, initiallyInComment: boolean): boolean {
+  let inComment = initiallyInComment;
+  let i = 0;
+  while (i < line.length) {
+    if (inComment) {
+      const closeIdx = line.indexOf('-->', i);
+      if (closeIdx === -1) return true;
+      inComment = false;
+      i = closeIdx + 3;
+      continue;
+    }
+    if (line[i] === '`') {
+      let runEnd = i;
+      while (runEnd < line.length && line[runEnd] === '`') runEnd++;
+      const tickLen = runEnd - i;
+      let search = runEnd;
+      let closeStart = -1;
+      while (search < line.length) {
+        if (line[search] !== '`') { search++; continue; }
+        let closeEnd = search;
+        while (closeEnd < line.length && line[closeEnd] === '`') closeEnd++;
+        if (closeEnd - search === tickLen) { closeStart = search; break; }
+        search = closeEnd;
+      }
+      i = closeStart === -1 ? runEnd : closeStart + tickLen;
+      continue;
+    }
+    if (line.startsWith('<!--', i)) {
+      inComment = true;
+      i += 4;
+      continue;
+    }
+    i++;
+  }
+  return inComment;
+}
+
+// 僅抽取落在有效頂層 Markdown 行（非圍欄、非引用、非縮排、非行內程式碼、非外層／巢狀 HTML 註解）內的單一收據行。
+function extractSingleReviewLatchReceiptLine(body: string): { line: string; json: string } | null {
+  const lines = body.split('\n');
+  const candidates: Array<{ line: string; json: string }> = [];
+  let fenceChar: '`' | '~' | null = null;
+  let fenceLen = 0;
+  let inHtmlComment = false;
+
+  for (const line of lines) {
+    if (fenceChar !== null) {
+      if (isClosingFence(line, fenceChar, fenceLen)) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+      continue;
+    }
+    if (inHtmlComment) {
+      inHtmlComment = advanceHtmlCommentState(line, true);
+      continue;
+    }
+    const openFence = isOpeningFence(line);
+    if (openFence) {
+      fenceChar = openFence.ch;
+      fenceLen = openFence.len;
+      continue;
+    }
+    if (/^(?: {4}|\t)/.test(line) || line.trimStart().startsWith('>')) continue;
+    const match = REVIEWLATCH_RECEIPT_LINE_RE.exec(line);
+    if (match) {
+      // 拒絕夾帶隱形字元或多重 HTML 註解邊界，避免透過 JSON 字串內含 `-->`／`<!--` 破壞註解解析邊界。
+      if (hasInvisibleChars(line)) return null;
+      if (line.split('<!--').length !== 2 || line.split('-->').length !== 2) return null;
+      candidates.push({ line, json: match[1]! });
+      continue;
+    }
+    inHtmlComment = advanceHtmlCommentState(line, false);
+  }
+  return candidates.length === 1 ? candidates[0]! : null;
+}
+
+function hasUnresolvedProseMarker(text: string): boolean {
+  if (/\b[1-9]\d*\s+unresolved\b/i.test(text)) return true;
+  if (/\bunresolved_findings\s*[:=]\s*(?!0(?![0-9a-zA-Z_.]))\S+/i.test(text)) return true;
+  if (/\bhas_unresolved_findings\s*[:=]\s*true\b/i.test(text)) return true;
+  if (/\bhas\s+unresolved\b/i.test(text)) return true;
+  // 先擷取 `unresolved [noun] [:|=|｜]` 後的實際數值再判定，避免正規表達式在 `\*{0,2}` 與 `s?` 上回溯導致誤判。
+  const kvRe = /\bunresolved(?:\s+(?:finding|issue|comment|thread|blocker)s?\b)?[ \t]*\*{0,2}[ \t]*[:=|][ \t]*\*{0,2}[ \t]*([^\s*|]+)/gi;
+  let m: RegExpExecArray | null;
+  while ((m = kvRe.exec(text)) !== null) {
+    const val = m[1]!;
+    if (!/^(?:0|none)(?:[,.;:)]|$)/i.test(val) || /^0[0-9a-zA-Z_.]/.test(val)) return true;
+  }
+  const bareRe = /\bunresolved\s+(?:finding|issue|comment|thread|blocker)s?\b/gi;
+  while ((m = bareRe.exec(text)) !== null) {
+    const before = text.slice(Math.max(0, m.index - 16), m.index);
+    const after = text.slice(m.index + m[0]!.length);
+    if (/\b(?:no|zero|0|without)\s+$/i.test(before)) continue;
+    const afterKv = /^[ \t]*\*{0,2}[ \t]*[:=|][ \t]*\*{0,2}[ \t]*([^\s*|]+)/i.exec(after);
+    if (afterKv && /^(?:0|none)(?:[,.;:)]|$)/i.test(afterKv[1]!) && !/^0[0-9a-zA-Z_.]/.test(afterKv[1]!)) continue;
+    return true;
+  }
+  return false;
+}
+
+function hasStructuredFailureMarker(text: string): boolean {
+  return STRUCTURED_FAILURE_MARKER_RE.test(text) || hasUnresolvedProseMarker(text);
+}
+
+export function isReviewLatchSummary(body: string): boolean {
+  if (typeof body !== 'string') return false;
+  // 先剝除隱形字元再小寫比對，防止大寫或 ZWSP 拆分 marker 躲過失效覆寫或退回 APPROVAL／寬鬆比對。
+  return stripInvisible(body).toLowerCase().includes('reviewlatch-review-state:');
+}
+
+// 嚴格驗證可攜式 ReviewLatch v1 審查收據：要求單一頂層收據註解、嚴格 JSON、零未解意見、可見 commit 標記與無額度/未完警告。
+export function completedReviewLatchSummary(body: string): StructuredReviewReceiptV1 | null {
+  if (typeof body !== 'string' || body.includes('\r')) return null;
+  // 拒絕任何雙向排版控制字元，避免視覺反轉偽造審查結論或 commit SHA。
+  if (BIDI_CONTROL_RE.test(body)) return null;
+  if (isCodexSummary(body)) return null;
+  const stripped = stripInvisible(body);
+  if (stripped.toLowerCase().split('reviewlatch-review-state:').length !== 2) return null;
+
+  const candidate = extractSingleReviewLatchReceiptLine(body);
+  if (!candidate) return null;
+
+  let parsed: unknown;
+  // 交由 parseStrictJson 拒絕重複 JSON 鍵與 own __proto__，防止後寫欄位覆寫 unresolved_findings 或狀態。
+  try { parsed = parseStrictJson(candidate.json, 'reviewlatchState'); } catch { return null; }
+  if (!isPlainObject(parsed)) return null;
+
+  const allowedKeys = [
+    'schemaVersion',
+    'provider',
+    'reviewer',
+    'status',
+    'commit_sha',
+    'unresolved_findings',
+    'has_unresolved_findings',
+    'has_any_findings',
+    'reviewed_at',
+  ] as const;
+  const ownNames = Object.getOwnPropertyNames(parsed);
+  if (Object.hasOwn(parsed, '__proto__') || ownNames.some((k) => !(allowedKeys as readonly string[]).includes(k))) {
+    return null;
+  }
+
+  if (parsed.schemaVersion !== 1) return null;
+  if (!isValidReceiptLabel(parsed.provider)) return null;
+  if (parsed.reviewer !== undefined && !isValidReceiptLabel(parsed.reviewer)) return null;
+  if (parsed.status !== 'completed') return null;
+  if (typeof parsed.commit_sha !== 'string' || !/^[0-9a-f]{40}$/i.test(parsed.commit_sha)) return null;
+  const fullSha = parsed.commit_sha.toLowerCase();
+
+  const hasUnresolvedCount = parsed.unresolved_findings !== undefined;
+  const hasUnresolvedFlag = parsed.has_unresolved_findings !== undefined;
+  if (!hasUnresolvedCount && !hasUnresolvedFlag) return null;
+  if (hasUnresolvedCount && (typeof parsed.unresolved_findings !== 'number' || !Number.isSafeInteger(parsed.unresolved_findings) || parsed.unresolved_findings !== 0)) {
+    return null;
+  }
+  if (hasUnresolvedFlag && parsed.has_unresolved_findings !== false) return null;
+  if (parsed.has_any_findings !== undefined && typeof parsed.has_any_findings !== 'boolean') return null;
+
+  let reviewedAt: string | undefined;
+  if (parsed.reviewed_at !== undefined) {
+    if (typeof parsed.reviewed_at !== 'string') return null;
+    const validAt = validIsoTime(parsed.reviewed_at);
+    if (!validAt) return null;
+    reviewedAt = validAt;
+  }
+
+  const visibleCommit = reviewedCommit(body);
+  if (!visibleCommit || !fullSha.startsWith(visibleCommit)) return null;
+  // 檢查可見 commit 標記行本身不含隱形字元，防止行尾或前綴藏匿混淆字元。
+  const rawActiveCommitLines = activeMarkdownLines(body, { stripQuotesAndIndent: true, stripInlineCode: true });
+  for (let i = 0; i < rawActiveCommitLines.length; i++) {
+    if (/\*\*Reviewed commit:\*\*/i.test(rawActiveCommitLines[i]!)) {
+      if (hasInvisibleChars(rawActiveCommitLines[i]!)) return null;
+      if (rawActiveCommitLines[i + 1] && /`[0-9a-f]{7,40}`/i.test(rawActiveCommitLines[i + 1]!) && hasInvisibleChars(rawActiveCommitLines[i + 1]!)) {
+        return null;
+      }
+    }
+  }
+
+  // 檢查有效正文（排除圍欄程式碼與 HTML 註解，保留引用區塊與一般文字）不含速率限制、額度耗盡、未完成或未解意見警示。
+  const activeProse = activeMarkdownLines(stripped).join('\n');
+  if (hasStructuredFailureMarker(activeProse)) return null;
+
+  return {
+    schemaVersion: 1,
+    provider: parsed.provider,
+    ...(parsed.reviewer !== undefined ? { reviewer: parsed.reviewer } : {}),
+    status: 'completed',
+    commit_sha: fullSha,
+    unresolved_findings: 0,
+    has_unresolved_findings: false,
+    ...(parsed.has_any_findings !== undefined ? { has_any_findings: parsed.has_any_findings } : {}),
+    ...(reviewedAt !== undefined ? { reviewed_at: reviewedAt } : {}),
+  };
+}
+
+export function isStructuredSummary(body: string): boolean {
+  if (typeof body !== 'string') return false;
+  if (isCodexSummary(body) || isReviewLatchSummary(body)) return true;
+  const normalized = stripInvisible(body);
+  if (!VENDOR_SUMMARY_MARKER_RE.test(normalized)) return false;
+  // 其他已知審查機器人摘要標記若夾帶未完成／額度／速率限制／未解意見或未知 review-state: 欄位，亦須視為異常結構化摘要（fail closed）。
+  return /review[-_ ]state:/i.test(normalized) || hasStructuredFailureMarker(normalized);
+}
+
+export function completedStructuredSummary(body: string): CompletedStructuredSummary | null {
+  if (typeof body !== 'string') return null;
+  if (isCodexSummary(body)) {
+    if (isReviewLatchSummary(body)) return null;
+    const codex = completedCodexSummary(body);
+    return codex ? { format: 'codex-v1', provider: 'codex', sha: codex.sha, at: codex.at } : null;
+  }
+  if (isReviewLatchSummary(body)) {
+    const receipt = completedReviewLatchSummary(body);
+    if (!receipt) return null;
+    return {
+      format: 'reviewlatch-v1',
+      provider: receipt.provider,
+      ...(receipt.reviewer !== undefined ? { reviewer: receipt.reviewer } : {}),
+      sha: receipt.commit_sha,
+      ...(receipt.reviewed_at !== undefined ? { at: receipt.reviewed_at } : {}),
+    };
+  }
+  return null;
+}
+
+export function structuredReviewedCommit(body: string): string | null {
+  return completedStructuredSummary(body)?.sha ?? null;
+}
+
+export function classifyReviewForPolicy(
+  review: Review,
+  kind: Policy['review']['kind'],
+): { isInvalidSummary: boolean; verifiedCommit: string | null } {
+  if (kind === 'approval') return { isInvalidSummary: false, verifiedCommit: null };
+  if (kind === 'codex') {
+    const isCodexSum = isCodexSummary(review.body);
+    const codexSha = isCodexSum ? completedCodexSummary(review.body)?.sha ?? null : null;
+    const isInvalidSummary = isCodexSum && codexSha === null;
+    const verifiedCommit = isCodexSum ? codexSha : reviewedCommit(review.body);
+    return { isInvalidSummary, verifiedCommit };
+  }
+  // structured 模式絕不退回寬鬆 reviewedCommit()，且摘要宣告的 commit_sha 必須與 GitHub review.commit 完全一致。
+  const isStructuredSum = isStructuredSummary(review.body);
+  const summary = isStructuredSum ? completedStructuredSummary(review.body) : null;
+  const matchesReviewCommit = summary !== null && summary.sha === review.commit;
+  return {
+    isInvalidSummary: isStructuredSum && !matchesReviewCommit,
+    verifiedCommit: matchesReviewCommit ? summary.sha : null,
+  };
+}
+
 export function reviewTimeInstant(value: string): number {
   const parsed = parseIsoInstant(value, { allowSubMsNonZero: true });
   return parsed === null ? Number.NaN : parsed;
@@ -286,7 +578,7 @@ export function currentReviewers(snapshot: Snapshot, policy: Policy): string[] {
   const trusted = new Set(policy.review.logins);
   const authorNorm = hasInvisibleChars(snapshot.author) ? null : snapshot.author.trim().toLowerCase();
   const baseChangeInstant = snapshot.lastBaseChange ? reviewTimeInstant(snapshot.lastBaseChange) : null;
-  const latest = new Map<string, { review: Review; instant: number; priority: number }>();
+  const latest = new Map<string, { review: Review; instant: number; priority: number; isInvalidSummary: boolean; verifiedCommit: string | null }>();
   for (const r of snapshot.reviews) {
     // 非 ASCII 帳號（如 Kelvin 符號）不可折疊成 ASCII 政策帳號。
     if (!ASCII_LOGIN_RE.test(r.login)) continue;
@@ -294,15 +586,14 @@ export function currentReviewers(snapshot: Snapshot, policy: Policy): string[] {
     if (!trusted.has(login) || authorNorm === null || login === authorNorm) continue;
     const instant = reviewTimeInstant(r.at);
     if (!Number.isFinite(instant)) continue;
-    const isCodexSum = policy.review.kind === 'codex' && isCodexSummary(r.body);
-    const isInvalidCodex = isCodexSum && !completedCodexSummary(r.body);
-    // 一般 COMMENTED 不撤銷人工 approval；但在 codex 模式下，未完成／異常的 Codex v1 摘要必須覆寫舊的乾淨摘要。
-    if (r.state === 'COMMENTED' && (policy.review.kind !== 'codex' || (!isInvalidCodex && !codexReviewedCommit(r.body)))) continue;
+    const { isInvalidSummary, verifiedCommit } = classifyReviewForPolicy(r, policy.review.kind);
+    // 一般 COMMENTED 不撤銷人工 approval；但在 codex／structured 模式下，未完成／異常的結構化摘要必須覆寫舊的乾淨證據。
+    if (r.state === 'COMMENTED' && (policy.review.kind === 'approval' || (!isInvalidSummary && !verifiedCommit))) continue;
     if (!['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED', 'COMMENTED'].includes(r.state)) continue;
-    const priority = reviewTiePriority(r.state, isInvalidCodex);
+    const priority = reviewTiePriority(r.state, isInvalidSummary);
     const prev = latest.get(login);
     if (!prev || instant > prev.instant || (instant === prev.instant && priority >= prev.priority)) {
-      latest.set(login, { review: r, instant, priority });
+      latest.set(login, { review: r, instant, priority, isInvalidSummary, verifiedCommit });
     }
   }
   return [...latest.entries()].filter(([, entry]) => {
@@ -310,8 +601,11 @@ export function currentReviewers(snapshot: Snapshot, policy: Policy): string[] {
     if (r.commit !== snapshot.head) return false;
     if (baseChangeInstant !== null && (!Number.isFinite(baseChangeInstant) || entry.instant <= baseChangeInstant)) return false;
     if (policy.review.kind === 'approval') return r.state === 'APPROVED';
-    const stated = codexReviewedCommit(r.body);
-    return ['APPROVED', 'COMMENTED'].includes(r.state) && Boolean(stated && snapshot.head.startsWith(stated));
+    if (policy.review.kind === 'codex') {
+      return ['APPROVED', 'COMMENTED'].includes(r.state) && Boolean(entry.verifiedCommit && snapshot.head.startsWith(entry.verifiedCommit));
+    }
+    if (r.state === 'APPROVED') return !entry.isInvalidSummary;
+    return r.state === 'COMMENTED' && !entry.isInvalidSummary && entry.verifiedCommit === snapshot.head;
   }).map(([login]) => login).sort();
 }
 export function evaluate(snapshot: Snapshot, policy: Policy, options: { releaseAuthorized?: boolean; purpose?: 'merge' | 'review' } = {}): Decision {

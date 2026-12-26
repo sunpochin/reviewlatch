@@ -14,14 +14,14 @@
 </p>
 
 ```sh
-# 零安裝透過 Node.js >=18（發佈 npm 後即可用）或 Bun：
-npx reviewlatch audit-history --repo OWNER/REPO --limit 20 --locale zh
-
-# 或從本機 clone 直接執行（需 Bun >=1.4.2）：
+# 從本機 clone 直接執行（需 Bun >=1.4.2）：
 bun src/cli.ts audit-history --repo OWNER/REPO --limit 20 --locale zh
 
 # 套用信任的 reviewlatch.json 政策掃描（適合含有條件式選用工作流的專案）：
 bun src/cli.ts audit-history --repo OWNER/REPO --config /trusted/reviewlatch.json --limit 20 --json
+
+# 或待發佈 npm 後透過 Node.js >=18 零安裝執行：
+# npx reviewlatch audit-history --repo OWNER/REPO --limit 20 --locale zh
 ```
 
 無設定檔的基線模式會把所有非 `SUCCESS`（含 `SKIPPED`／`NEUTRAL`／`PENDING`）檢查視為缺口；經典 Commit Status（無 GitHub App ID）則會彙報為 `unpinned-checks` 來源警示。
@@ -61,14 +61,14 @@ bun run test
 ```markdown
 合併任何 PR 前必須執行：
 1. `reviewlatch status <PR> --repo OWNER/REPO --config /trusted/reviewlatch.json --json`
-2. 若 `ready !== true` 或尚有未結案討論，立即停止。
+2. 若 `decision.ready !== true` 或 `snapshot.threads` 仍有 `resolved === false` 的未結案討論，立即停止（僅在目標為發布分支且已獲明確授權時加 `--release`）。
 3. 僅在使用者明確授權合併後，執行：
    `reviewlatch merge <PR> --repo OWNER/REPO --config /trusted/reviewlatch.json --execute --expect-head <完整40碼SHA>`
 ```
 
-## 經過 326 題紅藍對抗淬鍊
+## 經過 326 題紅藍對抗與良性對照淬鍊
 
-ReviewLatch 經歷 4 輪自動化紅藍對抗演進測試（詳見 [紅藍對抗報告](docs/adversarial-benchmark.md)）：從最初 36.0% 防禦率（抓出 31 類繞過手法，包括零寬字元／Kelvin 符號登入偽造、TOCTOU 合併競態、Markdown code-span 假標記與嚴重度洗白），修補至 **326/326 全數通過（100.0% 召回率、0% 誤報）**。
+ReviewLatch 經歷 4 輪自動化紅藍對抗演進測試（詳見 [紅藍對抗報告](docs/adversarial-benchmark.md)）：從第 1 輪 44.2%（31 類繞過手法、249 題）與第 2 輪 36.0%（306 題，含零寬字元／Kelvin 符號登入偽造、TOCTOU 合併競態、Markdown code-span 假標記與嚴重度洗白），一路修補至 **326/326 全數通過（100.0% 召回率、0% 誤報）**。
 
 ## 接到自己的專案
 
@@ -78,7 +78,7 @@ bun src/cli.ts merge 42 --repo OWNER/REPO --config /trusted/reviewlatch.json --l
 # 確認授權後才加 --execute --expect-head 完整40碼SHA（發布分支另須 --release）
 ```
 
-`gate` 只檢查審查與討論，避免 CI 等待自己死結；`review-post`、`threads --resolve / --reply` 預設皆為 dry-run；`handoff-plan` 可配合 [`antigravity-compaction-guard`](https://github.com/Riho-He/antigravity-compaction-guard) 在跨 session 長對話保留 `agy-review-state:v1` 輪次。詳見 [安全邊界](docs/security.md) 與 [NOTICE.md](NOTICE.md)。
+`gate` 只檢查審查與討論，避免 CI 等待自己死結；`review-post`、`threads --resolve / --reply` 預設皆為 dry-run；`handoff-plan` 可配合 [`antigravity-compaction-guard`](https://github.com/Riho-He/antigravity-compaction-guard) 在跨 session 長對話保留 `agy-review-state:v1` 輪次。本工具目前僅支援 `github.com`，屬輔助門閂而非存取控制邊界，且無法讓審查／討論／合併完全具原子性，請務必維持 GitHub Branch Protection 與 Rulesets 啟用；詳見 [安全邊界](docs/security.md) 與 [NOTICE.md](NOTICE.md)。
 
 ## 參與貢獻
 

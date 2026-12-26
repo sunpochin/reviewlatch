@@ -19,14 +19,14 @@ With [GitHub CLI](https://cli.github.com/) authenticated, inspect your repositor
 </p>
 
 ```sh
-# Zero-install via Node.js >=18 (once published to npm) or Bun:
-npx reviewlatch audit-history --repo OWNER/REPO --limit 20
-
-# Or run from a local clone today with Bun >=1.4.2:
+# Run from a local clone today with Bun >=1.4.2:
 bun src/cli.ts audit-history --repo OWNER/REPO --limit 20
 
 # Policy-aware audit against your trusted reviewlatch.json rules (recommended when repos use optional conditional workflows):
 bun src/cli.ts audit-history --repo OWNER/REPO --config /trusted/reviewlatch.json --limit 20 --json
+
+# Or zero-install via Node.js >=18 once published to npm:
+# npx reviewlatch audit-history --repo OWNER/REPO --limit 20
 ```
 
 Baseline mode (no `--config`) flags unreviewed heads, stale approvals, unresolved threads, and any non-`SUCCESS` check (including `SKIPPED`, `NEUTRAL`, and `PENDING`), while reporting classic commit statuses without a pinned GitHub App ID (`unpinned-checks`).
@@ -82,7 +82,7 @@ Copy this snippet into your coding agent instructions so it can never merge on s
 ```markdown
 Before merging any PR:
 1. Run `reviewlatch status <PR> --repo OWNER/REPO --config /trusted/reviewlatch.json --json`.
-2. Stop immediately if `ready !== true` or unresolved threads > 0.
+2. Stop immediately if `decision.ready !== true` or `snapshot.threads` contains any entry with `resolved === false` (pass `--release` only when targeting a configured release branch with explicit authorization).
 3. Only with explicit user merge authorization, run:
    `reviewlatch merge <PR> --repo OWNER/REPO --config /trusted/reviewlatch.json --execute --expect-head <FULL_40_CHAR_SHA>`
 ```
@@ -108,9 +108,9 @@ bun src/cli.ts merge 42 --repo OWNER/REPO --config /trusted/reviewlatch.json \
 
 `gate` checks review freshness and feedback only. It deliberately does not wait for CI or mergeability, so a review status does not depend on itself. `gate --publish` writes a per-PR commit status (`reviewlatch/pr-42`); it never requests another review, resolves a thread, or merges. This changing context is informational, not a single static required check to add to every branch rule.
 
-## Hardened Against 326 Adversarial Attacks
+## Hardened Against 326 Adversarial & Control Cases
 
-ReviewLatch underwent a **4-wave automated red-blue co-evolution benchmark** (`docs/adversarial-benchmark.md`): starting at **36.0% adversarial recall** across 31 bypass clusters (Unicode invisible characters and Kelvin-sign login folding, TOCTOU merge races, Markdown code-span spoofing, severity laundering, and `@codex` injection) and hardened down to **326/326 passing cases (100.0% recall, 0% false positives)** with zero external dependencies.
+ReviewLatch underwent a **4-wave automated red-blue co-evolution benchmark** (`docs/adversarial-benchmark.md`): from **44.2% recall across 31 bypass clusters** in Round 1 (249 cases) and **36.0% recall** in Round 2 (306 cases with chained Unicode invisible/Kelvin-sign login folding, TOCTOU merge races, Markdown code-span spoofing, severity laundering, and `@codex` injection) up to **326/326 passing adversarial and benign control cases (100.0% recall, 0% false positives)** with zero external dependencies.
 
 ## GitHub Actions and Multi-Model Agents
 

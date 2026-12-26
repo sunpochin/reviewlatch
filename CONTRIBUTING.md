@@ -22,7 +22,7 @@ Thank you for helping tighten the last mile of AI-assisted delivery! ReviewLatch
   - **Explicit writes & CLI** (`src/delivery.ts`, `src/review-post.ts`, `src/threads-write.ts`, `src/cli.ts`, `src/bin.ts`): dry-run by default; mutations require explicit flags (`--execute`, `--publish`, `--expect-head`).
 - **Synthetic test data only**: Never copy real private repos, PRs, operational IDs, or credentials into tests or fixtures. Use `example/project`, `author-example`, `reviewer-example`, and mocked `Runner` callbacks.
 - **Trilingual CLI parity**: Any user-facing message key added to `src/i18n.ts` must include `en`, `zh`, and `id`.
-- **Navigation header**: Human-maintained source, doc, and workflow files include a brief header comment containing `檔案用途：` in lines 1–5 (verified by `tests/unit/history-and-contracts.test.ts`).
+- **Navigation header**: Human-maintained source, doc, and issue-template files include a brief header comment containing `檔案用途：` in lines 1–5 (verified for `src/*.ts`, `docs/*.md`, root markdown docs, and `assets/hero-latch-flow.svg` by `tests/unit/history-and-contracts.test.ts`).
 
 ## High-Impact Ways to Contribute (Great First PRs)
 

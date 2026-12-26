@@ -3,7 +3,7 @@
 
 **讓 AI 寫完的 PR，只在目前這一版確實審過後才合併。**
 
-[English](README.md) · [設定說明](docs/configuration.md) · [AI 工作流程](docs/agent-workflow.md) · [安全邊界](docs/security.md)
+[English](README.md) · [設定說明](docs/configuration.md) · [紅藍對抗報告](docs/adversarial-benchmark.md) · [貢獻指南](CONTRIBUTING.md) · [安全邊界](docs/security.md)
 
 <p align="center">
   <img src="assets/hero-latch-flow.svg" alt="ReviewLatch 交付門閂架構與風險對照圖" width="100%" />
@@ -13,7 +13,18 @@ ReviewLatch 把實際專案累積的 AI 交付流程抽成小工具：確認審�
 
 名字來自 **Review + Latch（門閂）**：AI 可以幫你做事，但交付前還需要把關。
 
-## 先跑看看
+## 30 秒唯讀健檢：掃描自己專案的已合併 PR
+
+登入 GitHub CLI 後，即可在不做任何寫入的前提下，檢查最近已合併的 PR 是否曾出現「審後偷推、未解討論、缺少 CI 或未釘選檢查來源」。無設定檔的基線模式會把所有非 `SUCCESS`（含 `SKIPPED`／`NEUTRAL`／`PENDING`）檢查視為缺口；若專案有選用性條件工作流，建議加上 `--config` 限定必要檢查：
+
+```sh
+bun src/cli.ts audit-history --repo OWNER/REPO --limit 20 --locale zh
+bun src/cli.ts audit-history --repo OWNER/REPO --config /trusted/reviewlatch.json --limit 20 --json
+```
+
+已通過 **326 組紅藍動態對抗基準集**（涵蓋分頁截斷、身分冒充、TOCTOU 競態、Markdown／Unicode 偽裝、嚴重度洗白、行號退回與設定邊界，**326/326 攔截率、0% 誤報**），完整方法與覆蓋率請見 [紅藍對抗強化報告](docs/adversarial-benchmark.md)。
+
+## 離線體驗（免登入、零相依套件）
 
 安裝 Bun 1.4.2 以上版本，以下示範不需要 GitHub 登入，也不用安裝相依套件：
 
@@ -27,15 +38,6 @@ bun run test
 ```
 
 第一份是假資料的可合併範例；第二份故意使用舊版審查、第三份為離線歷史審計範例，兩者都會被擋下。結束碼 `0` 表示符合本次檢查、`1` 表示未符合、`2` 表示輸入或 API 出錯。文字輸出支援英文、繁中、印尼文；自動化可用 `--json`。
-
-## 30 秒唯讀健檢：掃描自己專案的已合併 PR
-
-登入 GitHub CLI 後，即可在不做任何寫入的前提下，檢查最近已合併的 PR 是否曾出現「審後偷推、未解討論、缺少 CI 或未釘選檢查來源」。無設定檔的基線模式會把所有非 `SUCCESS`（含 `SKIPPED`／`NEUTRAL`／`PENDING`）檢查視為缺口；若專案有選用性條件工作流，建議加上 `--config` 限定必要檢查：
-
-```sh
-bun src/cli.ts audit-history --repo OWNER/REPO --limit 20 --locale zh
-bun src/cli.ts audit-history --repo OWNER/REPO --config /trusted/reviewlatch.json --limit 20 --json
-```
 
 ## 第一版包含什麼
 
@@ -61,5 +63,17 @@ bun src/cli.ts merge 42 --repo OWNER/REPO --config /trusted/reviewlatch.json --l
 第二行仍然只檢查。確認使用者授權後，才加上 `--execute --expect-head 完整40碼SHA`；發布分支另須 `--release`。這個旗標只是宣告已獲授權，不能取代真人授權或 GitHub 權限。
 
 目前只支援 github.com，還沒有發布到 npm。GitHub ruleset 與 branch protection 仍需保留：CLI 無法阻止別人繞過它，也無法把審查、討論、base 分支與合併鎖成同一筆原子操作。
+
+## 配套生態系（3 層 Agent 可靠度套件）
+
+| 層級 | 儲存庫 | 職責 |
+| --- | --- | --- |
+| 1. 行為方法論 | [`sunpochin/agent-verification-skills`](https://github.com/sunpochin/agent-verification-skills) | 5 套可攜式驗證手冊（`awm-*`），涵蓋專案接手、除錯、審查證據、前端檢視與外部 skill 安全檢查 |
+| 2. 會話連續性 | [`sunpochin/antigravity-session-radar`](https://github.com/sunpochin/antigravity-session-radar) | 亞秒級對話探索、安全平行續跑與 `O(1)` 自動封存 |
+| 3. 交付強制門閂 | [`sunpochin/reviewlatch`](https://github.com/sunpochin/reviewlatch) | Fail-closed GitHub PR 門閂、唯讀 `audit-history`、合併 SHA 鎖定與跨廠商審查規則 SSOT（本專案） |
+
+## 參與貢獻
+
+歡迎透過 [CONTRIBUTING.md](CONTRIBUTING.md) 提交合成資料的繞過測試案例、新語系翻譯或 Adapter 提案。
 
 初版以合成資料測試，不會為了驗證工具而合併真實產品 PR。詳細限制見 [安全邊界](docs/security.md)，原始脈絡與致謝見 [NOTICE.md](NOTICE.md)。

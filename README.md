@@ -7,7 +7,7 @@
 ![Bun](https://img.shields.io/badge/bun-%3E%3D1.4.2%20zero%20deps-0ea5e9?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-3b82f6?style=flat-square)
 
-[繁體中文](README.zh-TW.md) · [Configuration](docs/configuration.md) · [Agent workflow](docs/agent-workflow.md) · [Security model](docs/security.md)
+[繁體中文](README.zh-TW.md) · [Configuration](docs/configuration.md) · [Adversarial Benchmark](docs/adversarial-benchmark.md) · [Contributing](CONTRIBUTING.md) · [Security model](docs/security.md)
 
 <p align="center">
   <img src="assets/hero-latch-flow.svg" alt="ReviewLatch delivery gate and last-mile risk overview" width="100%" />
@@ -17,7 +17,21 @@ ReviewLatch is a small, dependency-free Bun toolkit for the last mile of an AI c
 
 It grew out of a working care-management application, where an old review, a green CI badge, and a completed task were too easy to mistake for permission to ship. The reusable part is the delivery discipline; application data and product rules stay outside this repository.
 
-## Try it in 30 seconds
+## Audit your own repo's merged PR history in 30 seconds (read-only)
+
+With [GitHub CLI](https://cli.github.com/) authenticated, inspect your last 20 merged pull requests without changing anything on GitHub:
+
+```sh
+# Baseline audit (no config needed): flags unreviewed heads, stale approvals, unresolved threads, and any non-SUCCESS checks (including SKIPPED/NEUTRAL/PENDING)
+bun src/cli.ts audit-history --repo OWNER/REPO --limit 20
+
+# Policy-aware audit against your trusted reviewlatch.json rules (recommended when repos use optional conditional workflows)
+bun src/cli.ts audit-history --repo OWNER/REPO --config /trusted/reviewlatch.json --limit 20 --json
+```
+
+Hardened against a **326-case red-blue adversarial suite** (**326/326 recall, 0% false positives** across pagination, identity spoofing, TOCTOU races, Markdown/Unicode spoofing, severity laundering, thread line-fallback, and policy boundaries) — see the [Adversarial Benchmark & Hardening Report](docs/adversarial-benchmark.md).
+
+## Try the offline demos (zero credentials, zero dependencies)
 
 Requires [Bun](https://bun.sh/) 1.4.2 or newer. No GitHub credentials are needed for the examples.
 
@@ -31,18 +45,6 @@ bun run test
 ```
 
 The ready example exits `0`; the stale-review and sample history-audit examples exit `1`. Invalid input or API failures exit `2`. Add `--json` for machine-readable output, or `--locale en`, `zh`, or `id` for human-readable output. There are no dependencies to install and no npm package has been published.
-
-## Audit your own repo's merged PR history (read-only)
-
-With [GitHub CLI](https://cli.github.com/) authenticated, inspect your last 20 merged pull requests without changing anything on GitHub:
-
-```sh
-# Baseline audit (no config needed): flags unreviewed heads, stale approvals, unresolved threads, and any non-SUCCESS checks (including SKIPPED/NEUTRAL/PENDING)
-bun src/cli.ts audit-history --repo OWNER/REPO --limit 20
-
-# Policy-aware audit against your trusted reviewlatch.json rules (recommended when repos use optional conditional workflows)
-bun src/cli.ts audit-history --repo OWNER/REPO --config /trusted/reviewlatch.json --limit 20 --json
-```
 
 ## What it checks
 
@@ -89,7 +91,17 @@ For multi-model review orchestration, `review-post` and explicit `threads --reso
 
 ReviewLatch stays focused on the PR delivery boundary and does not manage IDE session state. For marathon coding sessions, the optional `handoff-plan` command computes a receipt-backed 5-section handoff draft (`agy-review-state:v1` round preservation + fail-closed `idle` gates) that pairs cleanly with [`antigravity-compaction-guard`](https://github.com/Riho-He/antigravity-compaction-guard) while keeping ReviewLatch vendor-neutral.
 
-## Status
+## Companion Ecosystem (3-Layer Agent Reliability Suite)
+
+| Layer | Repository | Focus |
+| --- | --- | --- |
+| 1. Behavioral Methodology | [`sunpochin/agent-verification-skills`](https://github.com/sunpochin/agent-verification-skills) | Five portable verification playbooks (`awm-*`) for onboarding, debugging, review evidence, frontend checks, and skill safety |
+| 2. Session Continuity | [`sunpochin/antigravity-session-radar`](https://github.com/sunpochin/antigravity-session-radar) | Sub-second session discovery, safety-gated parallel resume, and `O(1)` auto-archiving |
+| 3. Delivery Enforcement | [`sunpochin/reviewlatch`](https://github.com/sunpochin/reviewlatch) | Fail-closed GitHub PR gate, read-only `audit-history`, merge-head lock, and cross-vendor review loop SSOT (this repo) |
+
+## Contributing & Status
+
+Want to submit a synthetic bypass probe, add a CLI locale, or build an adapter? Start with [CONTRIBUTING.md](CONTRIBUTING.md) and the `good first issue` / `help wanted` tracker.
 
 Version `0.2.0` adds a [composable pure API](docs/library.md) for integrations that keep their own delivery policy. Tests use synthetic GitHub responses and offline fixtures, including pagination and merge races. A real authenticated merge is not part of the automated test suite. Read [TECHNICAL.md](TECHNICAL.md) before extending the adapter.
 

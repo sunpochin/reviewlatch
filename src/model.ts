@@ -16,7 +16,13 @@ export type Snapshot = {
 };
 
 export class InputError extends Error {
-  constructor(public field: string) { super(field); this.name = 'InputError'; }
+  // 改用顯式欄位宣告而非 parameter property，確保 Node.js >= 22.6 strip-types 模式可直接執行 src/cli.ts。
+  public field: string;
+  constructor(field: string) {
+    super(field);
+    this.name = 'InputError';
+    this.field = field;
+  }
 }
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -72,6 +78,7 @@ export function boolean(value: unknown, field: string): boolean {
   if (typeof value !== 'boolean') throw new InputError(field);
   return value;
 }
+export const UNKNOWN_COMMIT_SHA = '0000000000000000000000000000000000000000';
 export function sha(value: unknown, field: string): string {
   const text = string(value, field);
   if (!/^[a-f0-9]{40}$/.test(text)) throw new InputError(field);

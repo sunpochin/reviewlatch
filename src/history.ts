@@ -11,6 +11,7 @@ import {
   isReviewLatchCheckName,
   object,
   parseSnapshot,
+  UNKNOWN_COMMIT_SHA,
   type Review,
   type Snapshot,
 } from './model.ts';
@@ -132,7 +133,7 @@ function evaluateReviewCoverage(
         if (r.state === 'APPROVED') { hasStalePositive = true; break; }
       } else {
         const stated = codexReviewedCommit(r.body);
-        if (['APPROVED', 'COMMENTED'].includes(r.state) && !entry.isInvalidCodex && Boolean(stated && r.commit.startsWith(stated))) {
+        if (['APPROVED', 'COMMENTED'].includes(r.state) && !entry.isInvalidCodex && r.commit !== UNKNOWN_COMMIT_SHA && Boolean(stated && r.commit.startsWith(stated))) {
           hasStalePositive = true;
           break;
         }

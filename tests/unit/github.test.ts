@@ -1,7 +1,9 @@
 /* 檔案用途：驗證分頁、來源與競態；所在層：adapter 測試；主要關聯：github.ts。 */
 import { expect, test } from 'bun:test';
+import { evaluate } from '../../src/gate.ts';
 import { collectSnapshot, isInvalidLineRejection, publishStatus, type Runner } from '../../src/github.ts';
-import { object } from '../../src/model.ts';
+import { auditHistory } from '../../src/history.ts';
+import { object, UNKNOWN_COMMIT_SHA } from '../../src/model.ts';
 import { HEAD, fakeGitHub, policy, snapshot } from '../fixtures.ts';
 
 test('collects a complete API snapshot', () => {
@@ -108,4 +110,71 @@ test('isInvalidLineRejection accepts HTTP 422 line/diff_hunk errors and rejects 
   expect(isInvalidLineRejection('gh: Unprocessable Entity (HTTP 422)\ndiff_hunk mismatch')).toBe(true);
   expect(isInvalidLineRejection('gh: Bad Gateway (HTTP 502) request 422 bytes on command line')).toBe(false);
   expect(isInvalidLineRejection('gh: Unprocessable Entity (HTTP 422)\n{"errors":[{"field":"body"}]}')).toBe(false);
+});
+test('null review commit_id fails closed across APPROVED, CHANGES_REQUESTED, and DISMISSED while rejecting empty string or zero head', () => {
+  // 1. commit_id: null 的 APPROVED 不可視為覆蓋 head，在 baseline 歷史審計中記為 staleReview。
+  const approvedNull = snapshot();
+  approvedNull.state = 'MERGED';
+  const runApprovedNull: Runner = (args) => {
+    if (args[0]?.includes('/reviews?')) {
+      return [[{ user: { login: 'reviewer' }, state: 'APPROVED', commit_id: null, body: '', submitted_at: '2026-01-01T00:00:00Z' }]];
+    }
+    return fakeGitHub(approvedNull).run(args);
+  };
+  const snapApproved = collectSnapshot(runApprovedNull, 'example/project', 7, policy());
+  expect(snapApproved.reviews[0]?.commit).toBe(UNKNOWN_COMMIT_SHA);
+  expect(evaluate(snapApproved, policy()).reasons.map((r) => r.code)).toContain('reviewMissing');
+  expect(auditHistory([snapApproved]).pullRequests[0]?.findings.some((f) => f.code === 'staleReview')).toBe(true);
+
+  // 2. commit_id: null 的 CHANGES_REQUESTED 必須繼續阻擋合併，不可因 force-push 回收舊 commit 而被靜默解除。
+  const runBlockedNull: Runner = (args) => {
+    if (args[0]?.includes('/reviews?')) {
+      return [[
+        { user: { login: 'reviewer' }, state: 'APPROVED', commit_id: HEAD, body: '', submitted_at: '2026-01-01T00:00:00Z' },
+        { user: { login: 'reviewer' }, state: 'CHANGES_REQUESTED', commit_id: null, body: 'fix', submitted_at: '2026-01-01T00:01:00Z' },
+      ]];
+    }
+    return fakeGitHub().run(args);
+  };
+  const snapBlocked = collectSnapshot(runBlockedNull, 'example/project', 7, policy());
+  expect(evaluate(snapBlocked, policy()).reasons.map((r) => r.code)).toContain('changesRequested');
+
+  // 3. commit_id: null 的 DISMISSED 必須繼續撤銷先前 APPROVED。
+  const runDismissedNull: Runner = (args) => {
+    if (args[0]?.includes('/reviews?')) {
+      return [[
+        { user: { login: 'reviewer' }, state: 'APPROVED', commit_id: HEAD, body: '', submitted_at: '2026-01-01T00:00:00Z' },
+        { user: { login: 'reviewer' }, state: 'DISMISSED', commit_id: null, body: '', submitted_at: '2026-01-01T00:01:00Z' },
+      ]];
+    }
+    return fakeGitHub().run(args);
+  };
+  expect(evaluate(collectSnapshot(runDismissedNull, 'example/project', 7, policy()), policy()).reasons.map((r) => r.code)).toContain('reviewMissing');
+
+  // 4. codex 模式下，commit_id: null 配上偽造 0000000 標記不可誤判為 staleReview（應維持 unreviewedHead）。
+  const codexSnap = snapshot();
+  codexSnap.state = 'MERGED';
+  codexSnap.reviews = [{
+    login: 'chatgpt-codex-connector[bot]',
+    state: 'COMMENTED',
+    commit: UNKNOWN_COMMIT_SHA,
+    body: '**Reviewed commit:** `0000000`',
+    at: '2026-01-01T00:00:00Z',
+  }];
+  const codexPolicy = policy();
+  codexPolicy.review = { kind: 'codex', logins: ['chatgpt-codex-connector[bot]'], minimum: 1 };
+  expect(auditHistory([codexSnap], codexPolicy).pullRequests[0]?.findings.some((f) => f.code === 'unreviewedHead')).toBe(true);
+
+  // 5. 空字串 commit_id 或全零 headRefOid 仍必須拒絕。
+  const runEmptyCommit: Runner = (args) => {
+    if (args[0]?.includes('/reviews?')) {
+      return [[{ user: { login: 'reviewer' }, state: 'APPROVED', commit_id: '', body: '', submitted_at: '2026-01-01T00:00:00Z' }]];
+    }
+    return fakeGitHub().run(args);
+  };
+  expect(() => collectSnapshot(runEmptyCommit, 'example/project', 7, policy())).toThrow();
+
+  const zeroHead = snapshot();
+  zeroHead.head = UNKNOWN_COMMIT_SHA;
+  expect(() => collectSnapshot(fakeGitHub(zeroHead).run, 'example/project', 7, policy())).toThrow();
 });

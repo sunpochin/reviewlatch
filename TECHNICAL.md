@@ -10,10 +10,22 @@ Read only the area you are changing.
 | Composable library API | `src/readiness.ts`, `src/checks.ts`, `src/history.ts`, `src/index.ts` | [Library integration](docs/library.md), `tests/unit/readiness.test.ts`, `tests/unit/history-and-contracts.test.ts` |
 | GitHub collection | `src/github.ts` | [Security](docs/security.md), `tests/unit/github.test.ts` |
 | Mutations | `src/delivery.ts`, `src/review-post.ts`, `src/threads-write.ts` | [Security](docs/security.md), `tests/unit/delivery.test.ts`, `tests/unit/threads-write.test.ts` |
-| CLI and language | `src/cli.ts`, `src/i18n.ts` | README, `tests/unit/cli.test.ts` |
+| CLI and language | `src/bin.ts`, `src/cli.ts`, `src/i18n.ts`, `scripts/build-npm.mjs` | README, `tests/unit/cli.test.ts`, `tests/unit/node-compat.test.ts` |
+| Empirical OSS audit | `src/history.ts`, `src/github.ts`, `src/model.ts` | [Empirical OSS audit](docs/empirical-oss-audit.md), `tests/unit/github.test.ts` |
 | Agent integration | `action.yml`, `examples/review-gate.yml`, `integrations/antigravity-plugin/` | [Workflow](docs/agent-workflow.md), [Antigravity Plugin](integrations/antigravity-plugin/README.md), `tests/unit/review-loop.test.ts` |
 
-Run `bun run test` (isolated Bun tests) and `bun run demo`. Build smoke check: `bun build src/cli.ts --target=bun --outfile=/tmp/reviewlatch-cli.js`. No runtime or development dependencies are required for these commands.
+Run `bun run test` (isolated Bun tests), `bun run build` (emits Node ESM `dist/cli.mjs` and `dist/index.mjs` with zero dependencies), and `bun run demo`. Build smoke check: `bun build src/cli.ts --target=bun --outfile=/tmp/reviewlatch-cli.js`. No runtime or development dependencies are required for these commands.
+
+### Universal Node.js (>= 20) + Bun (>= 1.4.2) execution & packaging
+
+- Replaced TypeScript parameter properties in `InputError` (`src/model.ts`) and `OperationError` (`src/github.ts`) with explicit field declarations + assignments so `node src/cli.ts` runs natively under Node >= 22.6 strip-types mode with zero build step.
+- Added `src/bin.ts` (`#!/usr/bin/env node`) importing `{ main } from './cli.ts'` and removed the literal `if (import.meta.main)` guard from `src/cli.ts`, because `bun build --target=node --format=esm` compiles `import.meta.main` into `__require.main == __require.module` (`ReferenceError: __require is not defined` in Node ESM) and keeps `#!/usr/bin/env bun`. `src/cli.ts` now guards direct execution with `realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1])` while skipping `.mjs` bundles so `dist/cli.mjs` executes `main()` exactly once.
+- `scripts/build-npm.mjs` (invoked by `build` and `prepack`) bundles `src/bin.ts` -> `dist/cli.mjs` and `src/index.ts` -> `dist/index.mjs`, enforces line-1 `#!/usr/bin/env node` and `0o755` on `dist/cli.mjs`, and rejects any `__require.main` or `#!/usr/bin/env bun` leak. `package.json` points `bin.reviewlatch` to `dist/cli.mjs` and `exports["."]` to `{ "bun": "./src/index.ts", "default": "./dist/index.mjs" }`. `tests/unit/node-compat.test.ts` verifies build output, `node dist/cli.mjs`, native `node src/cli.ts`, dynamic `import('./dist/index.mjs')`, and `npm pack --dry-run`.
+
+### Real-world 25-repo empirical audit findings
+
+- Scanning 25 diverse public OSS repositories (500 merged PRs total, read-only baseline mode; anonymized results in [docs/empirical-oss-audit.md](docs/empirical-oss-audit.md)) completed 25/25 with zero errors (~90.3s median per 20-PR repo, dominated by ~7 sequential `gh api` subprocess calls per PR) after fixing a real GitHub REST edge case: force-push commit GC can yield `commit_id: null` on `APPROVED`/`COMMENTED` (and potentially `CHANGES_REQUESTED`/`DISMISSED`) reviews. Mapping strictly `null` to `UNKNOWN_COMMIT_SHA` (`0000...0000`) in `src/github.ts` (while rejecting `""`, `undefined`, malformed SHAs, and zero `headRefOid`, and excluding `UNKNOWN_COMMIT_SHA` from Codex short-SHA stale matching in `src/history.ts`) keeps Schema v1 intact and fails closed without silently dropping blocking reviews.
+- Aggregate baseline results (anonymized): 71/500 clean (14.2%), 429/500 flagged (85.8%), 214/500 check-gap only (42.8%), 143/500 `unreviewedHead` (28.6%), 28/500 `staleReview` (5.6%, with 20/28 in the AI tooling cohort), 1/500 `CHANGES_REQUESTED` (0.2%), 57/500 unresolved review threads (11.4%, 44/57 already formally approved on `head`), 378/500 check gaps (`38` missing, `340` non-`SUCCESS`), and 179/500 classic unpinned checks (35.8%, telemetry only).
 
 The adapter invokes `gh api` with argv arrays, never a shell command. GraphQL connections are paginated separately; REST uses `--paginate --slurp`. Missing evidence is an error. Check runs keep their GitHub App identity; classic statuses have no pinned app identity. Snapshot and policy format versions are currently `1`.
 

@@ -3,7 +3,7 @@
 主要關聯：model.ts、gate.ts、delivery.ts；固定 github.com 並以 argv 呼叫，避免 shell 注入。
 */
 import { spawnSync } from 'node:child_process';
-import { array, boolean, InputError, integer, nonBlankString, object, parseIsoInstant, parseSnapshot, repository, sha, type Snapshot } from './model.ts';
+import { array, boolean, InputError, integer, nonBlankString, object, parseIsoInstant, parseSnapshot, repository, sha, UNKNOWN_COMMIT_SHA, type Snapshot } from './model.ts';
 import { completedCodexSummary, isCodexSummary, reviewedCommit, sameRevision } from './gate.ts';
 import { DEFAULT_HISTORY_LIMIT, MAX_HISTORY_LIMIT } from './history.ts';
 import { parsePolicy, type Policy } from './policy.ts';
@@ -11,13 +11,16 @@ import { parseReviewIssueComments, type ReviewIssueComment } from './review-loop
 
 export type Runner = (args: string[]) => unknown;
 export class OperationError extends Error {
+  // 改用顯式欄位宣告而非 parameter property，確保 Node.js >= 22.6 strip-types 模式不需額外轉譯即可載入。
+  public code: 'github' | 'changed' | 'publicationUnknown' | 'blocked' | 'expectedHead';
   public readonly invalidLine: boolean;
   constructor(
-    public code: 'github' | 'changed' | 'publicationUnknown' | 'blocked' | 'expectedHead',
+    code: 'github' | 'changed' | 'publicationUnknown' | 'blocked' | 'expectedHead',
     options: { invalidLine?: boolean } = {},
   ) {
     super(code);
     this.name = 'OperationError';
+    this.code = code;
     this.invalidLine = options.invalidLine === true;
   }
 }
@@ -284,6 +287,7 @@ function collectSnapshotInternal(
 ): Snapshot {
   const first = readRevision(run, repo, number);
   const head = sha(first.headRefOid, 'headRefOid');
+  if (head === UNKNOWN_COMMIT_SHA) throw new OperationError('github');
   const firstCrossRepo = boolean(first.isCrossRepository, 'isCrossRepository');
   const endpoint = `repos/${repository(repo)}`;
   const asOfInstant = options.asOfInstant;
@@ -295,8 +299,12 @@ function collectSnapshotInternal(
       if (submittedInstant === null) throw new OperationError('github');
       return submittedInstant <= asOfInstant;
     })
+    // GitHub REST 在 force-push 回收舊 commit 後會回傳 commit_id: null（包含 APPROVED 與 CHANGES_REQUESTED）。
+    // 不可丟棄該紀錄（否則會靜默解除 CHANGES_REQUESTED 或 DISMISSED），改以 Git 空 OID 佔位：
+    // 既維持 Schema v1 的 40 位 hex 型別契約，又確保無法匹配 head（fail closed）並保留狀態機阻擋力。
+    // 僅接受明確 null；空字串、undefined 或畸形 SHA 仍交由 parseSnapshot 拒絕。
     .map((r) => ({ login: object(r.user, 'review.user').login, state: r.state,
-      commit: r.commit_id, body: r.body ?? '', at: r.submitted_at }));
+      commit: r.commit_id === null ? UNKNOWN_COMMIT_SHA : r.commit_id, body: r.body ?? '', at: r.submitted_at }));
   if (policy !== null && policy.review.kind === 'codex') {
     const resolved = new Map<string, string>();
     for (const comment of restPages(run, `${endpoint}/issues/${number}/comments?per_page=100`)) {

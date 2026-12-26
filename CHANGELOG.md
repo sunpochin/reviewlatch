@@ -1,6 +1,13 @@
 <!-- 檔案用途：公開版本變更；所在層：根目錄；主要關聯：README.md、package.json。 -->
 # Changelog
 
+## Unreleased
+
+- Add `audit-history` read-only CLI and `auditHistory` pure API for scanning merged pull requests (`en`/`zh`/`id`, baseline and policy modes, merge-time snapshot reconstruction).
+- Add `handoff-plan` (`agy-review-state:v1` receipt tracking) and opt-in cross-vendor re-review with bounded `authorize_new_cycle` support in the Antigravity plugin.
+- Harden pure decision core, GitHub adapter, CLI, and review-loop validation against 326 adversarial bypass probes (0% false positives).
+- Add zero-dependency Node.js (`>=18`) + Bun (`>=1.4.2`) `npx` packaging (`src/bin.ts` -> `dist/cli.mjs` and `dist/index.mjs` via `prepack`) and GitHub Actions Marketplace `branding` metadata.
+
 ## 0.2.0 — Composable pure API
 
 - Export PR-state and thread-completeness inspection plus check-rollup classification and latest-result selection.

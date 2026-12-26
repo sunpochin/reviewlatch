@@ -3,8 +3,8 @@
 主要關聯：model.ts、gate.ts、delivery.ts；固定 github.com 並以 argv 呼叫，避免 shell 注入。
 */
 import { spawnSync } from 'node:child_process';
-import { array, boolean, InputError, integer, nonBlankString, object, parseIsoInstant, parseSnapshot, repository, sha, UNKNOWN_COMMIT_SHA, type Snapshot } from './model.ts';
-import { completedCodexSummary, isCodexSummary, reviewedCommit, sameRevision } from './gate.ts';
+import { array, boolean, InputError, integer, isPlainObject, nonBlankString, object, parseIsoInstant, parseSnapshot, repository, sha, UNKNOWN_COMMIT_SHA, type Snapshot } from './model.ts';
+import { completedCodexSummary, isCodexSummary, isGeminiFailure, reviewedCommit, sameRevision } from './gate.ts';
 import { DEFAULT_HISTORY_LIMIT, MAX_HISTORY_LIMIT } from './history.ts';
 import { parsePolicy, type Policy } from './policy.ts';
 import { parseReviewIssueComments, type ReviewIssueComment } from './review-loop.ts';
@@ -243,12 +243,23 @@ function collectHistoricalCheckRuns(
   checks: Record<string, unknown>[],
   asOfInstant: number,
 ): Array<{ name: string; state: string; appId: number }> {
-  // 歷史審計改以 filter=all 收集，並按 (name, appId) 保留合併時刻（asOfInstant）前最後一次啟動的執行紀錄，
-  // 防止合併後補跑 CI 覆蓋合併當時的未完成或失敗狀態。
-  const byCheckKey = new Map<string, { name: string; state: string; appId: number; startedInstant: number; id: number }>();
+  // 歷史審計改以 filter=all 收集，並按 (appId, check_suite.id, name) 保留合併時刻（asOfInstant）前最後一次啟動的執行紀錄，
+  // 防止合併後補跑 CI 覆蓋合併當時的未完成或失敗狀態；不同 check_suite 各自保留，避免同 app 同名工作流互相遮蔽。
+  const byCheckKey = new Map<string, {
+    name: string;
+    state: string;
+    appId: number;
+    startedInstant: number | null;
+    id: number | null;
+    conflicted: boolean;
+  }>();
   for (const c of checks) {
     const name = nonBlankString(c.name, 'check.name');
     const appId = integer(object(c.app, 'check.app').id, 'check.app.id');
+    const suiteRaw = c.check_suite;
+    const suiteId = suiteRaw !== undefined && suiteRaw !== null
+      ? String(integer(object(suiteRaw, 'check.check_suite').id, 'check.check_suite.id'))
+      : 'no-suite';
     const statusUpper = asciiStateUpper(c.status);
     const startedInstant = parseOptionalGitHubInstant(c.started_at);
     const completedInstant = parseOptionalGitHubInstant(c.completed_at);
@@ -267,15 +278,39 @@ function collectHistoricalCheckRuns(
       throw new OperationError('github');
     }
 
-    const id = c.id === undefined || c.id === null ? 0 : integer(c.id, 'check.id');
-    const orderInstant = startedInstant ?? -1;
-    const key = `${appId}:${name}`;
+    const id = c.id === undefined || c.id === null ? null : integer(c.id, 'check.id');
+    const key = `${appId}:${suiteId}:${name}`;
     const prev = byCheckKey.get(key);
-    if (!prev || orderInstant > prev.startedInstant || (orderInstant === prev.startedInstant && id >= prev.id)) {
-      byCheckKey.set(key, { name, state, appId, startedInstant: orderInstant, id });
+    if (!prev) {
+      byCheckKey.set(key, { name, state, appId, startedInstant, id, conflicted: false });
+      continue;
+    }
+    // 同組只要任一筆缺 started_at 就無法排序；若同時間同 id（或 id 存在性不一致）且結果衝突也必須 fail closed 為 UNKNOWN。
+    if (startedInstant === null || prev.startedInstant === null) {
+      byCheckKey.set(key, { name, state: 'UNKNOWN', appId, startedInstant: null, id: prev.id ?? id, conflicted: true });
+      continue;
+    }
+    if (startedInstant > prev.startedInstant) {
+      byCheckKey.set(key, { name, state, appId, startedInstant, id, conflicted: false });
+    } else if (startedInstant === prev.startedInstant) {
+      if ((id === null) !== (prev.id === null) && state !== prev.state) {
+        byCheckKey.set(key, { name, state: 'UNKNOWN', appId, startedInstant, id: prev.id ?? id, conflicted: true });
+      } else if (id !== null && prev.id !== null) {
+        if (id > prev.id) {
+          byCheckKey.set(key, { name, state, appId, startedInstant, id, conflicted: false });
+        } else if (id === prev.id && state !== prev.state) {
+          byCheckKey.set(key, { name, state: 'UNKNOWN', appId, startedInstant, id, conflicted: true });
+        }
+      } else if (state !== prev.state) {
+        byCheckKey.set(key, { name, state: 'UNKNOWN', appId, startedInstant, id: null, conflicted: true });
+      }
     }
   }
-  return [...byCheckKey.values()].map(({ name, state, appId }) => ({ name, state, appId }));
+  return [...byCheckKey.values()].map(({ name, state, appId, conflicted }) => ({
+    name,
+    state: conflicted ? 'UNKNOWN' : state,
+    appId,
+  }));
 }
 
 function collectSnapshotInternal(
@@ -291,20 +326,61 @@ function collectSnapshotInternal(
   const firstCrossRepo = boolean(first.isCrossRepository, 'isCrossRepository');
   const endpoint = `repos/${repository(repo)}`;
   const asOfInstant = options.asOfInstant;
-  const reviews = restPages(run, `${endpoint}/pulls/${number}/reviews?per_page=100`)
+  const rawReviews = restPages(run, `${endpoint}/pulls/${number}/reviews?per_page=100`)
     .filter((r) => {
       if (r.state === 'PENDING') return false;
       if (asOfInstant === undefined) return true;
       const submittedInstant = parseOptionalGitHubInstant(r.submitted_at);
       if (submittedInstant === null) throw new OperationError('github');
       return submittedInstant <= asOfInstant;
-    })
-    // GitHub REST 在 force-push 回收舊 commit 後會回傳 commit_id: null（包含 APPROVED 與 CHANGES_REQUESTED）。
-    // 不可丟棄該紀錄（否則會靜默解除 CHANGES_REQUESTED 或 DISMISSED），改以 Git 空 OID 佔位：
-    // 既維持 Schema v1 的 40 位 hex 型別契約，又確保無法匹配 head（fail closed）並保留狀態機阻擋力。
-    // 僅接受明確 null；空字串、undefined 或畸形 SHA 仍交由 parseSnapshot 拒絕。
-    .map((r) => ({ login: object(r.user, 'review.user').login, state: r.state,
-      commit: r.commit_id === null ? UNKNOWN_COMMIT_SHA : r.commit_id, body: r.body ?? '', at: r.submitted_at }));
+    });
+  let commentCounts: Map<number, number> | null = null;
+  if (policy !== null && policy.review.kind === 'gemini') {
+    // 僅在 gemini 模式抓行內審查留言並依 pull_request_review_id 計數，確保必須 0 則行內意見才算通過。
+    commentCounts = new Map<number, number>();
+    for (const c of restPages(run, `${endpoint}/pulls/${number}/comments?per_page=100`)) {
+      if (asOfInstant !== undefined) {
+        const commentCreated = parseOptionalGitHubInstant(c.created_at);
+        if (commentCreated === null) throw new OperationError('github');
+        if (commentCreated > asOfInstant) continue;
+      }
+      const reviewId = c.pull_request_review_id;
+      if (typeof reviewId === 'number' && Number.isSafeInteger(reviewId) && reviewId >= 1) {
+        commentCounts.set(reviewId, (commentCounts.get(reviewId) ?? 0) + 1);
+      } else {
+        const commentUser = isPlainObject(c.user) ? c.user.login : undefined;
+        if (typeof commentUser !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9-]*(?:\[[bB][oO][tT]\])?$/.test(commentUser)) {
+          throw new OperationError('github');
+        }
+        if (policy.review.logins.includes(commentUser.toLowerCase())) {
+          throw new OperationError('github');
+        }
+      }
+    }
+  }
+  const reviews = rawReviews.map((r) => {
+    const login = object(r.user, 'review.user').login;
+    const baseReview = {
+      login,
+      state: r.state,
+      // GitHub REST 在 force-push 回收舊 commit 後會回傳 commit_id: null（包含 APPROVED 與 CHANGES_REQUESTED）。
+      // 不可丟棄該紀錄（否則會靜默解除 CHANGES_REQUESTED 或 DISMISSED），改以 Git 空 OID 佔位：
+      // 既維持 Schema v1 的 40 位 hex 型別契約，又確保無法匹配 head（fail closed）並保留狀態機阻擋力。
+      // 僅接受明確 null；空字串、undefined 或畸形 SHA 仍交由 parseSnapshot 拒絕。
+      commit: r.commit_id === null ? UNKNOWN_COMMIT_SHA : r.commit_id,
+      body: r.body ?? '',
+      at: r.submitted_at,
+    };
+    if (policy !== null && policy.review.kind === 'gemini') {
+      if (typeof r.id === 'number' && Number.isSafeInteger(r.id) && r.id >= 1) {
+        return { ...baseReview, inlineCommentCount: commentCounts!.get(r.id) ?? 0 };
+      }
+      if (typeof login === 'string' && policy.review.logins.includes(login.toLowerCase())) {
+        throw new OperationError('github');
+      }
+    }
+    return baseReview;
+  });
   if (policy !== null && policy.review.kind === 'codex') {
     const resolved = new Map<string, string>();
     for (const comment of restPages(run, `${endpoint}/issues/${number}/comments?per_page=100`)) {
@@ -320,6 +396,20 @@ function collectSnapshotInternal(
       if (asOfInstant !== undefined) {
         if (createdInstant === null) throw new OperationError('github');
         if (createdInstant > asOfInstant) continue;
+        // 合併前建立但於 mergedAt 之後被編輯過的留言，無法區分合併當下內容與事後補寫，必須在歷史審計中 fail closed。
+        const editedAfterCutoff = updatedInstant !== null && updatedInstant > asOfInstant;
+        if (editedAfterCutoff) {
+          if (isCodexSummary(comment.body)) {
+            reviews.push({
+              login,
+              state: 'COMMENTED',
+              commit: head,
+              body: '<!-- codex-pull-request-review-summary -->\nunverifiable-post-merge-edit',
+              at: new Date(createdInstant).toISOString(),
+            });
+          }
+          continue;
+        }
       }
       if (isCodexSummary(comment.body)) {
         const refInstant = updatedInstant ?? createdInstant;
@@ -349,6 +439,47 @@ function collectSnapshotInternal(
       // 縮寫必須由 GitHub 解析成唯一完整 SHA，不能靠字首碰巧相同就放行。
       if (!resolved.has(short)) resolved.set(short, sha(object(run([`${endpoint}/commits/${short}`]), 'commit').sha, 'commit.sha'));
       if (resolved.get(short) === head) reviews.push({ login, state: 'COMMENTED', commit: head, body: comment.body, at: comment.created_at });
+    }
+  } else if (policy !== null && policy.review.kind === 'gemini') {
+    // Gemini 配額耗盡或失敗通知可能發在 PR issue comments；須採計成最新失效紀錄以覆寫先前乾淨審查（fail closed）。
+    for (const comment of restPages(run, `${endpoint}/issues/${number}/comments?per_page=100`)) {
+      const login = object(comment.user, 'comment.user').login;
+      if (
+        typeof login !== 'string'
+        || !/^[a-zA-Z0-9][a-zA-Z0-9-]*(?:\[[bB][oO][tT]\])?$/.test(login)
+        || !policy.review.logins.includes(login.toLowerCase())
+        || typeof comment.body !== 'string'
+      ) continue;
+      const updatedInstant = parseOptionalGitHubInstant(comment.updated_at);
+      const createdInstant = parseOptionalGitHubInstant(comment.created_at);
+      if (asOfInstant !== undefined) {
+        if (createdInstant === null) throw new OperationError('github');
+        if (createdInstant > asOfInstant) continue;
+        // 合併前建立但於 mergedAt 之後被編輯過的信任 Gemini bot 留言，無法還原合併當下內容與編輯順序，
+        // 不可回溯成 created_at（否則會被較新的乾淨審查蓋過）；必須壓在 asOfInstant 並 fail closed。
+        if (updatedInstant !== null && updatedInstant > asOfInstant) {
+          reviews.push({
+            login,
+            state: 'COMMENTED',
+            commit: head,
+            body: 'unable to complete code review (unverifiable post-merge edit)',
+            at: new Date(asOfInstant).toISOString(),
+            inlineCommentCount: 0,
+          });
+          continue;
+        }
+      }
+      if (!isGeminiFailure(comment.body)) continue;
+      const refInstant = updatedInstant ?? createdInstant;
+      if (refInstant === null) throw new OperationError('github');
+      reviews.push({
+        login,
+        state: 'COMMENTED',
+        commit: head,
+        body: comment.body,
+        at: new Date(refInstant).toISOString(),
+        inlineCommentCount: 0,
+      });
     }
   }
   const threadSelection = asOfInstant !== undefined ? 'id isResolved path comments(first:1){ nodes{ createdAt } }' : 'id isResolved path';

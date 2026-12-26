@@ -11,18 +11,18 @@ description: Use Antigravity multi-model subagents or workflow orchestration to 
 
 # AGY Multi-Model PR Review Loop (Project-Agnostic)
 
-Read the target repository's `AGENTS.md` and `reviewlatch.json` (or `.reviewlatch.json`) first to learn its `baseBranches`, `releaseBranches`, `requiredChecks`, `review.kind` (`approval` or `codex`), and `mergeMethod`.
+Read the target repository's `AGENTS.md` and `reviewlatch.json` (or `.reviewlatch.json`) first to learn its `baseBranches`, `releaseBranches`, `requiredChecks`, `review.kind` (`approval`, `codex`, or `gemini`), and `mergeMethod`.
 This skill runs an end-to-end **Implement -> Independent Review -> Auto-Fix -> Re-Review -> Safe Merge** loop backed by the shared `reviewlatch` CLI (`review-post`, `threads`, `status`, `merge`).
 
 ## Hard Guardrails
 
 1. **Follow project rules & branch model**: Never hardcode `staging` or `main`. Use the project's `reviewlatch.json` `baseBranches` (typically `main` or `staging`) and `AGENTS.md` branch/worktree rules. Never edit directly in a dirty shared primary checkout; use an isolated branch or worktree.
 2. **Clean-context independent review**: Every review round MUST spawn a brand-new read-only subagent (`TypeName: "research"`, `Model: "pro"` or stronger when appropriate) with **zero implementation chat history**.
-3. **Keep `review-post` free of `@codex` mentions**: Post AGY review summaries and blocking inline threads with `reviewlatch` (`review-post --input <payload.json> --repo <OWNER/REPO> --execute --json`, or the repo's `bun run agy:review-post` wrapper). Never include `@codex` inside AGY review payloads or thread replies.
+3. **Keep `review-post` and thread replies free of `@codex` mentions and `/gemini` commands**: Post AGY review summaries and blocking inline threads with `reviewlatch` (`review-post --input <payload.json> --repo <OWNER/REPO> --execute --json`, or the repo's `bun run agy:review-post` wrapper). Never include `@codex` mentions or `/gemini` bot slash commands (e.g., `/gemini review`, `/gemini summary`, `/gemini help`, or standalone `/gemini`) inside AGY review payloads or thread replies.
 4. **Blocking definition & 3-round stop-loss**: Only `P0`, `P1`, or `impactClass: true` findings open inline review threads and trigger auto-fix. Non-impact `P2`/`P3` items stay in the summary (or are resolved with `accepted-tradeoff: <reason>` if already threaded) and must not trigger endless loops. Hard cap: **3 rounds max**.
 5. **Two-failure escalation & no blind fixes**: From Round 2 onward, escalate the fixer model. If a finding is disputed, write the evidence reply to a UTF-8 temp/scratch file first (e.g., via `write_file`) and post with `threads <N> --repo <OWNER/REPO> --reply-ids ... --body-file <reply-file> --execute` (avoiding inline `--reply` strings) and stop for owner decision.
 6. **Strict thread closure order**: Always resolve review threads **before** posting REST replies (built into `reviewlatch threads --resolve ... --body-file <reply-file> --execute`), so GitHub thread gates see the resolved state. Using file-backed `--body-file` avoids inline natural language in shell commands (`--reply` remains available for manual CLI use).
-7. **Merge only after green gates & explicit authorization**: Wait asynchronously (`schedule`, never shell `sleep`) until CI checks, trusted review evidence (including external bot review if `review.kind === "codex"`), and unresolved threads (`0`) are all green. Merge **only** via `reviewlatch merge <N> --repo <OWNER/REPO> --config <config> --execute --expect-head <40-char SHA>` (or the repo's `bun run pr:merge` wrapper), never `--auto` or raw `gh pr merge` without head lock. Pass `--release` only when targeting a configured `releaseBranches` branch with explicit owner authorization.
+7. **Merge only after green gates & explicit authorization**: Wait asynchronously (`schedule`, never shell `sleep`) until CI checks, trusted review evidence (including external bot review when `review.kind === "codex"` or `review.kind === "gemini"`), and unresolved threads (`0`) are all green. When using `gemini-code-assist[bot]` (`review.kind === "gemini"`), acceptance is strictly fail-closed: the bot must post a `## Code Review` on the exact current `HEAD` with **0 inline review comments** (`inlineCommentCount === 0`) and `0` unresolved threads (and no quota/failure message). Posting `/gemini review` on GitHub is **strictly opt-in** (never trigger it unless explicitly authorized by the user or `trigger_gemini_review: True`). Merge **only** via `reviewlatch merge <N> --repo <OWNER/REPO> --config <config> --execute --expect-head <40-char SHA>` (or the repo's `bun run pr:merge` wrapper), never `--auto` or raw `gh pr merge` without head lock. Pass `--release` only when targeting a configured `releaseBranches` branch with explicit owner authorization.
 8. **Conditional context-handoff auto-continue (`compaction-guard` + `reviewlatch handoff-plan`)**:
    <!-- 採用條件式整合而非硬性依賴：未裝外掛或未開 auto_continue 時維持安全預設；先以 reviewlatch handoff-plan 從 GitHub 收據機械算出五段式草稿與 relayMode（遇 3 輪停損或人工授權邊界必退回 idle），再寫檔傳路徑給 handoff_session.py，避免自然語言塞進 shell heredoc 而誤觸 Host 安全掃描器。 -->
    - When `compaction-guard` is installed and fires a persistent context alert (`CONTEXT_WATERMARK`, `CONTEXT_CLIFF`, `CHECKPOINTS_HIGH`) while PR review/fix steps remain active, check `~/.antigravity-anchors/policy.json` (`auto_continue`) and generate the receipt-backed 5-section handoff draft + prompt files mechanically via `reviewlatch handoff-plan`:
@@ -69,8 +69,12 @@ This skill runs an end-to-end **Implement -> Independent Review -> Auto-Fix -> R
    - Have it write JSON matching `ReviewRoundPayload` (`src/review-loop.ts` schema) into an isolated temp directory (`TMPD=$(mktemp -d -t agy-review-loop.XXXXXX)`), post via `review-post --input "$TMPD/r<round>.json" --repo <OWNER/REPO> --execute --json`, and remove `$TMPD/r<round>.json` and `$TMPD` afterward.
    - **Stop loop if**: `blockingCount === 0` (`clean`), `round >= 3` (`stop_loss`), or `failedThreads.length > 0`.
    - **Auto-Fix**: Fix verified blocking findings locally, run checks, push once per round, write the reply body (e.g., `Fixed in <short-sha>: ...`) to a temp/scratch file via `write_file`, and resolve+reply to verified threads using `reviewlatch threads <N> --repo <OWNER/REPO> --resolve <IDs> --body-file <reply-file> --execute` (matching Route B's `workflows/agy-pr-review-loop.py`).
-3. **Wait for Gates & Safe Merge**:
-   - Verify any external bot threads (if `review.kind === "codex"`) are also resolved (`0` unresolved threads total).
+3. **External Bot Verification & Safe Merge**:
+   - **If `review.kind === "codex"`**: Verify all external bot threads are resolved (`0` unresolved threads total) and the bot's review/summary covers current `HEAD`.
+   - **If `review.kind === "gemini"` (or user-authorized `gemini-code-assist[bot]` loop)**:
+     - Inspect `gemini-code-assist[bot]` reviews on current `HEAD` and inline comments (`pulls/<N>/comments`). Treat `security-critical`, `critical`, `high`, or impact-class `medium` findings as blocking.
+     - Fix verified blockers locally, run repo checks, commit & push once, write the reply (`Fixed in <short-sha>: ...`, free of `@codex` and `/gemini` commands) via `write_file`, and resolve+reply using `reviewlatch threads <N> --repo <OWNER/REPO> --resolve <IDs> --body-file <reply-file> --execute`.
+     - Only when explicitly authorized by the user, post `/gemini review` on PR `#<N>` and wait asynchronously via `schedule` (never shell `sleep`), repeating up to `max_rounds` (3) until `gemini-code-assist[bot]` posts a `## Code Review` on current `HEAD` with **0 inline review comments** and `0` unresolved threads (or hits the 3-round stop-loss).
    - Wait asynchronously via `schedule` until `reviewlatch status <N> --repo <OWNER/REPO> --config <config> --json` (and `gh pr checks <N>`) report ready / all required checks green.
    - If the repository policy & user instructions authorize merging, run `reviewlatch merge <N> --repo <OWNER/REPO> --config <config> --execute --expect-head <HEAD_SHA>` (or `bun run pr:merge`). Otherwise stop cleanly at the green PR and report the URL.
 
@@ -98,7 +102,9 @@ run_workflow(
         "max_tokens": 600000,
         "max_seconds": 1800,
         "skip_implement": True,
+        "trigger_gemini_review": False,  # set True only when user authorizes triggering /gemini review on GitHub
         "cross_vendor_review": False,  # set True when user authorizes continuing fixes on a BLOCKED_GATE PR
+        "authorize_new_cycle": False,  # set True ONLY when user explicitly authorizes a new bounded cycle after stop_loss
         "fixer_vendor": "gemini",
         "cross_vendor_order": ["codex", "claude", "gemini", "alternate", "self"],
     },

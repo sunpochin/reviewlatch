@@ -269,24 +269,56 @@ export function codexReviewedCommit(body: string): string | null {
   return reviewedCommit(body);
 }
 
+// 錨定 Gemini Code Assist 失敗／配額耗盡訊息，避免把 PR 摘要中正常的 "quota" 或 "Security Review did not run" 註記誤判為失敗。
+const GEMINI_FAILURE_PATTERN =
+  /(?:daily|review|api)\s+(?:quota|rate\s+limit)\s+(?:has\s+been\s+)?(?:exceeded|reached)|you have reached your (?:daily )?(?:quota|limit)|unable to (?:complete|perform|generate) (?:the |this )?(?:code )?review|could not (?:complete|perform|generate) (?:the |this )?(?:code )?review|failed to (?:complete|perform|generate) (?:the |this )?(?:code )?review|code review (?:was )?(?:skipped|aborted|cancelled|canceled|incomplete)|an error occurred while (?:generating|performing) (?:the |this )?(?:code )?review/i;
+
+export function isGeminiReview(body: string): boolean {
+  if (typeof body !== 'string') return false;
+  const normalized = stripInvisible(body).replace(/\r\n/g, '\n').trimStart();
+  return /^## Code Review(?:\n|$)/.test(normalized);
+}
+
+// 檢查 Gemini 留言是否包含配額耗盡或審查失敗訊息；不論是否帶有 ## Code Review 標題皆須納入訊號以作廢舊證據。
+export function isGeminiFailure(body: string): boolean {
+  if (typeof body !== 'string') return false;
+  return GEMINI_FAILURE_PATTERN.test(stripInvisible(body));
+}
+
+// 嚴格 fail closed：Gemini 審查必須是當前 HEAD 上帶有 0 則行內留言的 ## Code Review，且不含配額／失敗訊息；未記錄 inlineCommentCount 一律視為未驗證。
+export function isCleanGeminiReview(review: Review): boolean {
+  if (review.state !== 'COMMENTED' && review.state !== 'APPROVED') return false;
+  if (!isGeminiReview(review.body)) return false;
+  if (isGeminiFailure(review.body)) return false;
+  return review.inlineCommentCount === 0;
+}
+
 export function reviewTimeInstant(value: string): number {
   const parsed = parseIsoInstant(value, { allowSubMsNonZero: true });
   return parsed === null ? Number.NaN : parsed;
 }
-export function reviewTiePriority(state: string, isInvalidCodex: boolean): number {
-  // 同時刻衝突必須 fail closed：CHANGES_REQUESTED > DISMISSED > 無效 Codex 摘要 > APPROVED。
+export function reviewTiePriority(state: string, isInvalidBotReview: boolean): number {
+  // 同時刻衝突必須 fail closed：CHANGES_REQUESTED > DISMISSED > 無效 Bot 摘要／含行內意見審查 > APPROVED。
   if (state === 'CHANGES_REQUESTED') return 4;
   if (state === 'DISMISSED') return 3;
-  if (isInvalidCodex) return 2;
+  if (isInvalidBotReview) return 2;
   if (state === 'APPROVED') return 1;
   return 0;
 }
 
-export function currentReviewers(snapshot: Snapshot, policy: Policy): string[] {
+export type LatestTrustedReview = {
+  review: Review;
+  instant: number;
+  priority: number;
+  isInvalidCodex: boolean;
+  isInvalidGemini: boolean;
+};
+
+// 由 gate.ts 與 history.ts 共用同一份信任審查排序與過濾邏輯，避免線上門閂與歷史審計對新舊訊號判定漂移。
+export function latestTrustedReviews(snapshot: Snapshot, policy: Policy): Map<string, LatestTrustedReview> {
   const trusted = new Set(policy.review.logins);
   const authorNorm = hasInvisibleChars(snapshot.author) ? null : snapshot.author.trim().toLowerCase();
-  const baseChangeInstant = snapshot.lastBaseChange ? reviewTimeInstant(snapshot.lastBaseChange) : null;
-  const latest = new Map<string, { review: Review; instant: number; priority: number }>();
+  const latest = new Map<string, LatestTrustedReview>();
   for (const r of snapshot.reviews) {
     // 非 ASCII 帳號（如 Kelvin 符號）不可折疊成 ASCII 政策帳號。
     if (!ASCII_LOGIN_RE.test(r.login)) continue;
@@ -296,20 +328,37 @@ export function currentReviewers(snapshot: Snapshot, policy: Policy): string[] {
     if (!Number.isFinite(instant)) continue;
     const isCodexSum = policy.review.kind === 'codex' && isCodexSummary(r.body);
     const isInvalidCodex = isCodexSum && !completedCodexSummary(r.body);
-    // 一般 COMMENTED 不撤銷人工 approval；但在 codex 模式下，未完成／異常的 Codex v1 摘要必須覆寫舊的乾淨摘要。
-    if (r.state === 'COMMENTED' && (policy.review.kind !== 'codex' || (!isInvalidCodex && !codexReviewedCommit(r.body)))) continue;
+    const isGeminiSignal =
+      policy.review.kind === 'gemini' &&
+      (isGeminiReview(r.body) ||
+        isGeminiFailure(r.body) ||
+        (typeof r.inlineCommentCount === 'number' && r.inlineCommentCount > 0));
+    const isInvalidGemini = isGeminiSignal && !isCleanGeminiReview(r);
+    // 一般 COMMENTED 不撤銷人工 approval；在 codex／gemini 模式下，未攜帶對應 bot 審查訊號的單純回覆留言不覆寫既有審查紀錄，但無效／含行內意見／無標題的失敗或配額錯誤 bot 審查必須覆寫。
+    if (
+      r.state === 'COMMENTED' &&
+      (policy.review.kind === 'approval' ||
+        (policy.review.kind === 'codex' && !isInvalidCodex && !codexReviewedCommit(r.body)) ||
+        (policy.review.kind === 'gemini' && !isGeminiSignal))
+    ) continue;
     if (!['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED', 'COMMENTED'].includes(r.state)) continue;
-    const priority = reviewTiePriority(r.state, isInvalidCodex);
+    const priority = reviewTiePriority(r.state, isInvalidCodex || isInvalidGemini);
     const prev = latest.get(login);
     if (!prev || instant > prev.instant || (instant === prev.instant && priority >= prev.priority)) {
-      latest.set(login, { review: r, instant, priority });
+      latest.set(login, { review: r, instant, priority, isInvalidCodex, isInvalidGemini });
     }
   }
-  return [...latest.entries()].filter(([, entry]) => {
+  return latest;
+}
+
+export function currentReviewers(snapshot: Snapshot, policy: Policy): string[] {
+  const baseChangeInstant = snapshot.lastBaseChange ? reviewTimeInstant(snapshot.lastBaseChange) : null;
+  return [...latestTrustedReviews(snapshot, policy).entries()].filter(([, entry]) => {
     const r = entry.review;
     if (r.commit !== snapshot.head) return false;
     if (baseChangeInstant !== null && (!Number.isFinite(baseChangeInstant) || entry.instant <= baseChangeInstant)) return false;
     if (policy.review.kind === 'approval') return r.state === 'APPROVED';
+    if (policy.review.kind === 'gemini') return isCleanGeminiReview(r);
     const stated = codexReviewedCommit(r.body);
     return ['APPROVED', 'COMMENTED'].includes(r.state) && Boolean(stated && snapshot.head.startsWith(stated));
   }).map(([login]) => login).sort();

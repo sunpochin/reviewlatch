@@ -1,21 +1,49 @@
-<!-- 檔案用途：繁中專案入口；所在層：根目錄；主要關聯：README.md、docs/agent-workflow.md。 -->
+<!-- 檔案用途：繁中專案入口；所在層：根目錄；主要關聯：README.md、CONTRIBUTING.md、docs/agent-workflow.md。 -->
 # ReviewLatch 審查閂
 
-**讓 AI 寫完的 PR，只在目前這一版確實審過後才合併。**
+**跨模型 AI Coding 工作流的最後一哩安全栓 —— 加上 30 秒歷史照妖鏡，只讓確實審過目前版本的 PR 合併。**
 
-[English](README.md) · [設定說明](docs/configuration.md) · [AI 工作流程](docs/agent-workflow.md) · [安全邊界](docs/security.md)
+[English](README.md) · [參與貢獻](CONTRIBUTING.md) · [設定說明](docs/configuration.md) · [AI 工作流程](docs/agent-workflow.md) · [安全邊界](docs/security.md) · [紅藍對抗報告](docs/adversarial-benchmark.md)
+
+## 30 秒唯讀健檢：掃描自己專案的已合併 PR
+
+登入 [GitHub CLI](https://cli.github.com/) 後，不修改任何 GitHub 資料，直接檢查最近 20 筆已合併 PR 是否曾發生「審後偷推、未解討論、缺少 CI 或未釘選 App 來源」：
+
+<p align="center">
+  <img src="assets/audit-history-demo.gif" alt="ReviewLatch audit-history 30 秒唯讀終端機示範" width="100%" />
+</p>
+
+```sh
+# 從本機 clone 直接執行（需 Bun >=1.4.2）：
+bun src/cli.ts audit-history --repo OWNER/REPO --limit 20 --locale zh
+
+# 套用信任的 reviewlatch.json 政策掃描（適合含有條件式選用工作流的專案）：
+bun src/cli.ts audit-history --repo OWNER/REPO --config /trusted/reviewlatch.json --limit 20 --json
+
+# 或待發佈 npm 後透過 Node.js >=18 零安裝執行：
+# npx reviewlatch audit-history --repo OWNER/REPO --limit 20 --locale zh
+```
+
+無設定檔的基線模式會把所有非 `SUCCESS`（含 `SKIPPED`／`NEUTRAL`／`PENDING`）檢查視為缺口；經典 Commit Status（無 GitHub App ID）則會彙報為 `unpinned-checks` 來源警示。
+
+## 定位對照：ReviewLatch 解決什麼盲區？
+
+ReviewLatch **不是**要取代 GitHub Branch Protection，也不是另一個 AI Reviewer；它是鎖住跨模型 AI 開發最後一哩路的**確定性門閂**：
+
+| 類別 | 代表工具 | 解決什麼 | 沒有 ReviewLatch 時的盲區 |
+| --- | --- | --- | --- |
+| **大廠 AI Reviewer** | Gemini Code Assist、OpenAI Codex、Claude Code Review、CodeRabbit | 機率型程式碼審查與建議 | AI 剛審完，Agent 又偷推一個 commit，CI 轉綠就直接合併。 |
+| **GitHub 原生防護** | Branch Protection / Rulesets | 伺服器端保護分支規則 | 無法回溯掃描已合併 PR 歷史；機器人 `COMMENTED` 摘要（`**Reviewed commit:**`）鎖不住當前 `HEAD`；缺少合併前本地雙重讀取 TOCTOU 鎖。 |
+| **企業級 Merge Queue** | Palantir Policy-Bot、Mergify、Aviator、Graphite | 複雜組織審批矩陣與排隊合併 | 重型 SaaS 或需自架並授與寫入權限，對每天用 Claude/Codex/Gemini 的個人與小團隊過於沉重。 |
+| **ReviewLatch** | `reviewlatch`（零依賴 CLI + Action） | 跨模型確定性門閂 + 30 秒歷史健檢 | 本機或 CI 透過 `gh` 執行，嚴格驗證 `HEAD == 已審版本`（支援 `approval`、`codex` 與零行內意見 `gemini` 模式）、未解討論、釘選 App ID 與 `--expect-head` 雙讀鎖。 |
 
 <p align="center">
   <img src="assets/hero-latch-flow.svg" alt="ReviewLatch 交付門閂架構與風險對照圖" width="100%" />
 </p>
 
-ReviewLatch 把實際專案累積的 AI 交付流程抽成小工具：確認審查對應目前版本、列出未結案意見、檢查 CI、審計已合併歷史風險，最後才有意識地合併。沒有帶出原產品程式、使用者資料或部署設定。
+## 30 秒離線試跑
 
-名字來自 **Review + Latch（門閂）**：AI 可以幫你做事，但交付前還需要把關。
-
-## 先跑看看
-
-安裝 Bun 1.4.2 以上版本，以下示範不需要 GitHub 登入，也不用安裝相依套件：
+不需 GitHub 登入、不需安裝任何相依套件：
 
 ```sh
 git clone https://github.com/sunpochin/reviewlatch.git
@@ -26,40 +54,34 @@ bun run demo:audit -- --locale zh
 bun run test
 ```
 
-第一份是假資料的可合併範例；第二份故意使用舊版審查、第三份為離線歷史審計範例，兩者都會被擋下。結束碼 `0` 表示符合本次檢查、`1` 表示未符合、`2` 表示輸入或 API 出錯。文字輸出支援英文、繁中、印尼文；自動化可用 `--json`。
+第一份為可合併範例（exit `0`）；第二份為過期審查、第三份為離線歷史審計範例（皆為 exit `1`）；輸入或 API 錯誤回傳 `2`。支援 `--locale en` / `zh` / `id` 三語與 `--json`。
 
-## 30 秒唯讀健檢：掃描自己專案的已合併 PR
+## 貼進 `CLAUDE.md` / `AGENTS.md` / `.cursorrules`
 
-登入 GitHub CLI 後，即可在不做任何寫入的前提下，檢查最近已合併的 PR 是否曾出現「審後偷推、未解討論、缺少 CI 或未釘選檢查來源」。無設定檔的基線模式會把所有非 `SUCCESS`（含 `SKIPPED`／`NEUTRAL`／`PENDING`）檢查視為缺口；若專案有選用性條件工作流，建議加上 `--config` 限定必要檢查：
-
-```sh
-bun src/cli.ts audit-history --repo OWNER/REPO --limit 20 --locale zh
-bun src/cli.ts audit-history --repo OWNER/REPO --config /trusted/reviewlatch.json --limit 20 --json
+```markdown
+合併任何 PR 前必須執行：
+1. `reviewlatch status <PR> --repo OWNER/REPO --config /trusted/reviewlatch.json --json`
+2. 若 `decision.ready !== true` 或 `snapshot.threads` 仍有 `resolved === false` 的未結案討論，立即停止（僅在目標為發布分支且已獲明確授權時加 `--release`）。
+3. 僅在使用者明確授權合併後，執行：
+   `reviewlatch merge <PR> --repo OWNER/REPO --config /trusted/reviewlatch.json --execute --expect-head <完整40碼SHA>`
 ```
 
-## 第一版包含什麼
+## 經過 326 題紅藍對抗與良性對照淬鍊
 
-- 可設定的目標分支、必要 CI、可信任審查者與發布分支。
-- 人工 approval 或帶有 commit 聲明的 Codex 審查證據。
-- PR 狀態摘要與未結案討論清單。
-- 預設唯讀的合併預檢；真的合併必須指定完整 head SHA，送出前再查一次。
-- GitHub Actions adapter，以及可放進各種 AI 工具的工作流程。
-- 跨專案獨立審查張貼（`review-post`）與審查討論顯式結案／回覆（`threads --resolve / --reply`），寫入預設 dry-run，須明確加 `--execute` 才送出，並附選用之通用 [Antigravity 外掛](integrations/antigravity-plugin/README.md)。
-- 職責邊界清晰：對話中段的上下文監控與交接交給 [`antigravity-compaction-guard`](https://github.com/Riho-He/antigravity-compaction-guard) 等專職工具，PR 交付最後一哩路交給 ReviewLatch；內建的唯讀 `handoff-plan` 可從 GitHub `agy-review-state:v1` 收據算出五段式交接草稿與安全 `idle`/`continue` 判定，兩者鬆散協作、各司其職。
+## 經過 326 題紅藍對抗與良性對照淬鍊
 
-`status` 是完整合併預檢，`gate` 只檢查審查與討論，避免 CI 等待自己的死結。`gate --publish` 才會寫入 GitHub status。工具不會主動叫 bot 重審、不會自動關閉討論，也不會自行決定發布。
+ReviewLatch 經歷 4 輪自動化紅藍對抗演進測試（詳見 [紅藍對抗報告](docs/adversarial-benchmark.md)）：從第 1 輪 44.2%（31 類繞過手法、249 題）與第 2 輪 36.0%（306 題，含零寬字元／Kelvin 符號登入偽造、TOCTOU 合併競態、Markdown code-span 假標記與嚴重度洗白），一路修補至 **326/326 全數通過（100.0% 召回率、0% 誤報）**。
 
 ## 接到自己的專案
-
-先安裝並登入 GitHub CLI，把 `examples/reviewlatch.json` 複製到可信任的位置，填入實際 reviewer、CI 名稱和分支。範例中的帳號是假的，不能直接拿來審正式 PR。
 
 ```sh
 bun src/cli.ts status 42 --repo OWNER/REPO --config /trusted/reviewlatch.json --locale zh
 bun src/cli.ts merge 42 --repo OWNER/REPO --config /trusted/reviewlatch.json --locale zh
+# 確認授權後才加 --execute --expect-head 完整40碼SHA（發布分支另須 --release）
 ```
 
-第二行仍然只檢查。確認使用者授權後，才加上 `--execute --expect-head 完整40碼SHA`；發布分支另須 `--release`。這個旗標只是宣告已獲授權，不能取代真人授權或 GitHub 權限。
+`gate` 只檢查審查與討論，避免 CI 等待自己死結；`review-post`、`threads --resolve / --reply` 預設皆為 dry-run；`handoff-plan` 可配合 [`antigravity-compaction-guard`](https://github.com/Riho-He/antigravity-compaction-guard) 在跨 session 長對話保留 `agy-review-state:v1` 輪次。本工具目前僅支援 `github.com`，屬輔助門閂而非存取控制邊界，且無法讓審查／討論／合併完全具原子性，請務必維持 GitHub Branch Protection 與 Rulesets 啟用；詳見 [安全邊界](docs/security.md) 與 [NOTICE.md](NOTICE.md)。
 
-目前只支援 github.com，還沒有發布到 npm。GitHub ruleset 與 branch protection 仍需保留：CLI 無法阻止別人繞過它，也無法把審查、討論、base 分支與合併鎖成同一筆原子操作。
+## 參與貢獻
 
-初版以合成資料測試，不會為了驗證工具而合併真實產品 PR。詳細限制見 [安全邊界](docs/security.md)，原始脈絡與致謝見 [NOTICE.md](NOTICE.md)。
+想幫忙新增 **CodeRabbit / Claude / Copilot** 審查摘要解析器、補充日／韓／西語系，或挑戰用合成測試擊穿純決策核心嗎？請見 [CONTRIBUTING.md](CONTRIBUTING.md)，全部測試在 1 秒內跑完且不需要任何外部憑證。

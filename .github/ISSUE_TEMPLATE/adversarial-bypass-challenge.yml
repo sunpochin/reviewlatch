@@ -1,0 +1,35 @@
+# 檔案用途：紅隊繞過挑戰 Issue 模板（僅限合成資料）；所在層：GitHub 模板；主要關聯：docs/adversarial-benchmark.md、tests/unit/adversarial-benchmark.test.ts。
+name: Adversarial Bypass Challenge
+description: Submit a synthetic bypass test case against ReviewLatch's pure decision core or parser guards.
+title: "[Challenge] Bypass: <short summary>"
+labels: ["security", "help wanted"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for stress-testing ReviewLatch! Please use **purely synthetic/fictitious data** (`example/project`, synthetic 40-char SHAs, mocked `gh` payloads). Never paste private tokens or proprietary repo snapshots.
+  - type: dropdown
+    id: target_layer
+    attributes:
+      label: Target Layer
+      options:
+        - Pure Decision Core (`src/gate.ts`, `src/history.ts`, `src/checks.ts`, `src/readiness.ts`)
+        - Review Loop / Markdown Spoofing (`src/review-loop.ts`)
+        - GitHub Adapter / Pagination / TOCTOU (`src/github.ts`, `src/delivery.ts`)
+        - CLI / Policy / Action (`src/cli.ts`, `src/policy.ts`, `action.yml`)
+    validations:
+      required: true
+  - type: textarea
+    id: expected_vs_actual
+    attributes:
+      label: Expected Fail-Closed Behavior vs. Actual Bypass
+      description: Explain how an attacker or buggy agent could slip a stale/unreviewed/broken PR past the gate.
+    validations:
+      required: true
+  - type: textarea
+    id: synthetic_repro
+    attributes:
+      label: Minimal Synthetic Reproduction (Bun test or JSON fixture)
+      render: typescript
+    validations:
+      required: true

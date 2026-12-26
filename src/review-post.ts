@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { OperationError, type Runner } from './github.ts';
-import { object, repository } from './model.ts';
+import { boolean, integer, object, repository, sha } from './model.ts';
 import {
   buildInlineThreadApiArgs,
   evaluateRoundDecision,
@@ -39,6 +39,10 @@ export function postReviewRound(
   options: { execute: boolean },
 ): ReviewPostResult {
   const fullRepo = repository(repoSlug);
+  const prNumber = integer(payload.prNumber, 'prNumber');
+  sha(payload.headSha, 'headSha');
+  // 嚴格檢查 literal boolean，防範 JSON 字串 "false" 誤觸寫入。
+  const execute = boolean(options.execute, 'execute');
   const [owner, name] = fullRepo.split('/') as [string, string];
   const decision = evaluateRoundDecision({
     round: payload.round,
@@ -51,11 +55,11 @@ export function postReviewRound(
   const blockingFindings = payload.findings.filter(isBlockingFinding);
   const nonBlockingFindingsCount = payload.findings.length - blockingFindings.length;
 
-  if (!options.execute) {
+  if (!execute) {
     return {
       dryRun: true,
       repository: fullRepo,
-      prNumber: payload.prNumber,
+      prNumber,
       headSha: payload.headSha,
       round: payload.round,
       decision,
@@ -74,13 +78,18 @@ export function postReviewRound(
     writeFileSync(summaryPath, summaryMarkdown, 'utf8');
     // 使用 GitHub issues/comments REST API，確保回傳標準 JSON 並相容 runGh 與測試替身。
     const summaryResp = object(
-      run([`repos/${owner}/${name}/issues/${payload.prNumber}/comments`, '--method', 'POST', '-F', `body=@${summaryPath}`]),
+      run([`repos/${owner}/${name}/issues/${prNumber}/comments`, '--method', 'POST', '-F', `body=@${summaryPath}`]),
       'issueComment',
     );
     const summaryUrl = typeof summaryResp.html_url === 'string' ? summaryResp.html_url : null;
 
     const postedThreads: ReviewPostResult['postedThreads'] = [];
     const failedThreads: ReviewPostResult['failedThreads'] = [];
+
+    const validThreadAck = (resp: Record<string, unknown>): boolean => {
+      if (resp.id !== undefined) return typeof resp.id === 'number' && Number.isSafeInteger(resp.id) && resp.id >= 1;
+      return typeof resp.html_url === 'string' && resp.html_url.startsWith('https://');
+    };
 
     for (const [index, finding] of blockingFindings.entries()) {
       const body = formatInlineThreadBody(finding, { round: payload.round, reviewerModel: payload.reviewerModel });
@@ -90,6 +99,7 @@ export function postReviewRound(
       let level: 'line' | 'file' = finding.line !== undefined ? 'line' : 'file';
       try {
         const resp = object(run(buildInlineThreadApiArgs({ owner, name }, payload, finding, bodyPath, false)), 'reviewComment');
+        if (!validThreadAck(resp)) throw new OperationError('github');
         postedThreads.push({
           path: finding.path,
           line: finding.line ?? null,
@@ -100,8 +110,17 @@ export function postReviewRound(
         // 僅在確認 GitHub 明確因 422 行號／hunk 驗證拒絕時，才降級為檔案層級 thread；逾時或不明失敗必須 fail closed 停在 failedThreads。
         if (finding.line !== undefined && lineError instanceof OperationError && lineError.invalidLine) {
           level = 'file';
+          // 降級成檔案層級時在內文保留原始 path、line 與 side，防止失去審查位置脈絡。
+          const fallbackBody = formatInlineThreadBody(finding, {
+            round: payload.round,
+            reviewerModel: payload.reviewerModel,
+            fileLevelFallback: true,
+          });
+          const fallbackPath = join(tempDir, `thread-${index}-file.md`);
+          writeFileSync(fallbackPath, fallbackBody, 'utf8');
           try {
-            const resp = object(run(buildInlineThreadApiArgs({ owner, name }, payload, finding, bodyPath, true)), 'reviewComment');
+            const resp = object(run(buildInlineThreadApiArgs({ owner, name }, payload, finding, fallbackPath, true)), 'reviewComment');
+            if (!validThreadAck(resp)) throw new OperationError('github');
             postedThreads.push({
               path: finding.path,
               line: null,
@@ -129,7 +148,7 @@ export function postReviewRound(
     return {
       dryRun: false,
       repository: fullRepo,
-      prNumber: payload.prNumber,
+      prNumber,
       headSha: payload.headSha,
       round: payload.round,
       decision,

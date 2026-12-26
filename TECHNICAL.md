@@ -6,7 +6,7 @@ Read only the area you are changing.
 | Area | Implementation | Documentation / tests |
 | --- | --- | --- |
 | Data validation | `src/model.ts`, `src/policy.ts` | [Configuration](docs/configuration.md), `tests/unit/gate.test.ts` |
-| Pure decision | `src/gate.ts`, `src/review-loop.ts` | [Security](docs/security.md), `tests/unit/gate.test.ts`, `tests/unit/review-loop.test.ts` |
+| Pure decision | `src/gate.ts`, `src/review-loop.ts` | [Security](docs/security.md), [Adversarial benchmark](docs/adversarial-benchmark.md), `tests/unit/gate.test.ts`, `tests/unit/review-loop.test.ts`, `tests/unit/adversarial-benchmark.test.ts` |
 | Composable library API | `src/readiness.ts`, `src/checks.ts`, `src/index.ts` | [Library integration](docs/library.md), `tests/unit/readiness.test.ts` |
 | GitHub collection | `src/github.ts` | [Security](docs/security.md), `tests/unit/github.test.ts` |
 | Mutations | `src/delivery.ts`, `src/review-post.ts`, `src/threads-write.ts` | [Security](docs/security.md), `tests/unit/delivery.test.ts`, `tests/unit/threads-write.test.ts` |

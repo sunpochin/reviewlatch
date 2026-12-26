@@ -28,9 +28,11 @@ export type ThreadMutationResult = {
 };
 
 export function validateReplyBody(body: string): string {
+  if (typeof body !== 'string') throw new InputError('reply');
   const trimmed = body.trim();
   if (!trimmed) throw new InputError('reply');
-  if (trimmed.length > 65_536) throw new InputError('reply');
+  // 同時檢查 UTF-16 長度與 UTF-8 位元組數，避免 CJK／emoji 超過 GitHub 65536 bytes 上限。
+  if (trimmed.length > 65_536 || Buffer.byteLength(trimmed, 'utf8') > 65_536) throw new InputError('reply');
   assertNoCodexMention(trimmed, 'reply');
   return trimmed;
 }
@@ -41,7 +43,12 @@ export function selectThreadTargets(
 ): { targets: DetailedThread[]; missing: string[] } {
   const uniqueIds = [...new Set(requestedIds.map((id) => id.trim()).filter(Boolean))];
   if (!uniqueIds.length) throw new InputError('threadIds');
-  const byId = new Map(threads.map((thread) => [thread.id, thread]));
+  const byId = new Map<string, DetailedThread>();
+  // 遠端回傳重複 thread ID 代表狀態衝突（例如一筆已結案、一筆未結案），不得以最後一筆覆寫。
+  for (const thread of threads) {
+    if (byId.has(thread.id)) throw new OperationError('github');
+    byId.set(thread.id, thread);
+  }
   const targets: DetailedThread[] = [];
   const missing: string[] = [];
   for (const id of uniqueIds) {
@@ -52,12 +59,14 @@ export function selectThreadTargets(
   return { targets, missing };
 }
 
-const DETAILED_THREADS_QUERY = `query($owner:String!,$name:String!,$number:Int!,$cursor:String){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:100,after:$cursor){pageInfo{hasNextPage endCursor} nodes{id isResolved isOutdated path line comments(first:1){nodes{databaseId}}}}}}}`;
+const DETAILED_THREADS_QUERY = `query($owner:String!,$name:String!,$number:Int!,$cursor:String){repository(owner:$owner,name:$name){nameWithOwner pullRequest(number:$number){number reviewThreads(first:100,after:$cursor){pageInfo{hasNextPage endCursor} nodes{id isResolved isOutdated path line comments(first:1){nodes{databaseId}}}}}}}`;
 
 export function fetchDetailedThreads(run: Runner, repoSlug: string, prNumber: number): DetailedThread[] {
-  const [owner, name] = repository(repoSlug).split('/') as [string, string];
+  const fullRepo = repository(repoSlug);
+  const [owner, name] = fullRepo.split('/') as [string, string];
   const number = integer(prNumber, 'number');
-  const seen = new Set<string>();
+  const seenCursors = new Set<string>();
+  const seenIds = new Set<string>();
   const threads: DetailedThread[] = [];
   let cursor: string | undefined;
 
@@ -65,35 +74,47 @@ export function fetchDetailedThreads(run: Runner, repoSlug: string, prNumber: nu
     const args = ['graphql', '-f', `query=${DETAILED_THREADS_QUERY}`, '-f', `owner=${owner}`, '-f', `name=${name}`, '-F', `number=${number}`];
     if (cursor) args.push('-f', `cursor=${cursor}`);
     const resp = object(run(args), 'graphql');
-    if (resp.errors) throw new OperationError('github');
+    if (Object.hasOwn(resp, 'errors') && resp.errors !== undefined) throw new OperationError('github');
     const data = object(resp.data, 'graphql.data');
-    const prRaw = object(data.repository, 'repository').pullRequest;
+    const repoObj = object(data.repository, 'repository');
+    if (
+      repoObj.nameWithOwner !== undefined
+      && (typeof repoObj.nameWithOwner !== 'string' || !/^[a-zA-Z0-9._/-]+$/.test(repoObj.nameWithOwner) || repoObj.nameWithOwner.toLowerCase() !== fullRepo.toLowerCase())
+    ) throw new OperationError('github');
+    const prRaw = repoObj.pullRequest;
     if (!prRaw || typeof prRaw !== 'object') throw new OperationError('github');
-    const conn = object(object(prRaw, 'pullRequest').reviewThreads, 'reviewThreads');
+    const prObj = object(prRaw, 'pullRequest');
+    if (prObj.number !== undefined && prObj.number !== number) throw new OperationError('github');
+    const conn = object(prObj.reviewThreads, 'reviewThreads');
     const nodes = array(conn.nodes, 'nodes');
     for (const rawNode of nodes) {
       const n = object(rawNode, 'thread');
+      const id = string(n.id, 'thread.id');
+      if (seenIds.has(id)) throw new OperationError('github');
+      seenIds.add(id);
       const comments = object(n.comments, 'comments');
       const commentNodes = array(comments.nodes, 'commentNodes');
       const firstComment = commentNodes[0] ? object(commentNodes[0], 'firstComment') : null;
+      // databaseId 必須為正整數 (>=1)，拒絕 0 或負數以免組出錯誤回覆端點。
+      const commentId = firstComment && firstComment.databaseId !== undefined && firstComment.databaseId !== null
+        ? integer(firstComment.databaseId, 'firstComment.databaseId')
+        : null;
       threads.push({
-        id: string(n.id, 'thread.id'),
+        id,
         isResolved: boolean(n.isResolved, 'thread.isResolved'),
         isOutdated: typeof n.isOutdated === 'boolean' ? n.isOutdated : false,
         path: string(n.path, 'thread.path'),
         line: typeof n.line === 'number' && Number.isSafeInteger(n.line) ? n.line : null,
-        firstCommentId: firstComment && typeof firstComment.databaseId === 'number' && Number.isSafeInteger(firstComment.databaseId)
-          ? firstComment.databaseId
-          : null,
+        firstCommentId: commentId,
       });
     }
     const info = object(conn.pageInfo, 'pageInfo');
     if (info.hasNextPage === false) return threads;
-    if (info.hasNextPage !== true || typeof info.endCursor !== 'string' || !info.endCursor || seen.has(info.endCursor)) {
+    if (info.hasNextPage !== true || typeof info.endCursor !== 'string' || !info.endCursor.trim() || seenCursors.has(info.endCursor)) {
       throw new OperationError('github');
     }
     cursor = info.endCursor;
-    seen.add(cursor);
+    seenCursors.add(cursor);
   }
   throw new OperationError('github');
 }
@@ -114,6 +135,8 @@ export function mutateReviewThreads(
   const fullRepo = repository(repoSlug);
   const [owner, name] = fullRepo.split('/') as [string, string];
   const number = integer(prNumber, 'number');
+  // 嚴格驗證 literal boolean，避免字串 "false" 誤啟用寫入。
+  const execute = boolean(options.execute, 'execute');
   const validatedReply = options.replyBody !== undefined ? validateReplyBody(options.replyBody) : undefined;
   if (options.replyIds.length > 0 && validatedReply === undefined) throw new InputError('reply');
 
@@ -137,7 +160,7 @@ export function mutateReviewThreads(
 
   const toResolve = resolveTargets.filter((t) => !t.isResolved);
 
-  if (!options.execute) {
+  if (!execute) {
     return {
       dryRun: true,
       repository: fullRepo,
@@ -155,7 +178,7 @@ export function mutateReviewThreads(
       run(['graphql', '-f', `query=${RESOLVE_MUTATION}`, '-f', `threadId=${thread.id}`]),
       'resolveThread',
     );
-    if (resp.errors) throw new OperationError('github');
+    if (Object.hasOwn(resp, 'errors') && resp.errors !== undefined) throw new OperationError('github');
     // 必須確認 GraphQL 回傳 data.resolveReviewThread.thread 帶回相同 id 且 isResolved === true，缺證據時不可繼續發送 reply。
     const data = resp.data as Record<string, unknown> | undefined;
     const resolvePayload = data && typeof data === 'object' ? (data.resolveReviewThread as Record<string, unknown> | undefined) : undefined;

@@ -33,8 +33,27 @@ runs:
         REVIEWLATCH_PUBLISH: ${{ inputs.publish }}
         REVIEWLATCH_LOCALE: ${{ inputs.locale }}
       run: |
+        set -euo pipefail
+        # 驗證 PR 編號與非空旗標，避免輸入夾帶 --json/--publish 造成 argv 注入。
+        if [[ ! "$REVIEWLATCH_PR" =~ ^[1-9][0-9]*$ ]]; then
+          echo "Invalid pull-request number" >&2
+          exit 2
+        fi
+        if [[ -z "$REVIEWLATCH_REPOSITORY" || "$REVIEWLATCH_REPOSITORY" == -* ]]; then
+          echo "Invalid repository input" >&2
+          exit 2
+        fi
+        if [[ -z "$REVIEWLATCH_CONFIG" || "$REVIEWLATCH_CONFIG" == -* ]]; then
+          echo "Invalid config input" >&2
+          exit 2
+        fi
+        locale="${REVIEWLATCH_LOCALE:-en}"
+        case "$locale" in
+          en|zh|id) ;;
+          *) echo "Invalid locale input" >&2; exit 2 ;;
+        esac
         # 輸入經環境變數與 argv 傳入，不能當 shell 程式碼插值。
-        args=(gate "$REVIEWLATCH_PR" --repo "$REVIEWLATCH_REPOSITORY" --config "$REVIEWLATCH_CONFIG" --locale "$REVIEWLATCH_LOCALE")
+        args=(gate "$REVIEWLATCH_PR" --repo "$REVIEWLATCH_REPOSITORY" --config "$REVIEWLATCH_CONFIG" --locale "$locale")
         case "$REVIEWLATCH_PUBLISH" in
           true) args+=(--publish) ;;
           false) ;;

@@ -12,6 +12,9 @@ const messages = {
   reviewPosted: { en: 'Independent review posted.', zh: '獨立審查結果已寫入 GitHub。', id: 'Tinjauan independen telah dikirim ke GitHub.' },
   reviewDryRun: { en: 'Dry run: nothing was posted. Pass --execute to post PR review.', zh: '僅預覽，未寫入 GitHub。加上 --execute 才會張貼 PR 審查。', id: 'Simulasi saja, tidak ada yang dikirim. Gunakan --execute untuk mengirim tinjauan PR.' },
   reviewPostFailed: { en: 'One or more blocking review threads failed to post.', zh: '有一則以上阻擋審查討論未能寫入 GitHub。', id: 'Satu atau lebih utas tinjauan pemblokir gagal dikirim.' },
+  roundLabel: { en: 'round', zh: '輪次', id: 'putaran' },
+  decisionLabel: { en: 'decision', zh: '決策', id: 'keputusan' },
+  duplicateFlag: { en: 'Duplicate flag provided', zh: '重複提供了相同的參數', id: 'Argumen duplikat diberikan' },
   threadsUpdated: { en: 'Review threads updated.', zh: '已更新審查討論狀態。', id: 'Utas tinjauan telah diperbarui.' },
   threadsDryRun: { en: 'Dry run: nothing was resolved or replied. Pass --execute to write.', zh: '僅預覽，未結案或回覆。加上 --execute 才會寫入 GitHub。', id: 'Simulasi saja, belum diselesaikan atau dibalas. Gunakan --execute untuk menulis.' },
   invalid: { en: 'Invalid input', zh: '輸入格式不正確', id: 'Masukan tidak valid' },
@@ -34,13 +37,26 @@ const messages = {
   threadsIncomplete: { en: 'Review thread evidence is incomplete.', zh: '審查討論的證據不完整。', id: 'Bukti diskusi tinjauan belum lengkap.' },
   dependents: { en: 'Other open PRs depend on this branch; handle the stack before merging.', zh: '其他開啟的 PR 依賴此分支，請先處理疊接順序。', id: 'PR terbuka lain bergantung pada cabang ini; atur urutannya sebelum menggabungkan.' },
   help: {
-    en: 'ReviewLatch — verify review evidence before delivery.\nCommands: check --snapshot FILE | status N --repo OWNER/REPO | threads N --repo OWNER/REPO [--resolve IDs] [--reply TEXT|--body-file FILE] | merge N --repo OWNER/REPO | gate N --repo OWNER/REPO | review-post --input FILE --repo OWNER/REPO\ncheck/status/merge/gate (and read-only threads) require --config FILE. Options: --json, --locale en|zh|id, --execute.\nmerge/review-post/threads-mutation: dry run by default; pass --execute to write.',
-    zh: 'ReviewLatch — 交付前確認審查證據。\n指令：check --snapshot FILE | status N --repo OWNER/REPO | threads N --repo OWNER/REPO [--resolve IDs] [--reply TEXT|--body-file FILE] | merge N --repo OWNER/REPO | gate N --repo OWNER/REPO | review-post --input FILE --repo OWNER/REPO\ncheck/status/merge/gate（與唯讀 threads）需要 --config FILE。選項：--json、--locale en|zh|id、--execute。\nmerge/review-post/threads 寫入預設只預覽；加上 --execute 才會寫入遠端。',
-    id: 'ReviewLatch — periksa bukti tinjauan sebelum penyerahan.\nPerintah: check --snapshot FILE | status N --repo OWNER/REPO | threads N --repo OWNER/REPO [--resolve IDs] [--reply TEXT|--body-file FILE] | merge N --repo OWNER/REPO | gate N --repo OWNER/REPO | review-post --input FILE --repo OWNER/REPO\ncheck/status/merge/gate (dan threads baca-saja) memerlukan --config FILE. Opsi: --json, --locale en|zh|id, --execute.\nmerge/review-post/mutasi threads: simulasi secara bawaan; gunakan --execute untuk menulis.',
+    en: 'ReviewLatch — verify review evidence before delivery.\nCommands: check --snapshot FILE | status N --repo OWNER/REPO | threads N --repo OWNER/REPO [--resolve IDs] [--reply-ids IDs] [--reply TEXT|--body-file FILE] | merge N --repo OWNER/REPO [--expect-head SHA] [--release] | gate N --repo OWNER/REPO [--publish] | review-post --input FILE --repo OWNER/REPO\ncheck/status/merge/gate (and read-only threads) require --config FILE. Options: --json, --locale en|zh|id, --execute, --publish, --release, --expect-head.\nmerge/review-post/threads-mutation: dry run by default; pass --execute to write.',
+    zh: 'ReviewLatch — 交付前確認審查證據。\n指令：check --snapshot FILE | status N --repo OWNER/REPO | threads N --repo OWNER/REPO [--resolve IDs] [--reply-ids IDs] [--reply TEXT|--body-file FILE] | merge N --repo OWNER/REPO [--expect-head SHA] [--release] | gate N --repo OWNER/REPO [--publish] | review-post --input FILE --repo OWNER/REPO\ncheck/status/merge/gate（與唯讀 threads）需要 --config FILE。選項：--json、--locale en|zh|id、--execute、--publish、--release、--expect-head。\nmerge/review-post/threads 寫入預設只預覽；加上 --execute 才會寫入遠端。',
+    id: 'ReviewLatch — periksa bukti tinjauan sebelum penyerahan.\nPerintah: check --snapshot FILE | status N --repo OWNER/REPO | threads N --repo OWNER/REPO [--resolve IDs] [--reply-ids IDs] [--reply TEXT|--body-file FILE] | merge N --repo OWNER/REPO [--expect-head SHA] [--release] | gate N --repo OWNER/REPO [--publish] | review-post --input FILE --repo OWNER/REPO\ncheck/status/merge/gate (dan threads baca-saja) memerlukan --config FILE. Opsi: --json, --locale en|zh|id, --execute, --publish, --release, --expect-head.\nmerge/review-post/mutasi threads: simulasi secara bawaan; gunakan --execute untuk menulis.',
   },
 } satisfies Record<string | ReasonCode, Text>;
 export type MessageKey = keyof typeof messages;
-export function text(key: MessageKey, locale: Locale): string { return messages[key][locale]; }
+const VALID_LOCALES: ReadonlySet<string> = new Set(['en', 'zh', 'id']);
+export function text(key: MessageKey, locale: Locale): string {
+  // 阻擋原型鍵（__proto__ / constructor / toString）與無效語系，避免洩漏函式或回傳 undefined。
+  if (typeof key !== 'string' || !Object.hasOwn(messages, key)) throw new RangeError('invalid-message-key');
+  if (typeof locale !== 'string' || !VALID_LOCALES.has(locale)) throw new RangeError('invalid-locale');
+  return messages[key][locale];
+}
+export function hasMessageKey(key: string): key is MessageKey {
+  return typeof key === 'string' && Object.hasOwn(messages, key);
+}
 export function detectLocale(value = process.env.LC_ALL || process.env.LC_MESSAGES || process.env.LANG || ''): Locale {
-  return value.startsWith('zh') ? 'zh' : value.startsWith('id') ? 'id' : 'en';
+  if (typeof value !== 'string') return 'en';
+  const normalized = value.trim();
+  // 僅匹配標準語系邊界（如 zh_TW.UTF-8、id-ID），避免 "zhfake" 誤判為中文。
+  const match = /^(zh|id)(?:$|[-_.@])/i.exec(normalized);
+  return match ? (match[1]!.toLowerCase() as Locale) : 'en';
 }

@@ -10,11 +10,13 @@ import re
 import shlex
 import shutil
 import tempfile
+from urllib.parse import urlparse
 
 ALLOWED_MODELS = {"inherit", "pro", "flash", "flash_lite"}
-SHA_RE = re.compile(r"^[0-9a-f]{40}$")
-REPO_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9-]*/[a-zA-Z0-9][a-zA-Z0-9_.-]*$")
-GIT_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
+# 使用 \Z 而非 $，避免 Python re.match 放行尾端換行字元（例如 "main\n"）。
+SHA_RE = re.compile(r"^[0-9a-f]{40}\Z")
+REPO_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9-]*/[a-zA-Z0-9][a-zA-Z0-9_.-]*\Z")
+GIT_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}\Z")
 MAX_CAP_ROUNDS = 3
 
 
@@ -49,10 +51,24 @@ def require_worktree_relpath(value, name: str, root: str) -> str:
     if not isinstance(value, str) or not value.strip() or os.path.isabs(value):
         raise ValueError(f"{name} must be a relative path inside worktree_path, got {value!r}")
     rel = value.strip()
-    target = os.path.normpath(os.path.join(root, rel))
-    if os.path.relpath(target, root).startswith("..") or target == root:
+    # 使用 realpath + commonpath 防禦 symlink 跳脫 worktree_path 以及 "..foo" 邊界誤判。
+    real_root = os.path.realpath(root)
+    real_target = os.path.realpath(os.path.join(real_root, rel))
+    if os.path.commonpath([real_root, real_target]) != real_root or real_target == real_root:
         raise ValueError(f"{name} escapes worktree_path: {value!r}")
     return rel
+
+
+def is_valid_github_https_url(value) -> bool:
+    if not isinstance(value, str) or not value or any(ch.isspace() or ord(ch) < 32 for ch in value):
+        return False
+    parsed = urlparse(value)
+    return (
+        parsed.scheme == "https"
+        and (parsed.hostname or "").lower() == "github.com"
+        and not parsed.username
+        and not parsed.password
+    )
 
 
 issue_number = args.get("issue_number")
@@ -76,13 +92,16 @@ if not isinstance(raw_repo, str) or not REPO_RE.match(raw_repo.strip()):
     raise ValueError("args['repo_slug'] must match 'OWNER/REPO'.")
 repo_slug = raw_repo.strip()
 
+explicit_cfg = "reviewlatch_config" in args and args["reviewlatch_config"] is not None
 reviewlatch_config = require_worktree_relpath(args.get("reviewlatch_config", "reviewlatch.json"), "reviewlatch_config", worktree_path)
 reviewlatch_cli = require_worktree_relpath(args.get("reviewlatch_cli", "vendor/reviewlatch/src/cli.ts"), "reviewlatch_cli", worktree_path)
 
-# 若 reviewlatch.json 存在但格式損壞或缺 baseBranches[0]，必須 fail closed 停下來，不可靜默退回 main。
+# 若 reviewlatch.json 明確指定卻不存在、或格式損壞或缺 baseBranches[0]，必須 fail closed 停下來，不可靜默退回 main。
 default_base = "main"
 cfg_path = os.path.join(worktree_path, reviewlatch_config)
-if os.path.exists(cfg_path):
+if explicit_cfg and not os.path.isfile(cfg_path):
+    raise ValueError(f"Explicitly configured policy file does not exist: {reviewlatch_config!r}")
+if os.path.isfile(cfg_path):
     with open(cfg_path, "r", encoding="utf-8") as fp:
         cfg = json.load(fp)
     branches = cfg.get("baseBranches")
@@ -100,7 +119,11 @@ escalated_fixer_model = require_model("escalated_fixer_model", "pro")
 max_rounds = min(MAX_CAP_ROUNDS, require_positive_int(args.get("max_rounds", MAX_CAP_ROUNDS), "max_rounds"))
 max_tokens = require_positive_int(args.get("max_tokens", 600_000), "max_tokens")
 max_seconds = require_positive_int(args.get("max_seconds", 1800), "max_seconds")
-skip_implement = bool(args.get("skip_implement", False))
+raw_skip = args.get("skip_implement", False)
+# 嚴格要求布林值，防止字串 "false" 被 Python bool() 當成 True。
+if not isinstance(raw_skip, bool):
+    raise ValueError(f"skip_implement must be a boolean, got {raw_skip!r}")
+skip_implement = raw_skip
 
 
 PREPARE_SCHEMA = {
@@ -255,7 +278,7 @@ You have NO prior implementation context. Act as an adversarial read-only review
             if (
                 rev["reviewed_head_sha"].strip() != head_sha
                 or rev["failed_thread_count"] > 0
-                or not summary_url.startswith("https://")
+                or not is_valid_github_https_url(summary_url)
                 or not consistent_counts
             ):
                 final_status = "needs_owner_decision"
@@ -287,7 +310,14 @@ You have NO prior implementation context. Act as an adversarial read-only review
                 model=fixer_model,
             )
             new_sha = fix["new_head_sha"].strip()
-            if not SHA_RE.match(new_sha) or new_sha == head_sha or fix["disputed_count"] > 0 or not fix["tests_passed"]:
+            if (
+                not SHA_RE.match(new_sha)
+                or new_sha == head_sha
+                or new_sha == merge_base_sha
+                or fix["disputed_count"] > 0
+                or not isinstance(fix["tests_passed"], bool)
+                or not fix["tests_passed"]
+            ):
                 final_status = "needs_owner_decision"
                 break
             head_sha = new_sha
@@ -302,7 +332,7 @@ Do NOT merge unless repository rules and user authorization allow it. Return JSO
         schema=DELIVERY_SCHEMA,
         role="Delivery Inspector",
         workspace="inherit",
-        model="flash",
+        model=reviewer_model if high_risk else "flash",
     )
     if delivery["pr_number"] != active_pr or delivery["head_sha"].strip() != head_sha:
         final_status = "needs_owner_decision"

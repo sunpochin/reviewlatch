@@ -200,15 +200,75 @@ test('antigravity plugin documents conditional compaction-guard auto-continue wi
 });
 
 test('antigravity plugin defines opt-in cross-vendor BLOCKED_GATE re-review and quota fallback', async () => {
-  // 驗證公開外掛同時具備跨廠商複審、配額降級與唯讀／禁夾帶 @codex 不變量。
+  // 驗證公開外掛同時具備跨廠商複審、配額降級、工作樹隔離唯讀旗標，以及不主動張貼 @codex 觸發留言。
   const skillText = await Bun.file(new URL('../../integrations/antigravity-plugin/skills/agy-pr-review-loop/SKILL.md', import.meta.url)).text();
-  expect(skillText).toContain('BLOCKED_GATE');
+  const readmeText = await Bun.file(new URL('../../integrations/antigravity-plugin/README.md', import.meta.url)).text();
+  const workflowText = await Bun.file(new URL('../../integrations/antigravity-plugin/workflows/agy-pr-review-loop.py', import.meta.url)).text();
+
+  for (const doc of [skillText, readmeText]) {
+    expect(doc).toContain('BLOCKED_GATE');
+    expect(doc).toContain('credit balance');
+    expect(doc).toContain('--sandbox read-only');
+    expect(doc).toContain('--disallowedTools Edit,Write,NotebookEdit');
+    expect(doc).toContain('ReviewRoundPayload.reviewerModel');
+    expect(doc).not.toContain('@codex review');
+  }
   expect(skillText).toContain('Quota / availability fallback chain');
   expect(skillText).toContain('strictly **read-only**');
 
-  const workflowText = await Bun.file(new URL('../../integrations/antigravity-plugin/workflows/agy-pr-review-loop.py', import.meta.url)).text();
   expect(workflowText).toContain('ALLOWED_REVIEW_VENDORS');
+  expect(workflowText).toContain('ALLOWED_FIXER_VENDORS');
   expect(workflowText).toContain('cross_vendor_review');
   expect(workflowText).toContain('cross_vendor_order');
   expect(workflowText).toContain('--sandbox read-only');
+  expect(workflowText).toContain('--disallowedTools Edit,Write,NotebookEdit');
+  expect(workflowText).toContain('ReviewRoundPayload.reviewerModel');
+  expect(workflowText).toContain('ReviewRoundPayload.limitations');
+
+  // 確保跨廠商複審指令出現在 write payload 與 finish 之前，避免先結束才檢查 cross_vendor_block。
+  const crossIdx = workflowText.indexOf('Cross-vendor second opinion is ENABLED');
+  const blockIdx = workflowText.indexOf('{cross_vendor_block}');
+  const finishIdx = workflowText.indexOf('Return REVIEW_SCHEMA JSON via finish.');
+  expect(crossIdx).toBeGreaterThan(-1);
+  expect(blockIdx).toBeGreaterThan(crossIdx);
+  expect(finishIdx).toBeGreaterThan(blockIdx);
+
+  // 直接以 Python 驗證 require_vendor_order、strict bool 與 fixer_vendor 過濾邊界。
+  const prefixEnd = workflowText.indexOf('PREPARE_SCHEMA =');
+  expect(prefixEnd).toBeGreaterThan(0);
+  const pyCheck = `
+import os, json, re, shlex, shutil, tempfile
+from urllib.parse import urlparse
+args = {"pr_number": 7, "worktree_path": os.getcwd(), "repo_slug": "example-org/example-app", "cross_vendor_order": None, "fixer_vendor": "codex", "cross_vendor_review": True}
+${workflowText.slice(workflowText.indexOf('ALLOWED_MODELS ='), prefixEnd)}
+assert cross_vendor_review is True
+assert effective_vendor_order == ["claude", "alternate", "self"], effective_vendor_order
+assert require_vendor_order(["claude", "claude", "self"]) == ["claude", "self"]
+for bad in [[], None, "codex", ["unknown"], ["CODEX"], [True]]:
+    try:
+        require_vendor_order(bad)
+        raise AssertionError(f"should fail: {bad!r}")
+    except ValueError:
+        pass
+`;
+  const proc = Bun.spawnSync(['python3', '-B', '-c', pyCheck], {
+    cwd: new URL('../../', import.meta.url).pathname,
+    stdout: 'pipe',
+    stderr: 'pipe',
+  });
+  expect(proc.exitCode).toBe(0);
+
+  // cross_vendor_review 亦不可接受字串 "false" 誤轉為 True。
+  const boolCheck = `
+import os, json, re, shlex, shutil, tempfile
+from urllib.parse import urlparse
+args = {"pr_number": 7, "worktree_path": os.getcwd(), "repo_slug": "example-org/example-app", "cross_vendor_review": "false"}
+${workflowText.slice(workflowText.indexOf('ALLOWED_MODELS ='), prefixEnd)}
+`;
+  const badProc = Bun.spawnSync(['python3', '-B', '-c', boolCheck], {
+    cwd: new URL('../../', import.meta.url).pathname,
+    stdout: 'pipe',
+    stderr: 'pipe',
+  });
+  expect(badProc.exitCode).not.toBe(0);
 });

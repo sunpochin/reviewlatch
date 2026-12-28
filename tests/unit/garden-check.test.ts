@@ -738,3 +738,218 @@ test('flags regex.test() false suites, unequal latest wave counts, invalid empir
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('maintains strict O(n) linear runtime against unclosed HTML tags, inline comments, ascending backticks, unclosed link parens, and backslash bombs', () => {
+  const dir = createCleanSyntheticRepo();
+  try {
+    const ascendingTicks = Array.from({ length: 280 }, (_, idx) => '`'.repeat(idx + 1)).join(' ');
+    writeFixture(
+      dir,
+      'docs/adversarial-linear.md',
+      [
+        '<!-- 檔案用途：驗證 O(n) 線性防回溯邊界；所在層：效能回歸測試；主要關聯：scripts/garden-check.mjs。 -->',
+        '# Linear Time Stress Test',
+        '',
+        '<a '.repeat(80000),
+        '',
+        `x${'<!--'.repeat(60000)}`,
+        '',
+        ascendingTicks,
+        '',
+        '[a]('.repeat(60000),
+        '',
+        `[b](${'\\'.repeat(150000)}`,
+      ].join('\n'),
+    );
+
+    const t0 = Date.now();
+    const report = runGardenCheck(dir);
+    const elapsedMs = Date.now() - t0;
+
+    expect(report.ok).toBe(true);
+    expect(elapsedMs).toBeLessThan(1500);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('localizes all CLI error details, finding messages, and remediations across all 6 locales and handles CommonMark edge cases', () => {
+  const dir = createCleanSyntheticRepo();
+  try {
+    writeFixture(dir, 'docs/my file.md', '<!-- 檔案用途：含空白檔名目標；所在層：測試；主要關聯：README.md。 -->\n# Space\n');
+    writeFixture(dir, 'docs/a<b.md', '<!-- 檔案用途：含小於號檔名；所在層：測試；主要關聯：README.md。 -->\n# Angle\n');
+    writeFixture(
+      dir,
+      'docs/adversarial-benchmark.md',
+      [
+        '<!-- 檔案用途：合成對抗基準報告；所在層：安全基準文件；主要關聯：README.md。 -->',
+        '- Wave 5 — Result: **374/374** benchmark cases pass.',
+        'Active note <!-- inactive `999` cases in `tests/unit/adversarial-benchmark.test.ts` -->',
+      ].join('\n'),
+    );
+    writeFixture(
+      dir,
+      'docs/p2-edges.md',
+      [
+        '<!-- 檔案用途：驗證 CommonMark 引用區塊與參考連結邊界；所在層：測試；主要關聯：README.md。 -->',
+        '>     indented inside quote',
+        '[outside-quote](missing-outside-quote.md)',
+        '',
+        '[mid-angle](a<b.md) text <br>',
+        '',
+        '- [ref-space]: <my file.md>',
+        '- [ref-missing]: <missing ref file.md>',
+      ].join('\n'),
+    );
+
+    const report = runGardenCheck(dir);
+    expect(report.ok).toBe(false);
+    const brokenMsgs = report.findings.map((f: { message: string }) => f.message);
+    expect(brokenMsgs.some((m) => m.includes('missing-outside-quote.md'))).toBe(true);
+    expect(brokenMsgs.some((m) => m.includes('missing ref file.md'))).toBe(true);
+    expect(brokenMsgs.some((m) => m.includes('my file.md'))).toBe(false);
+    expect(brokenMsgs.some((m) => m.includes('a<b.md'))).toBe(false);
+    expect(brokenMsgs.some((m) => m.includes('999'))).toBe(false);
+
+    const expectedUnknownArg: Record<string, string> = {
+      en: 'Unknown argument: --bogus',
+      zh: '未知的命令列參數：--bogus',
+      id: 'Argumen tidak dikenal: --bogus',
+      ja: '不明な引数: --bogus',
+      ko: '알 수 없는 인자: --bogus',
+      es: 'Argumento desconocido: --bogus',
+    };
+    const expectedMissingTarget: Record<string, string> = {
+      en: 'does not exist',
+      zh: '不存在',
+      id: 'tidak ada',
+      ja: '存在しません',
+      ko: '존재하지 않습니다',
+      es: 'no existe',
+    };
+
+    for (const locale of SUPPORTED_LOCALES) {
+      let errOut = '';
+      expect(main(['--locale', locale, '--bogus'], () => {}, (s: string) => { errOut += s; })).toBe(2);
+      expect(errOut).toContain(expectedUnknownArg[locale]);
+
+      let humanOut = '';
+      expect(main(['--root', dir, '--locale', locale], (s: string) => { humanOut += s; }, () => {})).toBe(1);
+      expect(humanOut).toContain(expectedMissingTarget[locale]);
+      if (locale !== 'en') {
+        expect(humanOut).not.toContain('does not exist');
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Phase 2 cross-checks documented bun run scripts, reviewlatch subcommands/flags, and action.yml inputs while exempting RFC proposals', () => {
+  const dir = createCleanSyntheticRepo();
+  try {
+    writeFixture(
+      dir,
+      'package.json',
+      JSON.stringify({
+        name: 'synthetic-fixture',
+        private: true,
+        scripts: {
+          test: 'bun test',
+          demo: 'bun src/cli.ts check',
+        },
+      }, null, 2),
+    );
+    writeFixture(
+      dir,
+      'src/cli.ts',
+      [
+        '/* 檔案用途：合成 CLI 入口；所在層：CLI；主要關聯：package.json。 */',
+        "const VALUE_FLAGS = new Set(['--config', '--repo', '--expect-head', '--locale']);",
+        'export function parse(argv: string[]) {',
+        '  const result = { command: argv[0] ?? "" };',
+        "  if (!['check', 'status', 'merge', 'audit-history'].includes(result.command)) throw new Error('cmd');",
+        "  if (argv.includes('--json') || argv.includes('--execute')) return result;",
+        '  return result;',
+        '}',
+      ].join('\n'),
+    );
+    writeFixture(
+      dir,
+      'action.yml',
+      [
+        '# 檔案用途：合成 Action 定義；所在層：根目錄；主要關聯：examples/gate.yml。',
+        'name: Synthetic',
+        'inputs:',
+        '  repository:',
+        '    required: true',
+        '  pull-request:',
+        '    required: true',
+        '  config:',
+        '    required: true',
+        'runs:',
+        '  using: composite',
+        '  steps: []',
+      ].join('\n'),
+    );
+    writeFixture(
+      dir,
+      'docs/rfc-future-flag.md',
+      [
+        '<!-- 檔案用途：合成未來 RFC 提案；所在層：設計文件；主要關聯：src/cli.ts。 -->',
+        '# Proposed RFC',
+        'Future syntax: `reviewlatch future-subcommand --future-flag` and `bun run future:script`.',
+      ].join('\n'),
+    );
+    writeFixture(
+      dir,
+      'docs/usage.md',
+      [
+        '<!-- 檔案用途：合成使用說明；所在層：文件；主要關聯：src/cli.ts。 -->',
+        '# Usage',
+        '',
+        'Valid commands:',
+        '```sh',
+        'bun run test',
+        'reviewlatch merge 42 --repo acme/api --config reviewlatch.json \\',
+        '  --execute --expect-head 0123456789abcdef0123456789abcdef01234567',
+        '```',
+        '',
+        'Drifted commands:',
+        '```sh',
+        'bun run missing:script',
+        'npx reviewlatch ghost-cmd --repo acme/api',
+        'bun src/cli.ts status 42 --repo acme/api --ghost-flag',
+        '```',
+      ].join('\n'),
+    );
+    writeFixture(
+      dir,
+      'examples/gate.yml',
+      [
+        '# 檔案用途：合成 Action 範例；所在層：範例；主要關聯：action.yml。',
+        'jobs:',
+        '  gate:',
+        '    steps:',
+        '      - uses: sunpochin/reviewlatch@0123456789abcdef0123456789abcdef01234567',
+        '        with:',
+        '          repository: acme/api',
+        '          pull-request: 1',
+        '          ghost-input: true',
+      ].join('\n'),
+    );
+
+    const report = runGardenCheck(dir);
+    expect(report.ok).toBe(false);
+    expect(report.checked.commandRefsChecked).toBeGreaterThan(0);
+
+    // RFC 提案不應被報錯，而真實文件與範例中的三類漂移皆必須被精準攔截。
+    expect(report.findings.some((f: { path: string }) => f.path === 'docs/rfc-future-flag.md')).toBe(false);
+    const codes = report.findings.map((f: { code: string }) => f.code);
+    expect(codes).toContain('DOC_SCRIPT_DRIFT');
+    expect(codes.filter((c: string) => c === 'DOC_CLI_DRIFT').length).toBe(2);
+    expect(codes).toContain('DOC_ACTION_INPUT_DRIFT');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

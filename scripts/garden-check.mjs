@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /*
-檔案用途：唯讀檢查文件指標漂移、相對連結有效性與導覽標頭契約；所在層：背景熵減與文件維護腳本。
-主要關聯：docs/adversarial-benchmark.md、README.md、README.zh-TW.md、.github/workflows/gardening.yml。
+檔案用途：唯讀檢查文件指標漂移、相對連結有效性、導覽標頭契約與文件化指令／旗標／Action 輸入一致性；所在層：背景熵減與文件維護腳本。
+主要關聯：docs/adversarial-benchmark.md、README.md、README.zh-TW.md、package.json、src/cli.ts、action.yml、.github/workflows/gardening.yml。
 */
 import { lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -11,6 +11,8 @@ const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const DEFAULT_ROOT = resolve(dirname(SCRIPT_PATH), '..');
 const MAX_TEXT_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_FRONTMATTER_LINES = 60;
+const MAX_LINK_DEST_SCAN = 4096;
+const MAX_LINK_PAREN_DEPTH = 32;
 
 // 跳過版本控制、安裝產物與執行期審計快取，避免掃描非人工維護或未追蹤產物。
 const IGNORED_DIRS = new Set(['.git', 'node_modules', '.audit-cache', 'dist', 'coverage']);
@@ -22,43 +24,43 @@ const COMMONMARK_ESCAPED_PUNCT_RE = /\\([!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~])/g
 export const SUPPORTED_LOCALES = Object.freeze(['en', 'zh', 'id', 'ja', 'ko', 'es']);
 const VALID_LOCALES = new Set(SUPPORTED_LOCALES);
 
-// 遵守 AGENTS.md 六語 CLI 規範，為說明、摘要與參數錯誤提供完整六語文案。
+// 遵守 AGENTS.md 六語 CLI 規範，為說明、摘要、輸入錯誤細節與所有漂移診斷／修復建議提供完整六語文案。
 const CLI_TEXT = {
   usage: {
     en: [
       'Usage: node scripts/garden-check.mjs [--root <dir>] [--json] [--locale en|zh|id|ja|ko|es] [--help]',
       '',
-      'Read-only repository documentation & metric drift checker.',
+      'Read-only repository documentation, CLI/script/action reference & metric drift checker.',
       'Exit codes: 0 = clean, 1 = drift findings detected, 2 = invalid CLI arguments or I/O error.',
     ].join('\n'),
     zh: [
       '用法：node scripts/garden-check.mjs [--root <目錄>] [--json] [--locale en|zh|id|ja|ko|es] [--help]',
       '',
-      '唯讀儲存庫文件與指標漂移檢查工具。',
+      '唯讀儲存庫文件、指令／腳本／Action 參數與指標漂移檢查工具。',
       '結束碼：0 = 無漂移，1 = 偵測到漂移項目，2 = 命令列參數無效或讀取錯誤。',
     ].join('\n'),
     id: [
       'Penggunaan: node scripts/garden-check.mjs [--root <dir>] [--json] [--locale en|zh|id|ja|ko|es] [--help]',
       '',
-      'Pemeriksa baca-saja untuk penyimpangan dokumentasi & metrik repositori.',
+      'Pemeriksa baca-saja untuk penyimpangan dokumentasi, perintah/skrip/action & metrik repositori.',
       'Kode keluar: 0 = bersih, 1 = penyimpangan ditemukan, 2 = argumen CLI tidak valid atau galat I/O.',
     ].join('\n'),
     ja: [
       '使い方: node scripts/garden-check.mjs [--root <dir>] [--json] [--locale en|zh|id|ja|ko|es] [--help]',
       '',
-      '読み取り専用のリポジトリドキュメントおよびメトリクス乖離チェッカー。',
+      '読み取り専用のリポジトリドキュメント・CLI/スクリプト/Action 参照およびメトリクス乖離チェッカー。',
       '終了コード: 0 = 問題なし, 1 = 乖離を検出, 2 = 無効な CLI 引数または I/O エラー。',
     ].join('\n'),
     ko: [
       '사용법: node scripts/garden-check.mjs [--root <dir>] [--json] [--locale en|zh|id|ja|ko|es] [--help]',
       '',
-      '읽기 전용 저장소 문서 및 지표 드리프트 검사기.',
+      '읽기 전용 저장소 문서, CLI/스크립트/Action 참조 및 지표 드리프트 검사기.',
       '종료 코드: 0 = 정상, 1 = 드리프트 발견, 2 = 잘못된 CLI 인자 또는 I/O 오류.',
     ].join('\n'),
     es: [
       'Uso: node scripts/garden-check.mjs [--root <dir>] [--json] [--locale en|zh|id|ja|ko|es] [--help]',
       '',
-      'Verificador de solo lectura para desviaciones de documentación y métricas del repositorio.',
+      'Verificador de solo lectura para desviaciones de documentación, CLI/scripts/Action y métricas del repositorio.',
       'Códigos de salida: 0 = limpio, 1 = desviaciones detectadas, 2 = argumentos CLI inválidos o error de E/S.',
     ].join('\n'),
   },
@@ -96,6 +98,658 @@ const CLI_TEXT = {
   },
 };
 
+const INPUT_ERROR_CATALOG = {
+  duplicateFlag: {
+    en: (p) => `Duplicate flag: ${p.flag}`,
+    zh: (p) => `重複指定旗標：${p.flag}`,
+    id: (p) => `Bendera duplikat: ${p.flag}`,
+    ja: (p) => `重複したフラグ: ${p.flag}`,
+    ko: (p) => `중복된 플래그: ${p.flag}`,
+    es: (p) => `Indicador duplicado: ${p.flag}`,
+  },
+  invalidRootValue: {
+    en: () => 'Missing or invalid directory value for --root',
+    zh: () => '--root 缺少目錄路徑或值無效',
+    id: () => 'Nilai direktori hilang atau tidak valid untuk --root',
+    ja: () => '--root のディレクトリ値が不足しているか無効です',
+    ko: () => '--root 에 대한 디렉터리 값이 없거나 잘못되었습니다',
+    es: () => 'Valor de directorio faltante o no válido para --root',
+  },
+  unsupportedLocale: {
+    en: (p) => `Unsupported --locale "${p.val}" (expected en|zh|id|ja|ko|es)`,
+    zh: (p) => `不支援的 --locale "${p.val}"（預期為 en|zh|id|ja|ko|es）`,
+    id: (p) => `--locale "${p.val}" tidak didukung (diharapkan en|zh|id|ja|ko|es)`,
+    ja: (p) => `サポートされていない --locale "${p.val}"（en|zh|id|ja|ko|es を指定してください）`,
+    ko: (p) => `지원되지 않는 --locale "${p.val}" (허용값: en|zh|id|ja|ko|es)`,
+    es: (p) => `--locale "${p.val}" no admitido (se esperaba en|zh|id|ja|ko|es)`,
+  },
+  unknownArgument: {
+    en: (p) => `Unknown argument: ${p.arg}`,
+    zh: (p) => `未知的命令列參數：${p.arg}`,
+    id: (p) => `Argumen tidak dikenal: ${p.arg}`,
+    ja: (p) => `不明な引数: ${p.arg}`,
+    ko: (p) => `알 수 없는 인자: ${p.arg}`,
+    es: (p) => `Argumento desconocido: ${p.arg}`,
+  },
+  refusingReadSymlink: {
+    en: (p) => `Refusing to read symbolic link: ${p.path}`,
+    zh: (p) => `拒絕讀取符號連結：${p.path}`,
+    id: (p) => `Menolak membaca tautan simbolik: ${p.path}`,
+    ja: (p) => `シンボリックリンクの読み取りを拒否しました: ${p.path}`,
+    ko: (p) => `심볼릭 링크 읽기를 거부했습니다: ${p.path}`,
+    es: (p) => `Se rechaza leer el enlace simbólico: ${p.path}`,
+  },
+  expectedRegularFile: {
+    en: (p) => `Expected regular file: ${p.path}`,
+    zh: (p) => `預期為一般檔案：${p.path}`,
+    id: (p) => `Mengharapkan berkas biasa: ${p.path}`,
+    ja: (p) => `通常ファイルが必要です: ${p.path}`,
+    ko: (p) => `일반 파일이어야 합니다: ${p.path}`,
+    es: (p) => `Se esperaba un archivo regular: ${p.path}`,
+  },
+  fileExceedsLimit: {
+    en: (p) => `File exceeds ${p.limit} bytes limit: ${p.path}`,
+    zh: (p) => `檔案超過 ${p.limit} 位元組上限：${p.path}`,
+    id: (p) => `Berkas melebihi batas ${p.limit} bita: ${p.path}`,
+    ja: (p) => `ファイルが上限 ${p.limit} バイトを超えています: ${p.path}`,
+    ko: (p) => `파일이 ${p.limit}바이트 제한을 초과했습니다: ${p.path}`,
+    es: (p) => `El archivo supera el límite de ${p.limit} bytes: ${p.path}`,
+  },
+  cannotAccessRoot: {
+    en: (p) => `Cannot access --root "${p.root}": ${p.detail}`,
+    zh: (p) => `無法存取 --root "${p.root}"：${p.detail}`,
+    id: (p) => `Tidak dapat mengakses --root "${p.root}": ${p.detail}`,
+    ja: (p) => `--root "${p.root}" にアクセスできません: ${p.detail}`,
+    ko: (p) => `--root "${p.root}" 에 접근할 수 없습니다: ${p.detail}`,
+    es: (p) => `No se puede acceder a --root "${p.root}": ${p.detail}`,
+  },
+  refusingSymlinkRoot: {
+    en: (p) => `Refusing symbolic link --root: "${p.root}"`,
+    zh: (p) => `拒絕符號連結作為 --root："${p.root}"`,
+    id: (p) => `Menolak tautan simbolik --root: "${p.root}"`,
+    ja: (p) => `シンボリックリンクの --root は拒否されました: "${p.root}"`,
+    ko: (p) => `심볼릭 링크 --root 는 거부됩니다: "${p.root}"`,
+    es: (p) => `Se rechaza el enlace simbólico en --root: "${p.root}"`,
+  },
+  rootNotDirectory: {
+    en: (p) => `--root is not a directory: "${p.root}"`,
+    zh: (p) => `--root 不是目錄："${p.root}"`,
+    id: (p) => `--root bukan direktori: "${p.root}"`,
+    ja: (p) => `--root はディレクトリではありません: "${p.root}"`,
+    ko: (p) => `--root 가 디렉터리가 아닙니다: "${p.root}"`,
+    es: (p) => `--root no es un directorio: "${p.root}"`,
+  },
+  ioFailure: {
+    en: (p) => `Filesystem read error: ${p.detail}`,
+    zh: (p) => `檔案系統讀取失敗：${p.detail}`,
+    id: (p) => `Galat pembacaan sistem berkas: ${p.detail}`,
+    ja: (p) => `ファイルシステム読み取りエラー: ${p.detail}`,
+    ko: (p) => `파일 시스템 읽기 오류: ${p.detail}`,
+    es: (p) => `Error de lectura del sistema de archivos: ${p.detail}`,
+  },
+};
+
+const FINDING_CATALOG = {
+  emptyLinkDest: {
+    message: {
+      en: () => 'Empty Markdown link destination.',
+      zh: () => 'Markdown 連結目標為空。',
+      id: () => 'Tujuan tautan Markdown kosong.',
+      ja: () => 'Markdown リンク先が空です。',
+      ko: () => 'Markdown 링크 대상이 비어 있습니다.',
+      es: () => 'El destino del enlace Markdown está vacío.',
+    },
+    remediation: {
+      en: (p) => `Provide a valid relative file path or external URL at ${p.path}:${p.line}.`,
+      zh: (p) => `請於 ${p.path}:${p.line} 填寫有效的相對檔案路徑或外部網址。`,
+      id: (p) => `Berikan jalur berkas relatif atau URL eksternal yang valid di ${p.path}:${p.line}.`,
+      ja: (p) => `${p.path}:${p.line} に有効な相対ファイルパスまたは外部 URL を指定してください。`,
+      ko: (p) => `${p.path}:${p.line} 에 유효한 상대 파일 경로 또는 외부 URL을 지정하세요.`,
+      es: (p) => `Proporcione una ruta relativa válida o una URL externa en ${p.path}:${p.line}.`,
+    },
+  },
+  fileUriLink: {
+    message: {
+      en: (p) => `Machine-local file:// URI "${p.target}" is not portable in repository docs.`,
+      zh: (p) => `本機專屬的 file:// 網址 "${p.target}" 無法跨環境攜帶。`,
+      id: (p) => `URI file:// lokal mesin "${p.target}" tidak portabel dalam dokumen repositori.`,
+      ja: (p) => `ローカル専用の file:// URI "${p.target}" はリポジトリ文書で移植性がありません。`,
+      ko: (p) => `로컬 전용 file:// URI "${p.target}" 는 저장소 문서에서 이식할 수 없습니다.`,
+      es: (p) => `El URI local file:// "${p.target}" no es portable en la documentación del repositorio.`,
+    },
+    remediation: {
+      en: (p) => `Replace "${p.target}" at ${p.path}:${p.line} with a repository-relative path.`,
+      zh: (p) => `請將 ${p.path}:${p.line} 的 "${p.target}" 改寫為儲存庫內的相對路徑。`,
+      id: (p) => `Ganti "${p.target}" di ${p.path}:${p.line} dengan jalur relatif repositori.`,
+      ja: (p) => `${p.path}:${p.line} の "${p.target}" をリポジトリ内の相対パスに置き換えてください。`,
+      ko: (p) => `${p.path}:${p.line} 의 "${p.target}" 를 저장소 상대 경로로 변경하세요.`,
+      es: (p) => `Reemplace "${p.target}" en ${p.path}:${p.line} con una ruta relativa al repositorio.`,
+    },
+  },
+  rawNulInLink: {
+    message: {
+      en: () => 'Link destination contains forbidden NUL byte.',
+      zh: () => '連結目標包含禁止使用的 NUL 位元組。',
+      id: () => 'Tujuan tautan mengandung bita NUL terlarang.',
+      ja: () => 'リンク先に禁止された NUL バイトが含まれています。',
+      ko: () => '링크 대상에 금지된 NUL 바이트가 포함되어 있습니다.',
+      es: () => 'El destino del enlace contiene un byte NUL prohibido.',
+    },
+    remediation: {
+      en: (p) => `Remove control bytes and point ${p.path}:${p.line} to a tracked path inside the repository.`,
+      zh: (p) => `請移除控制位元組，並將 ${p.path}:${p.line} 指向儲存庫內受追蹤的路徑。`,
+      id: (p) => `Hapus bita kontrol dan arahkan ${p.path}:${p.line} ke jalur terlacak di dalam repositori.`,
+      ja: (p) => `制御バイトを削除し、${p.path}:${p.line} をリポジトリ内の追跡対象パスに向けてください。`,
+      ko: (p) => `제어 바이트를 제거하고 ${p.path}:${p.line} 를 저장소 내 추적 경로로 지정하세요.`,
+      es: (p) => `Elimine los bytes de control y apunte ${p.path}:${p.line} a una ruta rastreada dentro del repositorio.`,
+    },
+  },
+  malformedPercentLink: {
+    message: {
+      en: (p) => `Malformed percent-encoding in relative link "${p.target}".`,
+      zh: (p) => `相對連結 "${p.target}" 含有格式錯誤的百分比編碼。`,
+      id: (p) => `Pengodean persen rusak pada tautan relatif "${p.target}".`,
+      ja: (p) => `相対リンク "${p.target}" のパーセントエンコーディングが不正です。`,
+      ko: (p) => `상대 링크 "${p.target}" 의 퍼센트 인코딩이 잘못되었습니다.`,
+      es: (p) => `Codificación porcentual mal formada en el enlace relativo "${p.target}".`,
+    },
+    remediation: {
+      en: (p) => `Fix URI encoding in "${p.target}" at ${p.path}:${p.line}.`,
+      zh: (p) => `請修正 ${p.path}:${p.line} 中 "${p.target}" 的 URI 編碼。`,
+      id: (p) => `Perbaiki pengodean URI pada "${p.target}" di ${p.path}:${p.line}.`,
+      ja: (p) => `${p.path}:${p.line} の "${p.target}" の URI エンコーディングを修正してください。`,
+      ko: (p) => `${p.path}:${p.line} 의 "${p.target}" URI 인코딩을 수정하세요.`,
+      es: (p) => `Corrija la codificación URI en "${p.target}" en ${p.path}:${p.line}.`,
+    },
+  },
+  decodedNulInLink: {
+    message: {
+      en: () => 'Decoded link destination contains forbidden NUL byte.',
+      zh: () => '解碼後的連結目標包含禁止使用的 NUL 位元組。',
+      id: () => 'Tujuan tautan yang didekode mengandung bita NUL terlarang.',
+      ja: () => 'デコード後のリンク先に禁止された NUL バイトが含まれています。',
+      ko: () => '디코딩된 링크 대상에 금지된 NUL 바이트가 포함되어 있습니다.',
+      es: () => 'El destino del enlace decodificado contiene un byte NUL prohibido.',
+    },
+    remediation: {
+      en: (p) => `Remove encoded NUL bytes and point ${p.path}:${p.line} to a tracked path inside the repository.`,
+      zh: (p) => `請移除編碼後的 NUL 位元組，並將 ${p.path}:${p.line} 指向儲存庫內受追蹤的路徑。`,
+      id: (p) => `Hapus bita NUL terkode dan arahkan ${p.path}:${p.line} ke jalur terlacak di dalam repositori.`,
+      ja: (p) => `エンコードされた NUL バイトを削除し、${p.path}:${p.line} を追跡対象パスに向けてください。`,
+      ko: (p) => `인코딩된 NUL 바이트를 제거하고 ${p.path}:${p.line} 를 저장소 내 추적 경로로 지정하세요.`,
+      es: (p) => `Elimine los bytes NUL codificados y apunte ${p.path}:${p.line} a una ruta rastreada del repositorio.`,
+    },
+  },
+  absoluteLinkPath: {
+    message: {
+      en: (p) => `Absolute link path "${p.target}" is disallowed; documentation links must be relative and stay within --root.`,
+      zh: (p) => `不允許絕對路徑連結 "${p.target}"；文件連結必須為相對路徑且位於 --root 內。`,
+      id: (p) => `Jalur tautan absolut "${p.target}" tidak diizinkan; tautan dokumentasi harus relatif dan tetap di dalam --root.`,
+      ja: (p) => `絶対パスリンク "${p.target}" は許可されていません。ドキュメントリンクは --root 内の相対パスにしてください。`,
+      ko: (p) => `절대 경로 링크 "${p.target}" 는 허용되지 않습니다. 문서 링크는 --root 내부의 상대 경로여야 합니다.`,
+      es: (p) => `La ruta absoluta "${p.target}" no está permitida; los enlaces deben ser relativos y permanecer dentro de --root.`,
+    },
+    remediation: {
+      en: (p) => `Rewrite "${p.target}" at ${p.path}:${p.line} as a relative path inside the repository root.`,
+      zh: (p) => `請將 ${p.path}:${p.line} 的 "${p.target}" 改寫為儲存庫根目錄內的相對路徑。`,
+      id: (p) => `Tulis ulang "${p.target}" di ${p.path}:${p.line} sebagai jalur relatif di dalam akar repositori.`,
+      ja: (p) => `${p.path}:${p.line} の "${p.target}" をリポジトリルート内の相対パスに書き換えてください。`,
+      ko: (p) => `${p.path}:${p.line} 의 "${p.target}" 를 저장소 루트 내 상대 경로로 수정하세요.`,
+      es: (p) => `Reescriba "${p.target}" en ${p.path}:${p.line} como una ruta relativa dentro de la raíz del repositorio.`,
+    },
+  },
+  linkEscapesRoot: {
+    message: {
+      en: (p) => `Relative link "${p.target}" escapes repository root.`,
+      zh: (p) => `相對連結 "${p.target}" 超出儲存庫根目錄範圍。`,
+      id: (p) => `Tautan relatif "${p.target}" keluar dari akar repositori.`,
+      ja: (p) => `相対リンク "${p.target}" がリポジトリルート外を参照しています。`,
+      ko: (p) => `상대 링크 "${p.target}" 가 저장소 루트를 벗어납니다.`,
+      es: (p) => `El enlace relativo "${p.target}" escapa de la raíz del repositorio.`,
+    },
+    remediation: {
+      en: (p) => `Restrict "${p.target}" at ${p.path}:${p.line} to a target inside the repository root.`,
+      zh: (p) => `請將 ${p.path}:${p.line} 的 "${p.target}" 限制在儲存庫根目錄內的目標。`,
+      id: (p) => `Batasi "${p.target}" di ${p.path}:${p.line} ke target di dalam akar repositori.`,
+      ja: (p) => `${p.path}:${p.line} の "${p.target}" をリポジトリルート内の対象に限定してください。`,
+      ko: (p) => `${p.path}:${p.line} 의 "${p.target}" 를 저장소 루트 내부 대상으로 제한하세요.`,
+      es: (p) => `Restrinja "${p.target}" en ${p.path}:${p.line} a un destino dentro de la raíz del repositorio.`,
+    },
+  },
+  missingLinkTarget: {
+    message: {
+      en: (p) => `Relative link target "${p.target}" does not exist.`,
+      zh: (p) => `相對連結目標 "${p.target}" 不存在。`,
+      id: (p) => `Target tautan relatif "${p.target}" tidak ada.`,
+      ja: (p) => `相対リンク先 "${p.target}" が存在しません。`,
+      ko: (p) => `상대 링크 대상 "${p.target}" 이(가) 존재하지 않습니다.`,
+      es: (p) => `El destino del enlace relativo "${p.target}" no existe.`,
+    },
+    remediation: {
+      en: (p) => `Update "${p.target}" at ${p.path}:${p.line} to an existing tracked file or restore the missing target.`,
+      zh: (p) => `請將 ${p.path}:${p.line} 的 "${p.target}" 更新為現有受追蹤檔案，或補回遺失的目標。`,
+      id: (p) => `Perbarui "${p.target}" di ${p.path}:${p.line} ke berkas terlacak yang ada atau pulihkan target yang hilang.`,
+      ja: (p) => `${p.path}:${p.line} の "${p.target}" を既存の追跡ファイルに更新するか、欠落した対象を復元してください。`,
+      ko: (p) => `${p.path}:${p.line} 의 "${p.target}" 를 존재하는 추적 파일로 업데이트하거나 누락된 대상을 복원하세요.`,
+      es: (p) => `Actualice "${p.target}" en ${p.path}:${p.line} a un archivo rastreado existente o restaure el destino faltante.`,
+    },
+  },
+  symlinkEscapesRoot: {
+    message: {
+      en: (p) => `Relative link "${p.target}" traverses a symbolic link escaping repository root.`,
+      zh: (p) => `相對連結 "${p.target}" 經過符號連結逃逸出儲存庫根目錄。`,
+      id: (p) => `Tautan relatif "${p.target}" melewati tautan simbolik yang keluar dari akar repositori.`,
+      ja: (p) => `相対リンク "${p.target}" がシンボリックリンクを経由してリポジトリルート外を参照しています。`,
+      ko: (p) => `상대 링크 "${p.target}" 가 심볼릭 링크를 통해 저장소 루트 외부로 벗어납니다.`,
+      es: (p) => `El enlace relativo "${p.target}" atraviesa un enlace simbólico fuera de la raíz del repositorio.`,
+    },
+    remediation: {
+      en: (p) => `Point "${p.target}" at ${p.path}:${p.line} directly to a regular tracked file inside the repository.`,
+      zh: (p) => `請將 ${p.path}:${p.line} 的 "${p.target}" 直接指向儲存庫內的一般受追蹤檔案。`,
+      id: (p) => `Arahkan "${p.target}" di ${p.path}:${p.line} langsung ke berkas biasa terlacak di dalam repositori.`,
+      ja: (p) => `${p.path}:${p.line} の "${p.target}" をリポジトリ内の通常の追跡ファイルに直接向けてください。`,
+      ko: (p) => `${p.path}:${p.line} 의 "${p.target}" 를 저장소 내부의 일반 추적 파일로 직접 연결하세요.`,
+      es: (p) => `Apunte "${p.target}" en ${p.path}:${p.line} directamente a un archivo regular rastreado del repositorio.`,
+    },
+  },
+  symlinkLinkBlocked: {
+    message: {
+      en: (p) => `Relative link "${p.target}" points to a symbolic link, which fail-closed garden checks do not follow.`,
+      zh: (p) => `相對連結 "${p.target}" 指向符號連結；預設關閉（fail-closed）檢查不跟隨符號連結。`,
+      id: (p) => `Tautan relatif "${p.target}" mengarah ke tautan simbolik yang tidak diikuti oleh pemeriksaan fail-closed.`,
+      ja: (p) => `相対リンク "${p.target}" はシンボリックリンクを指しており、fail-closed 検査では追跡されません。`,
+      ko: (p) => `상대 링크 "${p.target}" 가 심볼릭 링크를 가리키며 fail-closed 검사는 이를 따라가지 않습니다.`,
+      es: (p) => `El enlace relativo "${p.target}" apunta a un enlace simbólico, que la verificación fail-closed no sigue.`,
+    },
+    remediation: {
+      en: (p) => `Point "${p.target}" at ${p.path}:${p.line} directly to a regular tracked file inside the repository.`,
+      zh: (p) => `請將 ${p.path}:${p.line} 的 "${p.target}" 直接指向儲存庫內的一般受追蹤檔案。`,
+      id: (p) => `Arahkan "${p.target}" di ${p.path}:${p.line} langsung ke berkas biasa terlacak di dalam repositori.`,
+      ja: (p) => `${p.path}:${p.line} の "${p.target}" をリポジトリ内の通常の追跡ファイルに直接向けてください。`,
+      ko: (p) => `${p.path}:${p.line} 의 "${p.target}" 를 저장소 내부의 일반 추적 파일로 직접 연결하세요.`,
+      es: (p) => `Apunte "${p.target}" en ${p.path}:${p.line} directamente a un archivo regular rastreado del repositorio.`,
+    },
+  },
+  resolvedEscapesRoot: {
+    message: {
+      en: (p) => `Resolved link "${p.target}" escapes canonical repository root.`,
+      zh: (p) => `解析後的連結 "${p.target}" 超出正規化儲存庫根目錄。`,
+      id: (p) => `Tautan terurai "${p.target}" keluar dari akar repositori kanonik.`,
+      ja: (p) => `解決後のリンク "${p.target}" が正規のリポジトリルート外に出ています。`,
+      ko: (p) => `해석된 링크 "${p.target}" 가 정규 저장소 루트를 벗어납니다.`,
+      es: (p) => `El enlace resuelto "${p.target}" escapa de la raíz canónica del repositorio.`,
+    },
+    remediation: {
+      en: (p) => `Point "${p.target}" at ${p.path}:${p.line} to a tracked path inside the repository.`,
+      zh: (p) => `請將 ${p.path}:${p.line} 的 "${p.target}" 指向儲存庫內受追蹤的路徑。`,
+      id: (p) => `Arahkan "${p.target}" di ${p.path}:${p.line} ke jalur terlacak di dalam repositori.`,
+      ja: (p) => `${p.path}:${p.line} の "${p.target}" をリポジトリ内の追跡パスに向けてください。`,
+      ko: (p) => `${p.path}:${p.line} 의 "${p.target}" 를 저장소 내 추적 경로로 지정하세요.`,
+      es: (p) => `Apunte "${p.target}" en ${p.path}:${p.line} a una ruta rastreada dentro del repositorio.`,
+    },
+  },
+  missingNavHeader: {
+    message: {
+      en: (p) => `Human-maintained ${p.ext} file is missing the repository navigation header ("檔案用途：") in its opening lines.`,
+      zh: (p) => `人工維護的 ${p.ext} 檔案開頭缺少儲存庫導覽標頭（「檔案用途：」）。`,
+      id: (p) => `Berkas ${p.ext} yang dikelola manusia tidak memiliki tajuk navigasi repositori ("檔案用途：") di baris pembukanya.`,
+      ja: (p) => `人間が保守する ${p.ext} ファイルの先頭にリポジトリナビゲーションヘッダー（"檔案用途："）がありません。`,
+      ko: (p) => `사람이 관리하는 ${p.ext} 파일의 첫 부분에 저장소 탐색 헤더("檔案用途：")가 없습니다.`,
+      es: (p) => `Al archivo ${p.ext} mantenido manualmente le falta el encabezado de navegación ("檔案用途：") en sus primeras líneas.`,
+    },
+    remediation: {
+      en: (p) => `Add a concise Traditional Chinese navigation header (${p.exampleHeader}) at the top of ${p.path}.`,
+      zh: (p) => `請於 ${p.path} 頂部補上簡潔的繁體中文導覽標頭（${p.exampleHeader}）。`,
+      id: (p) => `Tambahkan tajuk navigasi Bahasa Mandarin Tradisional singkat (${p.exampleHeader}) di bagian atas ${p.path}.`,
+      ja: (p) => `${p.path} の先頭に簡潔な繁体字中国語のナビゲーションヘッダー（${p.exampleHeader}）を追加してください。`,
+      ko: (p) => `${p.path} 상단에 간결한 번체 중국어 탐색 헤더(${p.exampleHeader})를 추가하세요.`,
+      es: (p) => `Agregue un encabezado de navegación conciso en chino tradicional (${p.exampleHeader}) al inicio de ${p.path}.`,
+    },
+  },
+  missingBenchWaveResult: {
+    message: {
+      en: () => 'Cannot parse authoritative "Result: **N/N**" adversarial benchmark total from docs/adversarial-benchmark.md.',
+      zh: () => '無法從 docs/adversarial-benchmark.md 解析權威的「Result: **N/N**」對抗基準題數。',
+      id: () => 'Tidak dapat mengurai total tolok ukur adversarial otoritatif "Result: **N/N**" dari docs/adversarial-benchmark.md.',
+      ja: () => 'docs/adversarial-benchmark.md から権威ある "Result: **N/N**" の対抗ベンチマーク総数を解析できません。',
+      ko: () => 'docs/adversarial-benchmark.md 에서 권위 있는 "Result: **N/N**" 적대적 벤치마크 총계를 파싱할 수 없습니다.',
+      es: () => 'No se puede analizar el total autoritativo "Result: **N/N**" del benchmark adversarial en docs/adversarial-benchmark.md.',
+    },
+    remediation: {
+      en: () => 'Ensure docs/adversarial-benchmark.md records the latest wave result as "Result: **N/N** benchmark cases pass".',
+      zh: () => '請確保 docs/adversarial-benchmark.md 以「Result: **N/N** benchmark cases pass」格式記錄最新一輪結果。',
+      id: () => 'Pastikan docs/adversarial-benchmark.md mencatat hasil gelombang terbaru sebagai "Result: **N/N** benchmark cases pass".',
+      ja: () => 'docs/adversarial-benchmark.md に最新ウェーブの結果を "Result: **N/N** benchmark cases pass" として記載してください。',
+      ko: () => 'docs/adversarial-benchmark.md 에 최신 웨이브 결과를 "Result: **N/N** benchmark cases pass" 형식으로 기록하세요.',
+      es: () => 'Asegúrese de que docs/adversarial-benchmark.md registre el resultado más reciente como "Result: **N/N** benchmark cases pass".',
+    },
+  },
+  incompleteLatestWave: {
+    message: {
+      en: (p) => `Latest adversarial benchmark wave reports ${p.passed}/${p.total} (not a 100% pass).`,
+      zh: (p) => `最新一輪對抗基準回報 ${p.passed}/${p.total}（未達 100% 全數通過）。`,
+      id: (p) => `Gelombang tolok ukur adversarial terbaru melaporkan ${p.passed}/${p.total} (bukan kelulusan 100%).`,
+      ja: (p) => `最新の対抗ベンチマークウェーブが ${p.passed}/${p.total}（100% 合格未満）を報告しています。`,
+      ko: (p) => `최신 적대적 벤치마크 웨이브가 ${p.passed}/${p.total}(100% 통과 아님)를 보고합니다.`,
+      es: (p) => `La última tanda del benchmark adversarial informa ${p.passed}/${p.total} (no es 100% aprobado).`,
+    },
+    remediation: {
+      en: (p) => `Fix failing adversarial benchmark regressions so ${p.path}:${p.line} reaches ${p.total}/${p.total} before claiming full pass in READMEs.`,
+      zh: (p) => `請先修復失敗的對抗基準回歸案例，使 ${p.path}:${p.line} 達到 ${p.total}/${p.total}，再於 README 宣稱全數通過。`,
+      id: (p) => `Perbaiki regresi tolok ukur adversarial yang gagal agar ${p.path}:${p.line} mencapai ${p.total}/${p.total} sebelum mengklaim lulus penuh di README.`,
+      ja: (p) => `README で全件合格を記載する前に、失敗している回帰ケースを修正して ${p.path}:${p.line} を ${p.total}/${p.total} にしてください。`,
+      ko: (p) => `README에서 전체 통과를 명시하기 전에 실패한 회귀 케이스를 수정하여 ${p.path}:${p.line} 이 ${p.total}/${p.total} 에 도달하도록 하세요.`,
+      es: (p) => `Corrija las regresiones fallidas del benchmark para que ${p.path}:${p.line} alcance ${p.total}/${p.total} antes de declarar aprobación total.`,
+    },
+  },
+  verificationCiteDrift: {
+    message: {
+      en: (p) => `Verification summary cites ${p.count} adversarial benchmark cases, contradicting latest Wave total ${p.latestTotal} (line ${p.waveLine}).`,
+      zh: (p) => `驗證摘要引用 ${p.count} 題對抗基準案例，與最新一輪總數 ${p.latestTotal}（第 ${p.waveLine} 行）不一致。`,
+      id: (p) => `Ringkasan verifikasi menyebut ${p.count} kasus tolok ukur adversarial, bertentangan dengan total gelombang terbaru ${p.latestTotal} (baris ${p.waveLine}).`,
+      ja: (p) => `検証要約が ${p.count} 件のベンチマークケースを引用しており、最新ウェーブ総数 ${p.latestTotal}（${p.waveLine} 行目）と矛盾しています。`,
+      ko: (p) => `검증 요약이 ${p.count}개 케이스를 인용하여 최신 웨이브 총계 ${p.latestTotal}(${p.waveLine}행)와 모순됩니다.`,
+      es: (p) => `El resumen de verificación cita ${p.count} casos, contradiciendo el total más reciente ${p.latestTotal} (línea ${p.waveLine}).`,
+    },
+    remediation: {
+      en: (p) => `Align ${p.path}:${p.line} with the authoritative benchmark total (${p.latestTotal}).`,
+      zh: (p) => `請將 ${p.path}:${p.line} 與權威對抗基準總數（${p.latestTotal}）對齊。`,
+      id: (p) => `Selaraskan ${p.path}:${p.line} dengan total tolok ukur otoritatif (${p.latestTotal}).`,
+      ja: (p) => `${p.path}:${p.line} を権威あるベンチマーク総数（${p.latestTotal}）に合わせてください。`,
+      ko: (p) => `${p.path}:${p.line} 를 권위 있는 벤치마크 총계(${p.latestTotal})와 일치시키세요.`,
+      es: (p) => `Alinee ${p.path}:${p.line} con el total autoritativo del benchmark (${p.latestTotal}).`,
+    },
+  },
+  missingBenchTestFile: {
+    message: {
+      en: () => 'docs/adversarial-benchmark.md cites tests/unit/adversarial-benchmark.test.ts, but that test file is missing.',
+      zh: () => 'docs/adversarial-benchmark.md 引用了 tests/unit/adversarial-benchmark.test.ts，但該測試檔不存在。',
+      id: () => 'docs/adversarial-benchmark.md menyebut tests/unit/adversarial-benchmark.test.ts, tetapi berkas uji tersebut hilang.',
+      ja: () => 'docs/adversarial-benchmark.md が tests/unit/adversarial-benchmark.test.ts を参照していますが、そのテストファイルが見つかりません。',
+      ko: () => 'docs/adversarial-benchmark.md 가 tests/unit/adversarial-benchmark.test.ts 를 인용하지만 해당 테스트 파일이 없습니다.',
+      es: () => 'docs/adversarial-benchmark.md cita tests/unit/adversarial-benchmark.test.ts, pero falta ese archivo de prueba.',
+    },
+    remediation: {
+      en: () => 'Restore tests/unit/adversarial-benchmark.test.ts or update the verification path in docs/adversarial-benchmark.md.',
+      zh: () => '請還原 tests/unit/adversarial-benchmark.test.ts 或更新 docs/adversarial-benchmark.md 中的驗證路徑。',
+      id: () => 'Pulihkan tests/unit/adversarial-benchmark.test.ts atau perbarui jalur verifikasi di docs/adversarial-benchmark.md.',
+      ja: () => 'tests/unit/adversarial-benchmark.test.ts を復元するか、docs/adversarial-benchmark.md の検証パスを更新してください。',
+      ko: () => 'tests/unit/adversarial-benchmark.test.ts 를 복원하거나 docs/adversarial-benchmark.md 의 검증 경로를 업데이트하세요.',
+      es: () => 'Restaure tests/unit/adversarial-benchmark.test.ts o actualice la ruta de verificación en docs/adversarial-benchmark.md.',
+    },
+  },
+  emptyBenchTestSuite: {
+    message: {
+      en: (p) => `Benchmark suite ${p.path} contains 0 executable test() definitions while docs/adversarial-benchmark.md claims ${p.latestTotal} cases.`,
+      zh: (p) => `基準測試套件 ${p.path} 包含 0 個可執行的 test() 定義，但 docs/adversarial-benchmark.md 宣稱有 ${p.latestTotal} 題。`,
+      id: (p) => `Rangkaian tolok ukur ${p.path} berisi 0 definisi test() yang dapat dijalankan sedangkan docs/adversarial-benchmark.md mengklaim ${p.latestTotal} kasus.`,
+      ja: (p) => `ベンチマークスイート ${p.path} に実行可能な test() 定義が 0 件ですが、docs/adversarial-benchmark.md は ${p.latestTotal} 件と記載しています。`,
+      ko: (p) => `벤치마크 스위트 ${p.path} 에 실행 가능한 test() 정의가 0개이지만 docs/adversarial-benchmark.md 는 ${p.latestTotal}개 케이스를 명시합니다.`,
+      es: (p) => `La suite ${p.path} contiene 0 definiciones test() ejecutables mientras docs/adversarial-benchmark.md declara ${p.latestTotal} casos.`,
+    },
+    remediation: {
+      en: (p) => `Restore executable benchmark test cases in ${p.path} or update docs/adversarial-benchmark.md.`,
+      zh: (p) => `請於 ${p.path} 還原可執行的基準測試案例，或更新 docs/adversarial-benchmark.md。`,
+      id: (p) => `Pulihkan kasus uji tolok ukur yang dapat dijalankan di ${p.path} atau perbarui docs/adversarial-benchmark.md.`,
+      ja: (p) => `${p.path} に実行可能なベンチマークテストを復元するか、docs/adversarial-benchmark.md を更新してください。`,
+      ko: (p) => `${p.path} 에 실행 가능한 벤치마크 테스트 케이스를 복원하거나 docs/adversarial-benchmark.md 를 업데이트하세요.`,
+      es: (p) => `Restaure los casos de prueba ejecutables en ${p.path} o actualice docs/adversarial-benchmark.md.`,
+    },
+  },
+  unbackedBadge: {
+    message: {
+      en: (p) => `Adversarial benchmark badge (${p.left}/${p.right}) has no backing docs/adversarial-benchmark.md authoritative report.`,
+      zh: (p) => `對抗基準徽章（${p.left}/${p.right}）缺少對應的 docs/adversarial-benchmark.md 權威報告支撐。`,
+      id: (p) => `Lencana tolok ukur adversarial (${p.left}/${p.right}) tidak memiliki laporan otoritatif docs/adversarial-benchmark.md.`,
+      ja: (p) => `対抗ベンチマークバッジ（${p.left}/${p.right}）に対応する docs/adversarial-benchmark.md の根拠レポートがありません。`,
+      ko: (p) => `적대적 벤치마크 배지(${p.left}/${p.right})를 뒷받침하는 docs/adversarial-benchmark.md 보고서가 없습니다.`,
+      es: (p) => `La insignia del benchmark adversarial (${p.left}/${p.right}) no tiene informe de respaldo en docs/adversarial-benchmark.md.`,
+    },
+    remediation: {
+      en: (p) => `Restore docs/adversarial-benchmark.md or remove the unbacked benchmark badge at ${p.path}:${p.line}.`,
+      zh: (p) => `請還原 docs/adversarial-benchmark.md 或移除 ${p.path}:${p.line} 無報告支撐的基準徽章。`,
+      id: (p) => `Pulihkan docs/adversarial-benchmark.md atau hapus lencana tanpa rujukan di ${p.path}:${p.line}.`,
+      ja: (p) => `docs/adversarial-benchmark.md を復元するか、${p.path}:${p.line} の根拠のないバッジを削除してください。`,
+      ko: (p) => `docs/adversarial-benchmark.md 를 복원하거나 ${p.path}:${p.line} 의 근거 없는 배지를 제거하세요.`,
+      es: (p) => `Restaure docs/adversarial-benchmark.md o elimine la insignia sin respaldo en ${p.path}:${p.line}.`,
+    },
+  },
+  badgeDrift: {
+    message: {
+      en: (p) => `Adversarial badge reports ${p.left}/${p.right}, drifting from docs/adversarial-benchmark.md (${p.total}/${p.total}).`,
+      zh: (p) => `對抗基準徽章顯示 ${p.left}/${p.right}，與 docs/adversarial-benchmark.md（${p.total}/${p.total}）不一致。`,
+      id: (p) => `Lencana adversarial melaporkan ${p.left}/${p.right}, menyimpang dari docs/adversarial-benchmark.md (${p.total}/${p.total}).`,
+      ja: (p) => `対抗ベンチマークバッジが ${p.left}/${p.right} となっており、docs/adversarial-benchmark.md（${p.total}/${p.total}）から乖離しています。`,
+      ko: (p) => `적대적 배지가 ${p.left}/${p.right} 로 표시되어 docs/adversarial-benchmark.md (${p.total}/${p.total})와 불일치합니다.`,
+      es: (p) => `La insignia adversarial indica ${p.left}/${p.right}, desviándose de docs/adversarial-benchmark.md (${p.total}/${p.total}).`,
+    },
+    remediation: {
+      en: (p) => `Update the adversarial benchmark badge at ${p.path}:${p.line} to ${p.total}%2F${p.total}.`,
+      zh: (p) => `請將 ${p.path}:${p.line} 的對抗基準徽章更新為 ${p.total}%2F${p.total}。`,
+      id: (p) => `Perbarui lencana tolok ukur adversarial di ${p.path}:${p.line} menjadi ${p.total}%2F${p.total}.`,
+      ja: (p) => `${p.path}:${p.line} の対抗ベンチマークバッジを ${p.total}%2F${p.total} に更新してください。`,
+      ko: (p) => `${p.path}:${p.line} 의 적대적 벤치마크 배지를 ${p.total}%2F${p.total} 로 업데이트하세요.`,
+      es: (p) => `Actualice la insignia del benchmark adversarial en ${p.path}:${p.line} a ${p.total}%2F${p.total}.`,
+    },
+  },
+  unbackedHeading: {
+    message: {
+      en: (p) => `Adversarial benchmark heading (${p.count}) has no backing docs/adversarial-benchmark.md authoritative report.`,
+      zh: (p) => `對抗基準章節標題（${p.count}）缺少對應的 docs/adversarial-benchmark.md 權威報告。`,
+      id: (p) => `Tajuk tolok ukur adversarial (${p.count}) tidak memiliki laporan otoritatif docs/adversarial-benchmark.md.`,
+      ja: (p) => `対抗ベンチマーク見出し（${p.count}）に対応する docs/adversarial-benchmark.md レポートがありません。`,
+      ko: (p) => `적대적 벤치마크 제목(${p.count})을 뒷받침하는 docs/adversarial-benchmark.md 보고서가 없습니다.`,
+      es: (p) => `El encabezado del benchmark adversarial (${p.count}) no tiene informe en docs/adversarial-benchmark.md.`,
+    },
+    remediation: {
+      en: (p) => `Restore docs/adversarial-benchmark.md or remove the unbacked benchmark section at ${p.path}:${p.line}.`,
+      zh: (p) => `請還原 docs/adversarial-benchmark.md 或移除 ${p.path}:${p.line} 無報告支撐的章節。`,
+      id: (p) => `Pulihkan docs/adversarial-benchmark.md atau hapus bagian tanpa rujukan di ${p.path}:${p.line}.`,
+      ja: (p) => `docs/adversarial-benchmark.md を復元するか、${p.path}:${p.line} のセクションを削除してください。`,
+      ko: (p) => `docs/adversarial-benchmark.md 를 복원하거나 ${p.path}:${p.line} 의 섹션을 제거하세요.`,
+      es: (p) => `Restaure docs/adversarial-benchmark.md o elimine la sección sin respaldo en ${p.path}:${p.line}.`,
+    },
+  },
+  headingCountDrift: {
+    message: {
+      en: (p) => `Section heading cites ${p.count} adversarial cases, drifting from docs/adversarial-benchmark.md (${p.total}).`,
+      zh: (p) => `章節標題引用 ${p.count} 題對抗案例，與 docs/adversarial-benchmark.md（${p.total}）不一致。`,
+      id: (p) => `Tajuk bagian menyebut ${p.count} kasus adversarial, menyimpang dari docs/adversarial-benchmark.md (${p.total}).`,
+      ja: (p) => `セクション見出しが ${p.count} 件を引用しており、docs/adversarial-benchmark.md（${p.total}）から乖離しています。`,
+      ko: (p) => `섹션 제목이 ${p.count}개 케이스를 인용하여 docs/adversarial-benchmark.md (${p.total})와 불일치합니다.`,
+      es: (p) => `El encabezado cita ${p.count} casos adversariales, desviándose de docs/adversarial-benchmark.md (${p.total}).`,
+    },
+    remediation: {
+      en: (p) => `Update the heading at ${p.path}:${p.line} to ${p.total}.`,
+      zh: (p) => `請將 ${p.path}:${p.line} 的標題數字更新為 ${p.total}。`,
+      id: (p) => `Perbarui tajuk di ${p.path}:${p.line} menjadi ${p.total}.`,
+      ja: (p) => `${p.path}:${p.line} の見出しを ${p.total} に更新してください。`,
+      ko: (p) => `${p.path}:${p.line} 의 제목을 ${p.total} 로 업데이트하세요.`,
+      es: (p) => `Actualice el encabezado en ${p.path}:${p.line} a ${p.total}.`,
+    },
+  },
+  proseRatioDrift: {
+    message: {
+      en: (p) => `Section prose cites stale headline benchmark total ${p.val}/${p.val} instead of ${p.total}/${p.total}.`,
+      zh: (p) => `章節內文引用過期的對抗基準總數 ${p.val}/${p.val}（應為 ${p.total}/${p.total}）。`,
+      id: (p) => `Teks bagian menyebut total tolok ukur usang ${p.val}/${p.val}, bukan ${p.total}/${p.total}.`,
+      ja: (p) => `本文が古いベンチマーク総数 ${p.val}/${p.val}（正しくは ${p.total}/${p.total}）を記載しています。`,
+      ko: (p) => `본문이 최신 ${p.total}/${p.total} 대신 오래된 벤치마크 총계 ${p.val}/${p.val} 를 인용합니다.`,
+      es: (p) => `El texto cita un total desactualizado ${p.val}/${p.val} en lugar de ${p.total}/${p.total}.`,
+    },
+    remediation: {
+      en: (p) => `Update ${p.path}:${p.line} to ${p.total}/${p.total} (or explicitly tie ${p.val}/${p.val} to its historical Round 1-4 clause).`,
+      zh: (p) => `請將 ${p.path}:${p.line} 更新為 ${p.total}/${p.total}（或明確標註 ${p.val}/${p.val} 屬於第 1-4 輪歷史數據）。`,
+      id: (p) => `Perbarui ${p.path}:${p.line} menjadi ${p.total}/${p.total} (atau kaitkan ${p.val}/${p.val} secara eksplisit ke klausa riwayat Round 1-4).`,
+      ja: (p) => `${p.path}:${p.line} を ${p.total}/${p.total} に更新してください（または ${p.val}/${p.val} を過去の Round 1-4 履歴節として明記してください）。`,
+      ko: (p) => `${p.path}:${p.line} 를 ${p.total}/${p.total} 로 업데이트하거나 ${p.val}/${p.val} 를 과거 Round 1-4 이력 절에 명시적으로 연결하세요.`,
+      es: (p) => `Actualice ${p.path}:${p.line} a ${p.total}/${p.total} (o vincule explícitamente ${p.val}/${p.val} a su cláusula histórica Round 1-4).`,
+    },
+  },
+  missingAuthoritativeRatio: {
+    message: {
+      en: (p) => `Adversarial benchmark section does not state the current ${p.total}/${p.total} pass total from docs/adversarial-benchmark.md.`,
+      zh: (p) => `對抗基準章節未載明 docs/adversarial-benchmark.md 目前的 ${p.total}/${p.total} 通過總數。`,
+      id: (p) => `Bagian tolok ukur adversarial tidak mencantumkan total kelulusan saat ini ${p.total}/${p.total} dari docs/adversarial-benchmark.md.`,
+      ja: (p) => `対抗ベンチマークセクションに docs/adversarial-benchmark.md の現在の合格総数 ${p.total}/${p.total} が記載されていません。`,
+      ko: (p) => `적대적 벤치마크 섹션에 docs/adversarial-benchmark.md 의 현재 통과 총계 ${p.total}/${p.total} 가 명시되어 있지 않습니다.`,
+      es: (p) => `La sección del benchmark adversarial no indica el total actual ${p.total}/${p.total} de docs/adversarial-benchmark.md.`,
+    },
+    remediation: {
+      en: (p) => `Include the verified ${p.total}/${p.total} benchmark result in ${p.path}:${p.line}.`,
+      zh: (p) => `請於 ${p.path}:${p.line} 補上已驗證的 ${p.total}/${p.total} 基準測試結果。`,
+      id: (p) => `Sertakan hasil tolok ukur terverifikasi ${p.total}/${p.total} di ${p.path}:${p.line}.`,
+      ja: (p) => `${p.path}:${p.line} に検証済みの ${p.total}/${p.total} ベンチマーク結果を含めてください。`,
+      ko: (p) => `${p.path}:${p.line} 에 검증된 ${p.total}/${p.total} 벤치마크 결과를 포함하세요.`,
+      es: (p) => `Incluya el resultado verificado ${p.total}/${p.total} en ${p.path}:${p.line}.`,
+    },
+  },
+  badgeWithoutHeading: {
+    message: {
+      en: (p) => `README includes an adversarial benchmark badge at line ${p.line} without a matching benchmark section heading.`,
+      zh: (p) => `README 第 ${p.line} 行包含對抗基準徽章，卻缺少對應的對抗基準章節標題。`,
+      id: (p) => `README menyertakan lencana tolok ukur adversarial pada baris ${p.line} tanpa tajuk bagian tolok ukur yang cocok.`,
+      ja: (p) => `README の ${p.line} 行目に対抗ベンチマークバッジがありますが、対応するセクション見出しがありません。`,
+      ko: (p) => `README ${p.line}행에 적대적 벤치마크 배지가 있으나 일치하는 벤치마크 섹션 제목이 없습니다.`,
+      es: (p) => `El README incluye una insignia de benchmark adversarial en la línea ${p.line} sin un encabezado de sección correspondiente.`,
+    },
+    remediation: {
+      en: (p) => `Add or restore "${p.expectedHeading}" in ${p.path} so badge and prose metrics stay synchronized.`,
+      zh: (p) => `請於 ${p.path} 新增或還原「${p.expectedHeading}」，使徽章與內文指標保持同步。`,
+      id: (p) => `Tambahkan atau pulihkan "${p.expectedHeading}" di ${p.path} agar metrik lencana dan teks tetap sinkron.`,
+      ja: (p) => `バッジと本文の指標を同期させるため、${p.path} に "${p.expectedHeading}" を追加または復元してください。`,
+      ko: (p) => `배지와 본문 지표가 동기화되도록 ${p.path} 에 "${p.expectedHeading}" 를 추가하거나 복원하세요.`,
+      es: (p) => `Agregue o restaure "${p.expectedHeading}" en ${p.path} para mantener sincronizados la insignia y el texto.`,
+    },
+  },
+  empiricalInvalidJson: {
+    message: {
+      en: () => 'docs/data/empirical-150-summary.json is not valid JSON.',
+      zh: () => 'docs/data/empirical-150-summary.json 不是合法的 JSON。',
+      id: () => 'docs/data/empirical-150-summary.json bukan JSON yang valid.',
+      ja: () => 'docs/data/empirical-150-summary.json が有効な JSON ではありません。',
+      ko: () => 'docs/data/empirical-150-summary.json 이 유효한 JSON이 아닙니다.',
+      es: () => 'docs/data/empirical-150-summary.json no es un JSON válido.',
+    },
+    remediation: {
+      en: (p) => `Fix or regenerate ${p.path} so README empirical metrics can be verified.`,
+      zh: (p) => `請修正或重新產生 ${p.path}，以供驗證 README 的實證審計數據。`,
+      id: (p) => `Perbaiki atau buat ulang ${p.path} agar metrik empiris README dapat diverifikasi.`,
+      ja: (p) => `README の実証メトリクスを検証できるよう、${p.path} を修正または再生成してください。`,
+      ko: (p) => `README 실증 지표를 검증할 수 있도록 ${p.path} 를 수정하거나 재생성하세요.`,
+      es: (p) => `Corrija o regenere ${p.path} para poder verificar las métricas empíricas del README.`,
+    },
+  },
+  empiricalMissingSchema: {
+    message: {
+      en: () => 'docs/data/empirical-150-summary.json is missing required studyScope.totalMergedPrs or aggregate count fields needed to verify README empirical callouts.',
+      zh: () => 'docs/data/empirical-150-summary.json 缺少驗證 README 實證摘要所需的 studyScope.totalMergedPrs 或 aggregate 統計欄位。',
+      id: () => 'docs/data/empirical-150-summary.json kehilangan bidang studyScope.totalMergedPrs atau hitungan aggregate yang diperlukan untuk memverifikasi kutipan empiris README.',
+      ja: () => 'README の実証コールアウト検証に必要な studyScope.totalMergedPrs または aggregate 集計フィールドが docs/data/empirical-150-summary.json に不足しています。',
+      ko: () => 'README 실증 요약을 검증하는 데 필요한 studyScope.totalMergedPrs 또는 aggregate 집계 필드가 docs/data/empirical-150-summary.json 에 누락되었습니다.',
+      es: () => 'A docs/data/empirical-150-summary.json le faltan campos obligatorios studyScope.totalMergedPrs o aggregate para verificar el README.',
+    },
+    remediation: {
+      en: (p) => `Restore complete studyScope and aggregate summary fields in ${p.path}.`,
+      zh: (p) => `請於 ${p.path} 補齊完整的 studyScope 與 aggregate 統計欄位。`,
+      id: (p) => `Pulihkan bidang ringkasan studyScope dan aggregate secara lengkap di ${p.path}.`,
+      ja: (p) => `${p.path} の studyScope および aggregate フィールドを完全に復元してください。`,
+      ko: (p) => `${p.path} 의 studyScope 및 aggregate 요약 필드를 완전히 복원하세요.`,
+      es: (p) => `Restaure los campos completos studyScope y aggregate en ${p.path}.`,
+    },
+  },
+  empiricalRatioDrift: {
+    message: {
+      en: (p) => `Empirical audit ratio (${p.left} / ${p.right}) does not match docs/data/empirical-150-summary.json.`,
+      zh: (p) => `實證審計比例（${p.left} / ${p.right}）與 docs/data/empirical-150-summary.json 不符。`,
+      id: (p) => `Rasio audit empiris (${p.left} / ${p.right}) tidak cocok dengan docs/data/empirical-150-summary.json.`,
+      ja: (p) => `実証監査比率（${p.left} / ${p.right}）が docs/data/empirical-150-summary.json と一致しません。`,
+      ko: (p) => `실증 감사 비율(${p.left} / ${p.right})이 docs/data/empirical-150-summary.json 과 일치하지 않습니다.`,
+      es: (p) => `La proporción de auditoría empírica (${p.left} / ${p.right}) no coincide con docs/data/empirical-150-summary.json.`,
+    },
+    remediation: {
+      en: (p) => `Synchronize ${p.path}:${p.line} with docs/data/empirical-150-summary.json.`,
+      zh: (p) => `請將 ${p.path}:${p.line} 與 docs/data/empirical-150-summary.json 同步。`,
+      id: (p) => `Sinkronkan ${p.path}:${p.line} dengan docs/data/empirical-150-summary.json.`,
+      ja: (p) => `${p.path}:${p.line} を docs/data/empirical-150-summary.json と同期させてください。`,
+      ko: (p) => `${p.path}:${p.line} 를 docs/data/empirical-150-summary.json 과 동기화하세요.`,
+      es: (p) => `Sincronice ${p.path}:${p.line} con docs/data/empirical-150-summary.json.`,
+    },
+  },
+  docScriptDrift: {
+    message: {
+      en: (p) => `Documented script "bun run ${p.script}" is not defined in package.json scripts.`,
+      zh: (p) => `文件記載的指令 "bun run ${p.script}" 未定義於 package.json 的 scripts 中。`,
+      id: (p) => `Skrip terdokumentasi "bun run ${p.script}" tidak didefinisikan dalam scripts package.json.`,
+      ja: (p) => `ドキュメント記載の "bun run ${p.script}" は package.json の scripts に定義されていません。`,
+      ko: (p) => `문서에 기재된 "bun run ${p.script}" 스크립트가 package.json 의 scripts 에 정의되어 있지 않습니다.`,
+      es: (p) => `El script documentado "bun run ${p.script}" no está definido en scripts de package.json.`,
+    },
+    remediation: {
+      en: (p) => `Replace "bun run ${p.script}" at ${p.path}:${p.line} with a valid script from package.json (${p.available}) or add the script.`,
+      zh: (p) => `請將 ${p.path}:${p.line} 的 "bun run ${p.script}" 改為 package.json 現有腳本（${p.available}），或於 package.json 新增該腳本。`,
+      id: (p) => `Ganti "bun run ${p.script}" di ${p.path}:${p.line} dengan skrip yang ada di package.json (${p.available}) atau tambahkan skrip tersebut.`,
+      ja: (p) => `${p.path}:${p.line} の "bun run ${p.script}" を package.json の既存スクリプト（${p.available}）に修正するか、スクリプトを追加してください。`,
+      ko: (p) => `${p.path}:${p.line} 의 "bun run ${p.script}" 를 package.json 의 유효한 스크립트(${p.available})로 수정하거나 스크립트를 추가하세요.`,
+      es: (p) => `Reemplace "bun run ${p.script}" en ${p.path}:${p.line} por un script válido de package.json (${p.available}) o agréguelo.`,
+    },
+  },
+  docCliSubcommandDrift: {
+    message: {
+      en: (p) => `Documented CLI subcommand "reviewlatch ${p.subcommand}" is not supported by src/cli.ts.`,
+      zh: (p) => `文件記載的 CLI 子指令 "reviewlatch ${p.subcommand}" 未受 src/cli.ts 支援。`,
+      id: (p) => `Subperintah CLI terdokumentasi "reviewlatch ${p.subcommand}" tidak didukung oleh src/cli.ts.`,
+      ja: (p) => `ドキュメント記載の CLI サブコマンド "reviewlatch ${p.subcommand}" は src/cli.ts でサポートされていません。`,
+      ko: (p) => `문서에 기재된 CLI 하위 명령 "reviewlatch ${p.subcommand}" 는 src/cli.ts 에서 지원되지 않습니다.`,
+      es: (p) => `El subcomando CLI documentado "reviewlatch ${p.subcommand}" no es compatible con src/cli.ts.`,
+    },
+    remediation: {
+      en: (p) => `Update ${p.path}:${p.line} to a supported reviewlatch subcommand (${p.available}).`,
+      zh: (p) => `請將 ${p.path}:${p.line} 更新為受支援的 reviewlatch 子指令（${p.available}）。`,
+      id: (p) => `Perbarui ${p.path}:${p.line} ke subperintah reviewlatch yang didukung (${p.available}).`,
+      ja: (p) => `${p.path}:${p.line} をサポートされている reviewlatch サブコマンド（${p.available}）に更新してください。`,
+      ko: (p) => `${p.path}:${p.line} 를 지원되는 reviewlatch 하위 명령(${p.available})으로 업데이트하세요.`,
+      es: (p) => `Actualice ${p.path}:${p.line} a un subcomando reviewlatch compatible (${p.available}).`,
+    },
+  },
+  docCliFlagDrift: {
+    message: {
+      en: (p) => `Documented CLI flag "${p.flag}" on subcommand "${p.subcommand}" is not recognized by src/cli.ts.`,
+      zh: (p) => `文件於子指令 "${p.subcommand}" 記載的 CLI 旗標 "${p.flag}" 未定義於 src/cli.ts。`,
+      id: (p) => `Bendera CLI terdokumentasi "${p.flag}" pada subperintah "${p.subcommand}" tidak dikenali oleh src/cli.ts.`,
+      ja: (p) => `サブコマンド "${p.subcommand}" に記載された CLI フラグ "${p.flag}" は src/cli.ts で認識されません。`,
+      ko: (p) => `하위 명령 "${p.subcommand}" 에 기재된 CLI 플래그 "${p.flag}" 는 src/cli.ts 에서 인식되지 않습니다.`,
+      es: (p) => `El indicador CLI documentado "${p.flag}" en "${p.subcommand}" no es reconocido por src/cli.ts.`,
+    },
+    remediation: {
+      en: (p) => `Update "${p.flag}" at ${p.path}:${p.line} to match src/cli.ts flags.`,
+      zh: (p) => `請修正 ${p.path}:${p.line} 的旗標 "${p.flag}" 以符合 src/cli.ts 定義。`,
+      id: (p) => `Perbarui "${p.flag}" di ${p.path}:${p.line} agar sesuai dengan bendera src/cli.ts.`,
+      ja: (p) => `${p.path}:${p.line} の "${p.flag}" を src/cli.ts のフラグ定義に合わせて更新してください。`,
+      ko: (p) => `${p.path}:${p.line} 의 "${p.flag}" 를 src/cli.ts 플래그와 일치하도록 수정하세요.`,
+      es: (p) => `Actualice "${p.flag}" en ${p.path}:${p.line} para coincidir con los indicadores de src/cli.ts.`,
+    },
+  },
+  docActionInputDrift: {
+    message: {
+      en: (p) => `Documented GitHub Action input "${p.input}" is not declared in action.yml inputs.`,
+      zh: (p) => `文件或範例記載的 GitHub Action 輸入參數 "${p.input}" 未宣告於 action.yml 的 inputs 中。`,
+      id: (p) => `Masukan GitHub Action terdokumentasi "${p.input}" tidak dideklarasikan dalam inputs action.yml.`,
+      ja: (p) => `記載された GitHub Action 入力 "${p.input}" は action.yml の inputs に宣言されていません。`,
+      ko: (p) => `문서에 기재된 GitHub Action 입력 "${p.input}" 가 action.yml 의 inputs 에 선언되어 있지 않습니다.`,
+      es: (p) => `La entrada de GitHub Action documentada "${p.input}" no está declarada en inputs de action.yml.`,
+    },
+    remediation: {
+      en: (p) => `Align "${p.input}" at ${p.path}:${p.line} with action.yml inputs (${p.available}).`,
+      zh: (p) => `請將 ${p.path}:${p.line} 的 "${p.input}" 與 action.yml 的 inputs（${p.available}）對齊。`,
+      id: (p) => `Selaraskan "${p.input}" di ${p.path}:${p.line} dengan inputs action.yml (${p.available}).`,
+      ja: (p) => `${p.path}:${p.line} の "${p.input}" を action.yml の inputs（${p.available}）に合わせてください。`,
+      ko: (p) => `${p.path}:${p.line} 의 "${p.input}" 를 action.yml 의 inputs (${p.available})와 일치시키세요.`,
+      es: (p) => `Alinee "${p.input}" en ${p.path}:${p.line} con las entradas de action.yml (${p.available}).`,
+    },
+  },
+};
+
 export function isSupportedLocale(value) {
   return typeof value === 'string' && VALID_LOCALES.has(value);
 }
@@ -109,10 +763,51 @@ export function detectLocale(value = process.env.LC_ALL || process.env.LC_MESSAG
 }
 
 export class GardenInputError extends Error {
-  constructor(message) {
-    super(message);
+  constructor(errorKey, params = {}) {
+    const entry = INPUT_ERROR_CATALOG[errorKey];
+    const enMsg = entry ? entry.en(params) : String(errorKey);
+    super(enMsg);
     this.name = 'GardenInputError';
+    this.errorKey = entry ? errorKey : null;
+    this.params = params;
   }
+}
+
+export function formatInputErrorDetail(err, locale = 'en') {
+  const safeLocale = isSupportedLocale(locale) ? locale : 'en';
+  if (err instanceof GardenInputError && err.errorKey && INPUT_ERROR_CATALOG[err.errorKey]) {
+    return INPUT_ERROR_CATALOG[err.errorKey][safeLocale](err.params);
+  }
+  const detail = err instanceof Error ? err.message : String(err);
+  return INPUT_ERROR_CATALOG.ioFailure[safeLocale]({ detail });
+}
+
+function pushFinding(findings, { code, messageKey, path, line, params = {} }, locale = 'en') {
+  const safeLocale = isSupportedLocale(locale) ? locale : 'en';
+  const fullParams = { ...params, path, line };
+  const entry = FINDING_CATALOG[messageKey];
+  findings.push({
+    code,
+    messageKey,
+    params: fullParams,
+    path,
+    line,
+    message: entry.message[safeLocale](fullParams),
+    remediation: entry.remediation[safeLocale](fullParams),
+  });
+}
+
+function renderLocalizedFinding(finding, locale = 'en') {
+  const safeLocale = isSupportedLocale(locale) ? locale : 'en';
+  if (finding.messageKey && FINDING_CATALOG[finding.messageKey]) {
+    const entry = FINDING_CATALOG[finding.messageKey];
+    const p = finding.params ?? { path: finding.path, line: finding.line };
+    return {
+      message: entry.message[safeLocale](p),
+      remediation: entry.remediation[safeLocale](p),
+    };
+  }
+  return { message: finding.message, remediation: finding.remediation };
 }
 
 export function usageText(locale = 'en') {
@@ -156,34 +851,34 @@ export function parseCliArgs(argv, defaultLocale = detectLocale()) {
       continue;
     }
     if (arg === '--json') {
-      if (sawJson) throw new GardenInputError('Duplicate flag: --json');
+      if (sawJson) throw new GardenInputError('duplicateFlag', { flag: '--json' });
       sawJson = true;
       json = true;
       continue;
     }
     if (arg === '--root') {
-      if (sawRoot) throw new GardenInputError('Duplicate flag: --root');
+      if (sawRoot) throw new GardenInputError('duplicateFlag', { flag: '--root' });
       sawRoot = true;
       const val = argv[i + 1];
       if (typeof val !== 'string' || val.trim() === '' || val.startsWith('-')) {
-        throw new GardenInputError('Missing or invalid directory value for --root');
+        throw new GardenInputError('invalidRootValue');
       }
       root = val;
       i += 1;
       continue;
     }
     if (arg === '--locale') {
-      if (sawLocale) throw new GardenInputError('Duplicate flag: --locale');
+      if (sawLocale) throw new GardenInputError('duplicateFlag', { flag: '--locale' });
       sawLocale = true;
       const val = argv[i + 1];
       if (typeof val !== 'string' || !isSupportedLocale(val)) {
-        throw new GardenInputError(`Unsupported --locale "${val ?? ''}" (expected en|zh|id|ja|ko|es)`);
+        throw new GardenInputError('unsupportedLocale', { val: val ?? '' });
       }
       locale = val;
       i += 1;
       continue;
     }
-    throw new GardenInputError(`Unknown argument: ${arg}`);
+    throw new GardenInputError('unknownArgument', { arg });
   }
 
   return { root, json, locale, help };
@@ -206,13 +901,13 @@ function normalizeNewlines(text) {
 function readRegularUtf8(absPath) {
   const st = lstatSync(absPath);
   if (st.isSymbolicLink()) {
-    throw new GardenInputError(`Refusing to read symbolic link: ${absPath}`);
+    throw new GardenInputError('refusingReadSymlink', { path: absPath });
   }
   if (!st.isFile()) {
-    throw new GardenInputError(`Expected regular file: ${absPath}`);
+    throw new GardenInputError('expectedRegularFile', { path: absPath });
   }
   if (st.size > MAX_TEXT_FILE_BYTES) {
-    throw new GardenInputError(`File exceeds ${MAX_TEXT_FILE_BYTES} bytes limit: ${absPath}`);
+    throw new GardenInputError('fileExceedsLimit', { limit: MAX_TEXT_FILE_BYTES, path: absPath });
   }
   return normalizeNewlines(readFileSync(absPath, 'utf8'));
 }
@@ -249,11 +944,17 @@ function walkRepository(rawRoot) {
 }
 
 function blankPreservingNewlines(text, start, end) {
-  let out = '';
+  const parts = [];
+  let segStart = start;
   for (let i = start; i < end; i += 1) {
-    out += text[i] === '\n' ? '\n' : ' ';
+    if (text[i] === '\n') {
+      if (i > segStart) parts.push(' '.repeat(i - segStart));
+      parts.push('\n');
+      segStart = i + 1;
+    }
   }
-  return out;
+  if (end > segStart) parts.push(' '.repeat(end - segStart));
+  return parts.join('');
 }
 
 // 逐行辨識開頭 YAML frontmatter（支援空 frontmatter `---\n---\n`），並驗證內容符合 YAML 結構以避免誤吞一般水平分隔線。
@@ -289,7 +990,7 @@ function findYamlFrontmatterEnd(normalizedText) {
   return offset;
 }
 
-// 解析行首的 blockquote `>` 層級與選用的清單縮排，讓區塊級 HTML 註解與圍欄程式碼區塊在引言／清單內也能精確匹配。
+// 解析行首的 blockquote `>` 層級與選用的清單縮排，讓區塊級 HTML 註解、圍欄與參考連結定義在引言／清單內也能精確匹配。
 function inspectLineContainers(line) {
   let cursor = 0;
   let quoteDepth = 0;
@@ -323,8 +1024,127 @@ function countLeadingSpaces(str) {
   return count;
 }
 
-// 依 CommonMark 優先序遮罩 YAML frontmatter、區塊級 HTML 註解、fenced code block、多反引號 inline code 與閉合行內 HTML 註解。
-export function maskInactiveMarkdown(markdown) {
+// 單趟線性計算段落範圍（以空白行 `\n[ \t]*\n` 為界），讓行內反引號與行內 `<!--` 預先索引在嚴格 O(n) 完成。
+function splitParagraphRanges(text) {
+  const ranges = [];
+  const len = text.length;
+  let pStart = 0;
+  let i = 0;
+  while (i < len) {
+    if (text[i] === '\n') {
+      let look = i + 1;
+      while (look < len && (text[look] === ' ' || text[look] === '\t')) {
+        look += 1;
+      }
+      if (look < len && text[look] === '\n') {
+        ranges.push([pStart, i]);
+        let nextStart = look + 1;
+        while (nextStart < len && text[nextStart] === '\n') {
+          nextStart += 1;
+        }
+        ranges.push([i, nextStart, true]);
+        pStart = nextStart;
+        i = nextStart;
+        continue;
+      }
+    }
+    i += 1;
+  }
+  if (pStart < len) {
+    ranges.push([pStart, len, false]);
+  }
+  return ranges;
+}
+
+// 在單一段落內以 O(pLen) 預先索引所有反引號區段與 `-->` 位置，徹底消除未閉合 `<!--` 或遞增反引號造成的 O(n^2) / O(n^1.5) 重複掃描。
+function maskParagraphInlineLinear(text, pStart, pEnd, maskCodeSpans) {
+  const tickRunsByLen = new Map();
+  const tickLenAt = new Map();
+  const commentClosers = [];
+
+  let scan = pStart;
+  while (scan < pEnd) {
+    const c = text[scan];
+    if (maskCodeSpans && c === '`') {
+      let runLen = 1;
+      while (scan + runLen < pEnd && text[scan + runLen] === '`') {
+        runLen += 1;
+      }
+      tickLenAt.set(scan, runLen);
+      let arr = tickRunsByLen.get(runLen);
+      if (!arr) {
+        arr = [];
+        tickRunsByLen.set(runLen, arr);
+      }
+      arr.push(scan);
+      scan += runLen;
+      continue;
+    }
+    if (c === '-' && scan + 2 < pEnd && text[scan + 1] === '-' && text[scan + 2] === '>') {
+      commentClosers.push(scan);
+    }
+    scan += 1;
+  }
+
+  const tickPtrByLen = new Map();
+  let closerIdx = 0;
+  const chunks = [];
+  let plainStart = pStart;
+  let i = pStart;
+
+  while (i < pEnd) {
+    const ch = text[i];
+
+    if (maskCodeSpans && ch === '`') {
+      const tickLen = tickLenAt.get(i) ?? 1;
+      const runs = tickRunsByLen.get(tickLen);
+      let ptr = tickPtrByLen.get(tickLen) ?? 0;
+      while (ptr < runs.length && runs[ptr] <= i) {
+        ptr += 1;
+      }
+      if (ptr < runs.length) {
+        const closeStart = runs[ptr];
+        tickPtrByLen.set(tickLen, ptr + 1);
+        if (i > plainStart) chunks.push(text.slice(plainStart, i));
+        const spanEnd = closeStart + tickLen;
+        chunks.push(blankPreservingNewlines(text, i, spanEnd));
+        i = spanEnd;
+        plainStart = i;
+        continue;
+      }
+      tickPtrByLen.set(tickLen, runs.length);
+      i += tickLen;
+      continue;
+    }
+
+    if (ch === '<' && i + 3 < pEnd && text[i + 1] === '!' && text[i + 2] === '-' && text[i + 3] === '-') {
+      while (closerIdx < commentClosers.length && commentClosers[closerIdx] < i + 4) {
+        closerIdx += 1;
+      }
+      if (closerIdx < commentClosers.length) {
+        const closeComment = commentClosers[closerIdx];
+        if (i > plainStart) chunks.push(text.slice(plainStart, i));
+        const commentEnd = closeComment + 3;
+        chunks.push(blankPreservingNewlines(text, i, commentEnd));
+        i = commentEnd;
+        plainStart = i;
+        continue;
+      }
+      // 本段落後續已無任何 `-->`，後續所有 `<!--` 也都會以 O(1) 判定未閉合而不重複掃描。
+      i += 4;
+      continue;
+    }
+
+    i += 1;
+  }
+
+  if (pEnd > plainStart) {
+    chunks.push(text.slice(plainStart, pEnd));
+  }
+  return chunks.join('');
+}
+
+function maskMarkdownInternal(markdown, { maskCodeBlocks = true, maskInlineCode = true } = {}) {
   let source = normalizeNewlines(markdown);
 
   const fmEnd = findYamlFrontmatterEnd(source);
@@ -336,7 +1156,7 @@ export function maskInactiveMarkdown(markdown) {
   const blockMaskedLines = [];
   let activeHtmlBlock = null;
   let activeFence = null;
-  let inIndentedCode = false;
+  let activeIndentedCode = null;
   let listContentIndent = 0;
   let prevAllowsIndentedCode = true;
 
@@ -352,8 +1172,9 @@ export function maskInactiveMarkdown(markdown) {
       activeFence = null;
       prevAllowsIndentedCode = true;
     }
-    if (inIndentedCode && info.quoteDepth < 0) {
-      inIndentedCode = false;
+    if (activeIndentedCode && info.quoteDepth < activeIndentedCode.quoteDepth) {
+      activeIndentedCode = null;
+      prevAllowsIndentedCode = true;
     }
 
     if (activeHtmlBlock) {
@@ -377,20 +1198,22 @@ export function maskInactiveMarkdown(markdown) {
         if (closeMatch && closeMatch[1][0] === activeFence.char && closeMatch[1].length >= activeFence.length) {
           activeFence = null;
           prevAllowsIndentedCode = true;
+          blockMaskedLines.push(maskCodeBlocks ? ' '.repeat(line.length) : line);
+          continue;
         }
       }
-      blockMaskedLines.push(' '.repeat(line.length));
+      blockMaskedLines.push(maskCodeBlocks ? ' '.repeat(line.length) : line);
       continue;
     }
 
-    if (inIndentedCode) {
+    if (activeIndentedCode) {
       const indentThreshold = listContentIndent + 4;
       const afterQ = info.afterQuotes;
       if (afterQ.trim() === '' || countLeadingSpaces(afterQ) >= indentThreshold || /^ {0,3}\t/.test(afterQ)) {
-        blockMaskedLines.push(' '.repeat(line.length));
+        blockMaskedLines.push(maskCodeBlocks ? ' '.repeat(line.length) : line);
         continue;
       }
-      inIndentedCode = false;
+      activeIndentedCode = null;
       prevAllowsIndentedCode = true;
     }
 
@@ -438,7 +1261,7 @@ export function maskInactiveMarkdown(markdown) {
             quoteDepth: info.quoteDepth,
             maxCloseIndent: maxBlockIndent,
           };
-          blockMaskedLines.push(' '.repeat(line.length));
+          blockMaskedLines.push(maskCodeBlocks ? ' '.repeat(line.length) : line);
           continue;
         }
       }
@@ -452,8 +1275,8 @@ export function maskInactiveMarkdown(markdown) {
       && info.afterQuotes.trim() !== ''
       && (countLeadingSpaces(info.afterQuotes) >= indentCodeThreshold || (listContentIndent === 0 && /^ {0,3}\t\S/.test(info.afterQuotes)))
     ) {
-      inIndentedCode = true;
-      blockMaskedLines.push(' '.repeat(line.length));
+      activeIndentedCode = { quoteDepth: info.quoteDepth };
+      blockMaskedLines.push(maskCodeBlocks ? ' '.repeat(line.length) : line);
       continue;
     }
 
@@ -470,101 +1293,37 @@ export function maskInactiveMarkdown(markdown) {
   }
 
   const joined = blockMaskedLines.join('\n');
-  const len = joined.length;
-  let out = '';
-  let i = 0;
-
-  while (i < len) {
-    const ch = joined[i];
-
-    // 先處理連續反引號組成的 inline code span，避免行內範例中的 `<!--` 干擾後續 HTML 註解掃描。
-    if (ch === '`') {
-      let tickLen = 1;
-      while (i + tickLen < len && joined[i + tickLen] === '`') {
-        tickLen += 1;
-      }
-      let cursor = i + tickLen;
-      let closeStart = -1;
-      while (cursor < len) {
-        if (joined[cursor] === '\n') {
-          let look = cursor + 1;
-          while (look < len && (joined[look] === ' ' || joined[look] === '\t')) {
-            look += 1;
-          }
-          if (look < len && joined[look] === '\n') {
-            break;
-          }
-        }
-        if (joined[cursor] === '`') {
-          let run = 1;
-          while (cursor + run < len && joined[cursor + run] === '`') {
-            run += 1;
-          }
-          if (run === tickLen) {
-            closeStart = cursor;
-            break;
-          }
-          cursor += run;
-          continue;
-        }
-        cursor += 1;
-      }
-
-      if (closeStart !== -1) {
-        const spanEnd = closeStart + tickLen;
-        out += blankPreservingNewlines(joined, i, spanEnd);
-        i = spanEnd;
-        continue;
-      }
-      out += joined.slice(i, i + tickLen);
-      i += tickLen;
-      continue;
+  const ranges = splitParagraphRanges(joined);
+  const outChunks = [];
+  for (const [start, end, isBlankSep] of ranges) {
+    if (isBlankSep) {
+      outChunks.push(joined.slice(start, end));
+    } else {
+      outChunks.push(maskParagraphInlineLinear(joined, start, end, maskInlineCode));
     }
-
-    // 行中出現的 `<!--` 屬行內語法，不得跨越段落空白行配對遠處的 `-->`，未閉合時更不得吞沒至檔案結尾。
-    if (ch === '<' && joined.startsWith('<!--', i)) {
-      let scan = i + 4;
-      let closeComment = -1;
-      while (scan < len) {
-        if (joined[scan] === '\n') {
-          let look = scan + 1;
-          while (look < len && (joined[look] === ' ' || joined[look] === '\t')) {
-            look += 1;
-          }
-          if (look < len && joined[look] === '\n') {
-            break;
-          }
-        }
-        if (joined[scan] === '-' && joined.startsWith('-->', scan)) {
-          closeComment = scan;
-          break;
-        }
-        scan += 1;
-      }
-      if (closeComment !== -1) {
-        const commentEnd = closeComment + 3;
-        out += blankPreservingNewlines(joined, i, commentEnd);
-        i = commentEnd;
-        continue;
-      }
-      out += '<!--';
-      i += 4;
-      continue;
-    }
-
-    out += ch;
-    i += 1;
   }
-
-  return out;
+  return outChunks.join('');
 }
 
-function isEscapedAt(text, index) {
-  let backslashes = 0;
-  for (let i = index - 1; i >= 0 && text[i] === '\\'; i -= 1) {
-    backslashes += 1;
+// 依 CommonMark 優先序遮罩 YAML frontmatter、區塊級 HTML 註解、fenced/indented 程式碼區塊、多反引號 inline code 與閉合行內 HTML 註解。
+export function maskInactiveMarkdown(markdown) {
+  return maskMarkdownInternal(markdown, { maskCodeBlocks: true, maskInlineCode: true });
+}
+
+function computeEscapedMask(text) {
+  const mask = new Uint8Array(text.length);
+  let escaped = false;
+  for (let i = 0; i < text.length; i += 1) {
+    if (escaped) {
+      mask[i] = 1;
+      escaped = false;
+      continue;
+    }
+    if (text[i] === '\\') {
+      escaped = true;
+    }
   }
-  return backslashes % 2 === 1;
+  return mask;
 }
 
 function unescapeCommonMarkPunctuation(value) {
@@ -574,18 +1333,20 @@ function unescapeCommonMarkPunctuation(value) {
 function parseLinkDestination(rawInsideParens) {
   const trimmed = rawInsideParens.trim();
   if (trimmed === '') return '';
+  const escapedMask = computeEscapedMask(trimmed);
   if (trimmed.startsWith('<')) {
     for (let i = 1; i < trimmed.length; i += 1) {
-      if (trimmed[i] === '>' && !isEscapedAt(trimmed, i)) {
+      if (trimmed[i] === '>' && escapedMask[i] === 0) {
         return trimmed.slice(1, i).trim();
       }
     }
+    return '';
   }
-  // 掃描至第一個未跳脫空白字元以剝離可選的 CommonMark link title，避免正則回溯並保留 `\ ` 跳脫空白。
+  // 單趟線性跳脫位元遮罩剝離可選的 CommonMark link title，避免反斜線回溯並保留 `\ ` 跳脫空白。
   let end = trimmed.length;
   for (let i = 0; i < trimmed.length; i += 1) {
     const ch = trimmed[i];
-    if ((ch === ' ' || ch === '\t') && !isEscapedAt(trimmed, i)) {
+    if ((ch === ' ' || ch === '\t') && escapedMask[i] === 0) {
       end = i;
       break;
     }
@@ -593,13 +1354,16 @@ function parseLinkDestination(rawInsideParens) {
   return trimmed.slice(0, end);
 }
 
+// 單趟 O(n) 同時建立 `[...]` 配對表與反斜線跳脫遮罩，完全消除逐字元往回數反斜線的二次方退化。
 function buildBracketMatchMap(text) {
   const closeForOpen = new Int32Array(text.length).fill(-1);
+  const escapedMask = new Uint8Array(text.length);
   const stack = [];
   let escaped = false;
   for (let i = 0; i < text.length; i += 1) {
     const ch = text[i];
     if (escaped) {
+      escapedMask[i] = 1;
       escaped = false;
       continue;
     }
@@ -613,12 +1377,11 @@ function buildBracketMatchMap(text) {
       closeForOpen[stack.pop()] = i;
     }
   }
-  return closeForOpen;
+  return { closeForOpen, escapedMask };
 }
 
 function extractInlineMarkdownLinks(line, lineNumber, results) {
-  // 預先在 O(n) 配對 `[...]`，避免大量未閉合 `[` 造成二次方重複掃描，並支援巢狀圖片連結。
-  const closeForOpen = buildBracketMatchMap(line);
+  const { closeForOpen, escapedMask } = buildBracketMatchMap(line);
   const ranges = [[0, line.length]];
 
   while (ranges.length > 0) {
@@ -628,7 +1391,7 @@ function extractInlineMarkdownLinks(line, lineNumber, results) {
       const openBracket = line.indexOf('[', pos);
       if (openBracket === -1 || openBracket >= rangeEnd) break;
       // 僅在 `[` 本身被跳脫（`\[`）時略過；`\![label](url)` 的 `[` 未被跳脫，仍是一般連結。
-      if (isEscapedAt(line, openBracket)) {
+      if (escapedMask[openBracket] === 1) {
         pos = openBracket + 1;
         continue;
       }
@@ -641,31 +1404,96 @@ function extractInlineMarkdownLinks(line, lineNumber, results) {
 
       let parenDepth = 1;
       let cursor = closeBracket + 2;
+      const maxDestEnd = Math.min(rangeEnd, cursor + MAX_LINK_DEST_SCAN);
+      let atDestStart = true;
       let inAngle = false;
+      let afterDestWhitespace = false;
+      let afterClosedTitle = false;
       let titleQuote = null;
-      while (cursor < rangeEnd && parenDepth > 0) {
+      let aborted = false;
+
+      while (cursor < maxDestEnd && parenDepth > 0) {
         const c = line[cursor];
-        if (!isEscapedAt(line, cursor)) {
+        const isEsc = escapedMask[cursor] === 1;
+
+        if (!isEsc) {
           if (titleQuote !== null) {
-            if (c === titleQuote) titleQuote = null;
+            if (c === titleQuote) {
+              titleQuote = null;
+              afterClosedTitle = true;
+            }
           } else if (inAngle) {
-            if (c === '>') inAngle = false;
-          } else if (c === '<') {
-            inAngle = true;
-          } else if ((c === '"' || c === '\'') && cursor > closeBracket + 2 && /\s/.test(line[cursor - 1])) {
-            // 忽略 link title 引號內的括號，避免 `"a ( title"` 造成目的括號深度失衡。
-            titleQuote = c;
+            if (c === '<' || c === '\n') {
+              aborted = true;
+              break;
+            }
+            if (c === '>') {
+              inAngle = false;
+            }
+          } else if (atDestStart) {
+            if (c === ' ' || c === '\t') {
+              cursor += 1;
+              continue;
+            }
+            atDestStart = false;
+            if (c === '<') {
+              inAngle = true;
+              cursor += 1;
+              continue;
+            }
+            if (c === ')') {
+              parenDepth = 0;
+              break;
+            }
+            if (c === '(') {
+              parenDepth += 1;
+            }
+          } else if (afterClosedTitle) {
+            if (c === ')') {
+              parenDepth -= 1;
+            } else if (c !== ' ' && c !== '\t') {
+              aborted = true;
+              break;
+            }
+          } else if (afterDestWhitespace) {
+            if (c === ' ' || c === '\t') {
+              cursor += 1;
+              continue;
+            }
+            if (c === ')') {
+              parenDepth -= 1;
+            } else if (c === '"' || c === '\'') {
+              titleQuote = c;
+              afterDestWhitespace = false;
+            } else {
+              // CommonMark：未以 `<>` 包覆的目的地遇到空白後，若非 title 或結尾 `)`，即非合法行內連結。
+              aborted = true;
+              break;
+            }
+          } else if (c === ' ' || c === '\t') {
+            afterDestWhitespace = true;
           } else if (c === '(') {
             parenDepth += 1;
+            if (parenDepth > MAX_LINK_PAREN_DEPTH) {
+              aborted = true;
+              break;
+            }
           } else if (c === ')') {
             parenDepth -= 1;
           }
+        } else {
+          if (atDestStart) atDestStart = false;
+          if (afterDestWhitespace || afterClosedTitle) {
+            aborted = true;
+            break;
+          }
         }
+
         if (parenDepth === 0) break;
         cursor += 1;
       }
 
-      if (parenDepth === 0) {
+      if (!aborted && parenDepth === 0 && !inAngle && titleQuote === null) {
         if (openBracket + 1 < closeBracket) {
           ranges.push([openBracket + 1, closeBracket]);
         }
@@ -686,7 +1514,7 @@ export function extractMarkdownLinks(markdown) {
   const masked = maskInactiveMarkdown(markdown);
   const lines = masked.split('\n');
   const results = [];
-  // CommonMark 規範：參考式連結定義 `[label]: url` 不可中斷段落，只能出現在段落起點（空白行、標題、分隔線或前一筆定義之後）。
+  // CommonMark 規範：參考式連結定義 `[label]: url` 只能出現在段落起點（含清單項目起點、空白行、標題、分隔線或前一筆定義之後）。
   let canOpenRefDef = true;
 
   for (let lineIdx = 0; lineIdx < lines.length; lineIdx += 1) {
@@ -695,27 +1523,33 @@ export function extractMarkdownLinks(markdown) {
 
     extractInlineMarkdownLinks(line, lineNumber, results);
 
-    const strippedQuotes = line.replace(/^(?: {0,3}> ?)+/, '');
-    if (strippedQuotes.trim() === '') {
+    const containers = inspectLineContainers(line);
+    if (containers.listMarkerLen > 0) {
       canOpenRefDef = true;
-    } else if (/^ {0,3}#{1,6}(?:[ \t]|$)/.test(strippedQuotes) || /^ {0,3}(?:[-*_][ \t]*){3,}$/.test(strippedQuotes)) {
+    }
+    const candidate = containers.afterContainers;
+    if (candidate.trim() === '') {
+      canOpenRefDef = true;
+    } else if (/^ {0,3}#{1,6}(?:[ \t]|$)/.test(candidate) || /^ {0,3}(?:[-*_][ \t]*){3,}$/.test(candidate)) {
       canOpenRefDef = true;
     } else if (canOpenRefDef) {
-      const refMatch = /^ {0,3}\[(?!\^)([^\]]+)\]:[ \t]*(\S+)/.exec(strippedQuotes);
+      const refMatch = /^ {0,3}\[(?!\^)([^\]]{1,512})\]:[ \t]*(.+)$/.exec(candidate);
       if (refMatch) {
-        const unwrapped = refMatch[2].startsWith('<') && refMatch[2].endsWith('>')
-          ? refMatch[2].slice(1, -1)
-          : refMatch[2];
-        results.push({ line: lineNumber, rawTarget: unwrapped });
-        canOpenRefDef = true;
+        const parsedRefTarget = parseLinkDestination(refMatch[2]);
+        if (parsedRefTarget !== '') {
+          results.push({ line: lineNumber, rawTarget: parsedRefTarget });
+          canOpenRefDef = true;
+        } else {
+          canOpenRefDef = false;
+        }
       } else {
         canOpenRefDef = false;
       }
     }
   }
 
-  // 跨行掃描遮罩後文本中的 HTML `<img>` 與 `<a>` 標籤，同時只匹配前綴為空白的 `src`/`href` 以排除 `data-src`。
-  const tagRe = /<(?:img|a)(?=[\s/>])([^>]*)>/gi;
+  // 以 `[^<>]{0,4096}` 限制標籤屬性範圍且禁止跨越下一個 `<`，消除大量未閉合 `<a ` 造成的 O(n^2) 正則回溯。
+  const tagRe = /<(?:img|a)(?=[\s/>])([^<>]{0,4096})>/gi;
   let tagMatch;
   let scanOffset = 0;
   let scanLine = 1;
@@ -725,7 +1559,7 @@ export function extractMarkdownLinks(markdown) {
       scanOffset += 1;
     }
     const attrs = tagMatch[1];
-    const attrRe = /(?:^|\s)(?:src|href)[ \t]*=[ \t]*(?:"([^"]*)"|'([^']*)')/gi;
+    const attrRe = /(?:^|\s)(?:src|href)[ \t]*=[ \t]*(?:"([^"]{0,2048})"|'([^']{0,2048})')/gi;
     let attrMatch;
     while ((attrMatch = attrRe.exec(attrs)) !== null) {
       const attrVal = (attrMatch[1] ?? attrMatch[2] ?? '').trim();
@@ -736,7 +1570,7 @@ export function extractMarkdownLinks(markdown) {
   return results;
 }
 
-function checkRelativeLinksForFile({ rawRoot, rootReal, mdFile, findings }) {
+function checkRelativeLinksForFile({ rawRoot, rootReal, mdFile, findings, locale }) {
   const text = readRegularUtf8(mdFile.absPath);
   const extracted = extractMarkdownLinks(text);
   let checkedCount = 0;
@@ -745,13 +1579,12 @@ function checkRelativeLinksForFile({ rawRoot, rootReal, mdFile, findings }) {
     const rawTarget = item.rawTarget.trim();
     if (rawTarget === '') {
       checkedCount += 1;
-      findings.push({
+      pushFinding(findings, {
         code: 'BROKEN_RELATIVE_LINK',
+        messageKey: 'emptyLinkDest',
         path: mdFile.relPath,
         line: item.line,
-        message: 'Empty Markdown link destination.',
-        remediation: `Provide a valid relative file path or external URL at ${mdFile.relPath}:${item.line}.`,
-      });
+      }, locale);
       continue;
     }
 
@@ -761,13 +1594,13 @@ function checkRelativeLinksForFile({ rawRoot, rootReal, mdFile, findings }) {
 
     if (/^file:/i.test(rawTarget)) {
       checkedCount += 1;
-      findings.push({
+      pushFinding(findings, {
         code: 'BROKEN_RELATIVE_LINK',
+        messageKey: 'fileUriLink',
         path: mdFile.relPath,
         line: item.line,
-        message: `Machine-local file:// URI "${rawTarget}" is not portable in repository docs.`,
-        remediation: `Replace "${rawTarget}" at ${mdFile.relPath}:${item.line} with a repository-relative path.`,
-      });
+        params: { target: rawTarget },
+      }, locale);
       continue;
     }
 
@@ -778,13 +1611,12 @@ function checkRelativeLinksForFile({ rawRoot, rootReal, mdFile, findings }) {
     checkedCount += 1;
 
     if (rawTarget.includes('\0')) {
-      findings.push({
+      pushFinding(findings, {
         code: 'LINK_PATH_TRAVERSAL',
+        messageKey: 'rawNulInLink',
         path: mdFile.relPath,
         line: item.line,
-        message: 'Link destination contains forbidden NUL byte.',
-        remediation: `Remove control bytes and point ${mdFile.relPath}:${item.line} to a tracked path inside the repository.`,
-      });
+      }, locale);
       continue;
     }
 
@@ -800,48 +1632,47 @@ function checkRelativeLinksForFile({ rawRoot, rootReal, mdFile, findings }) {
     try {
       decodedPath = decodeURIComponent(unescapedTarget);
     } catch {
-      findings.push({
+      pushFinding(findings, {
         code: 'BROKEN_RELATIVE_LINK',
+        messageKey: 'malformedPercentLink',
         path: mdFile.relPath,
         line: item.line,
-        message: `Malformed percent-encoding in relative link "${rawTarget}".`,
-        remediation: `Fix URI encoding in "${rawTarget}" at ${mdFile.relPath}:${item.line}.`,
-      });
+        params: { target: rawTarget },
+      }, locale);
       continue;
     }
 
     if (decodedPath.includes('\0')) {
-      findings.push({
+      pushFinding(findings, {
         code: 'LINK_PATH_TRAVERSAL',
+        messageKey: 'decodedNulInLink',
         path: mdFile.relPath,
         line: item.line,
-        message: 'Decoded link destination contains forbidden NUL byte.',
-        remediation: `Remove encoded NUL bytes and point ${mdFile.relPath}:${item.line} to a tracked path inside the repository.`,
-      });
+      }, locale);
       continue;
     }
 
     const normalizedRel = decodedPath.replace(/\\/g, '/');
     if (normalizedRel.startsWith('/')) {
-      findings.push({
+      pushFinding(findings, {
         code: 'LINK_PATH_TRAVERSAL',
+        messageKey: 'absoluteLinkPath',
         path: mdFile.relPath,
         line: item.line,
-        message: `Absolute link path "${rawTarget}" is disallowed; documentation links must be relative and stay within --root.`,
-        remediation: `Rewrite "${rawTarget}" at ${mdFile.relPath}:${item.line} as a relative path inside the repository root.`,
-      });
+        params: { target: rawTarget },
+      }, locale);
       continue;
     }
 
     const candidateAbs = resolve(dirname(mdFile.absPath), normalizedRel);
     if (!isWithinRoot(rawRoot, candidateAbs)) {
-      findings.push({
+      pushFinding(findings, {
         code: 'LINK_PATH_TRAVERSAL',
+        messageKey: 'linkEscapesRoot',
         path: mdFile.relPath,
         line: item.line,
-        message: `Relative link "${rawTarget}" escapes repository root.`,
-        remediation: `Restrict "${rawTarget}" at ${mdFile.relPath}:${item.line} to a target inside the repository root.`,
-      });
+        params: { target: rawTarget },
+      }, locale);
       continue;
     }
 
@@ -857,13 +1688,13 @@ function checkRelativeLinksForFile({ rawRoot, rootReal, mdFile, findings }) {
       try {
         st = lstatSync(cursorAbs);
       } catch {
-        findings.push({
+        pushFinding(findings, {
           code: 'BROKEN_RELATIVE_LINK',
+          messageKey: 'missingLinkTarget',
           path: mdFile.relPath,
           line: item.line,
-          message: `Relative link target "${rawTarget}" does not exist.`,
-          remediation: `Update "${rawTarget}" at ${mdFile.relPath}:${item.line} to an existing tracked file or restore the missing target.`,
-        });
+          params: { target: rawTarget },
+        }, locale);
         failed = true;
         break;
       }
@@ -876,15 +1707,13 @@ function checkRelativeLinksForFile({ rawRoot, rootReal, mdFile, findings }) {
         } catch {
           targetEscapes = false;
         }
-        findings.push({
+        pushFinding(findings, {
           code: targetEscapes ? 'LINK_PATH_TRAVERSAL' : 'BROKEN_RELATIVE_LINK',
+          messageKey: targetEscapes ? 'symlinkEscapesRoot' : 'symlinkLinkBlocked',
           path: mdFile.relPath,
           line: item.line,
-          message: targetEscapes
-            ? `Relative link "${rawTarget}" traverses a symbolic link escaping repository root.`
-            : `Relative link "${rawTarget}" points to a symbolic link, which fail-closed garden checks do not follow.`,
-          remediation: `Point "${rawTarget}" at ${mdFile.relPath}:${item.line} directly to a regular tracked file inside the repository.`,
-        });
+          params: { target: rawTarget },
+        }, locale);
         failed = true;
         break;
       }
@@ -893,13 +1722,13 @@ function checkRelativeLinksForFile({ rawRoot, rootReal, mdFile, findings }) {
     if (!failed) {
       const targetReal = realpathSync(candidateAbs);
       if (!isWithinRoot(rootReal, targetReal)) {
-        findings.push({
+        pushFinding(findings, {
           code: 'LINK_PATH_TRAVERSAL',
+          messageKey: 'resolvedEscapesRoot',
           path: mdFile.relPath,
           line: item.line,
-          message: `Resolved link "${rawTarget}" escapes canonical repository root.`,
-          remediation: `Point "${rawTarget}" at ${mdFile.relPath}:${item.line} to a tracked path inside the repository.`,
-        });
+          params: { target: rawTarget },
+        }, locale);
       }
     }
   }
@@ -923,7 +1752,7 @@ function hasNavigationHeader(fileObj) {
   return headLines.includes('檔案用途：');
 }
 
-function checkNavigationHeaders(files, findings) {
+function checkNavigationHeaders(files, findings, locale) {
   let checked = 0;
   for (const fileObj of files) {
     const ext = extname(fileObj.relPath).toLowerCase();
@@ -935,20 +1764,20 @@ function checkNavigationHeaders(files, findings) {
       const exampleHeader = ext === '.md'
         ? '<!-- 檔案用途：...；所在層：...；主要關聯：...。 -->'
         : '/* 檔案用途：...；所在層：...；主要關聯：...。 */';
-      findings.push({
+      pushFinding(findings, {
         code: 'MISSING_NAVIGATION_HEADER',
+        messageKey: 'missingNavHeader',
         path: fileObj.relPath,
         line: 1,
-        message: `Human-maintained ${ext} file is missing the repository navigation header ("檔案用途：") in its opening lines.`,
-        remediation: `Add a concise Traditional Chinese navigation header (${exampleHeader}) at the top of ${fileObj.relPath}.`,
-      });
+        params: { ext, exampleHeader },
+      }, locale);
     }
   }
   return checked;
 }
 
-function countExecutableTestCalls(tsSource) {
-  let cleaned = '';
+function stripTsCommentsAndStrings(tsSource) {
+  const chunks = [];
   const len = tsSource.length;
   let i = 0;
 
@@ -963,7 +1792,7 @@ function countExecutableTestCalls(tsSource) {
     if (ch === '/' && next === '*') {
       i += 2;
       while (i < len && !(tsSource[i] === '*' && tsSource[i + 1] === '/')) {
-        if (tsSource[i] === '\n') cleaned += '\n';
+        if (tsSource[i] === '\n') chunks.push('\n');
         i += 1;
       }
       i += 2;
@@ -971,15 +1800,15 @@ function countExecutableTestCalls(tsSource) {
     }
     if (ch === '\'' || ch === '"' || ch === '`') {
       const quote = ch;
-      cleaned += ' ';
+      chunks.push(' ');
       i += 1;
       while (i < len) {
         if (tsSource[i] === '\\') {
-          if (tsSource[i + 1] === '\n') cleaned += '\n';
+          if (tsSource[i + 1] === '\n') chunks.push('\n');
           i += 2;
           continue;
         }
-        if (tsSource[i] === '\n') cleaned += '\n';
+        if (tsSource[i] === '\n') chunks.push('\n');
         if (tsSource[i] === quote) {
           i += 1;
           break;
@@ -988,10 +1817,14 @@ function countExecutableTestCalls(tsSource) {
       }
       continue;
     }
-    cleaned += ch;
+    chunks.push(ch);
     i += 1;
   }
+  return chunks.join('');
+}
 
+function countExecutableTestCalls(tsSource) {
+  const cleaned = stripTsCommentsAndStrings(tsSource);
   // 排除 `regex.test("x")` 等屬性呼叫與 `function test()` 宣告，同時保留 `test(...)`、`it(...)` 與 `test.each(...)` 等參數化測試。
   const testCallRe = /(?:^|[^\w$.])(?:test|it)(?:\s*\.\s*(?:each|only|skip|todo))?\s*\(/g;
   let count = 0;
@@ -1009,10 +1842,15 @@ function parseDigits(raw) {
   return Number(raw.replace(/,/g, ''));
 }
 
-function parseAuthoritativeBenchmark(benchFile, testFile, findings) {
+function parseAuthoritativeBenchmark(benchFile, testFile, findings, locale) {
   const rawContent = readRegularUtf8(benchFile.absPath);
   const masked = maskInactiveMarkdown(rawContent);
   const lines = masked.split('\n');
+  // 僅遮罩 HTML 註解與圍欄／縮排區塊、保留行內反引號以比對驗證摘要，避免同一行夾帶 `<!-- \`374\` cases ... -->` 被誤判為啟用引用。
+  const commentAndBlockMaskedLines = maskMarkdownInternal(rawContent, {
+    maskCodeBlocks: true,
+    maskInlineCode: false,
+  }).split('\n');
   let latestWave = null;
 
   // 無條件記錄最後一輪 Wave 結果，避免最新一輪出現未全過（如 380/382）時退回舊輪次而誤判通過（fail-open）。
@@ -1031,97 +1869,92 @@ function parseAuthoritativeBenchmark(benchFile, testFile, findings) {
     }
   }
 
-  const rawLines = rawContent.split('\n');
-  for (let idx = 0; idx < rawLines.length; idx += 1) {
-    if (lines[idx].trim() === '' && rawLines[idx].trim() !== '') continue;
-    const vm = verificationCiteRe.exec(rawLines[idx]);
+  for (let idx = 0; idx < commentAndBlockMaskedLines.length; idx += 1) {
+    const vm = verificationCiteRe.exec(commentAndBlockMaskedLines[idx]);
     if (vm) {
       verificationLines.push({ count: parseDigits(vm[1]), line: idx + 1 });
     }
   }
 
   if (latestWave === null) {
-    findings.push({
+    pushFinding(findings, {
       code: 'ORPHAN_DOC_METRIC',
+      messageKey: 'missingBenchWaveResult',
       path: benchFile.relPath,
       line: 1,
-      message: 'Cannot parse authoritative "Result: **N/N**" adversarial benchmark total from docs/adversarial-benchmark.md.',
-      remediation: 'Ensure docs/adversarial-benchmark.md records the latest wave result as "Result: **N/N** benchmark cases pass".',
-    });
+    }, locale);
     return null;
   }
 
   if (latestWave.passed !== latestWave.total) {
-    findings.push({
+    pushFinding(findings, {
       code: 'BENCHMARK_COUNT_DRIFT',
+      messageKey: 'incompleteLatestWave',
       path: benchFile.relPath,
       line: latestWave.line,
-      message: `Latest adversarial benchmark wave reports ${latestWave.passed}/${latestWave.total} (not a 100% pass).`,
-      remediation: `Fix failing adversarial benchmark regressions so ${benchFile.relPath}:${latestWave.line} reaches ${latestWave.total}/${latestWave.total} before claiming full pass in READMEs.`,
-    });
+      params: { passed: latestWave.passed, total: latestWave.total },
+    }, locale);
   }
 
   const latestTotal = latestWave.total;
 
   for (const v of verificationLines) {
     if (v.count !== latestTotal) {
-      findings.push({
+      pushFinding(findings, {
         code: 'ORPHAN_DOC_METRIC',
+        messageKey: 'verificationCiteDrift',
         path: benchFile.relPath,
         line: v.line,
-        message: `Verification summary cites ${v.count} adversarial benchmark cases, contradicting latest Wave total ${latestTotal} (line ${latestWave.line}).`,
-        remediation: `Align ${benchFile.relPath}:${v.line} with the authoritative benchmark total (${latestTotal}).`,
-      });
+        params: { count: v.count, latestTotal, waveLine: latestWave.line },
+      }, locale);
     }
   }
 
   if (verificationLines.length > 0 && !testFile) {
-    findings.push({
+    pushFinding(findings, {
       code: 'ORPHAN_DOC_METRIC',
+      messageKey: 'missingBenchTestFile',
       path: benchFile.relPath,
       line: verificationLines[0].line,
-      message: 'docs/adversarial-benchmark.md cites tests/unit/adversarial-benchmark.test.ts, but that test file is missing.',
-      remediation: 'Restore tests/unit/adversarial-benchmark.test.ts or update the verification path in docs/adversarial-benchmark.md.',
-    });
+    }, locale);
   } else if (testFile) {
-    // 測試檔含迴圈展開的參數化案例（305 個靜態 test() 呼叫於執行期展開為 374 題編號基準案例 + 1 題 [R5-38] 補充回歸測試，共 375 個執行期 test），故純 Node 靜態唯讀模式僅確認至少存在可執行測試定義。
     const actualTestCalls = countExecutableTestCalls(readRegularUtf8(testFile.absPath));
     if (actualTestCalls === 0) {
-      findings.push({
+      pushFinding(findings, {
         code: 'ORPHAN_DOC_METRIC',
+        messageKey: 'emptyBenchTestSuite',
         path: testFile.relPath,
         line: 1,
-        message: `Benchmark suite ${testFile.relPath} contains 0 executable test() definitions while docs/adversarial-benchmark.md claims ${latestTotal} cases.`,
-        remediation: `Restore executable benchmark test cases in ${testFile.relPath} or update docs/adversarial-benchmark.md.`,
-      });
+        params: { latestTotal },
+      }, locale);
     }
   }
 
   return latestTotal;
 }
 
-// 先以線性關鍵字篩選並限制間距上限 `{0,240}`，避免在大量重複 `NN/NN` 字串上引發多項式正則回溯。
-function isHistoricalBenchmarkClause(clauseText, locale) {
-  if (locale === 'zh') {
-    if (/(?:一路修補至|修補至|目前達|累計達)[ \t]{0,16}\*{0,2}[ \t]{0,16}\d+\/\d+/.test(clauseText)) return false;
-    if (clauseText.includes('全數通過') && /\d+\/\d+[^，、；。]{0,240}全數通過/.test(clauseText)) return false;
+// 限制數字長度 `{1,16}` 與間距上限 `{0,240}`，避免在超長連續數字字串上發生二次方正則回溯。
+function isHistoricalBenchmarkClause(clauseText, docLocale) {
+  if (docLocale === 'zh') {
+    if (/(?:一路修補至|修補至|目前達|累計達)[ \t]{0,16}\*{0,2}[ \t]{0,16}\d{1,16}\/\d{1,16}/.test(clauseText)) return false;
+    if (clauseText.includes('全數通過') && /\d{1,16}\/\d{1,16}[^，、；。]{0,240}全數通過/.test(clauseText)) return false;
     return /(?:第[ \t]{0,4}[1-9](?:[ \t]{0,4}[/／–-][ \t]{0,4}[1-9])?[ \t]{0,4}(?:輪|波)|(?:Round|Wave)s?[ \t]{1,4}[1-9])/i.test(clauseText);
   }
-  if (/\b(?:up[ \t]+to|currently|now|reaching)[ \t]{1,16}\*{0,2}\d+\/\d+/i.test(clauseText)) return false;
-  if (/passing[ \t]+adversarial/i.test(clauseText) && /\d+\/\d+[^,;.]{0,240}\bpassing[ \t]+adversarial\b/i.test(clauseText)) {
+  if (/\b(?:up[ \t]+to|currently|now|reaching)[ \t]{1,16}\*{0,2}\d{1,16}\/\d{1,16}/i.test(clauseText)) return false;
+  if (/passing[ \t]+adversarial/i.test(clauseText) && /\d{1,16}\/\d{1,16}[^,;.]{0,240}\bpassing[ \t]+adversarial\b/i.test(clauseText)) {
     return false;
   }
   return /\b(?:Round|Wave)s?[ \t]{1,4}[1-9](?:[ \t]{0,4}[/–-][ \t]{0,4}[1-9])?\b/i.test(clauseText);
 }
 
-function checkReadmeBenchmarkClaims({ readmeFile, locale, authoritativeTotal, findings }) {
+function checkReadmeBenchmarkClaims({ readmeFile, docLocale, authoritativeTotal, findings, locale }) {
   const rawText = readRegularUtf8(readmeFile.absPath);
   const maskedText = maskInactiveMarkdown(rawText);
   const maskedLines = maskedText.split('\n');
   const rawLines = rawText.split('\n');
 
   const badgeRe = /img\.shields\.io\/badge\/adversarial(?:%20|[+_ -])benchmark-(\d[\d,]{0,15})(?:%2F|\/)(\d[\d,]{0,15})/ig;
-  const headingRe = locale === 'zh'
+  const headingRe = docLocale === 'zh'
     ? /^(#{1,6})[ \t]*經過[ \t]*(\d[\d,]{0,15})\+?[ \t]*題紅藍對抗/
     : /^(#{1,6})[ \t]+Hardened Against[ \t]+(\d[\d,]{0,15})\+?[ \t]+Adversarial\b/i;
 
@@ -1142,21 +1975,21 @@ function checkReadmeBenchmarkClaims({ readmeFile, locale, authoritativeTotal, fi
       const left = parseDigits(bm[1]);
       const right = parseDigits(bm[2]);
       if (authoritativeTotal === null) {
-        findings.push({
+        pushFinding(findings, {
           code: 'ORPHAN_DOC_METRIC',
+          messageKey: 'unbackedBadge',
           path: readmeFile.relPath,
           line: idx + 1,
-          message: `Adversarial benchmark badge (${left}/${right}) has no backing docs/adversarial-benchmark.md authoritative report.`,
-          remediation: `Restore docs/adversarial-benchmark.md or remove the unbacked benchmark badge at ${readmeFile.relPath}:${idx + 1}.`,
-        });
+          params: { left, right },
+        }, locale);
       } else if (left !== authoritativeTotal || right !== authoritativeTotal) {
-        findings.push({
+        pushFinding(findings, {
           code: 'BENCHMARK_COUNT_DRIFT',
+          messageKey: 'badgeDrift',
           path: readmeFile.relPath,
           line: idx + 1,
-          message: `Adversarial badge reports ${left}/${right}, drifting from docs/adversarial-benchmark.md (${authoritativeTotal}/${authoritativeTotal}).`,
-          remediation: `Update the adversarial benchmark badge at ${readmeFile.relPath}:${idx + 1} to ${authoritativeTotal}%2F${authoritativeTotal}.`,
-        });
+          params: { left, right, total: authoritativeTotal },
+        }, locale);
       }
     }
   }
@@ -1173,24 +2006,24 @@ function checkReadmeBenchmarkClaims({ readmeFile, locale, authoritativeTotal, fi
     const headingLine = idx + 1;
 
     if (authoritativeTotal === null) {
-      findings.push({
+      pushFinding(findings, {
         code: 'ORPHAN_DOC_METRIC',
+        messageKey: 'unbackedHeading',
         path: readmeFile.relPath,
         line: headingLine,
-        message: `Adversarial benchmark heading (${headingCount}) has no backing docs/adversarial-benchmark.md authoritative report.`,
-        remediation: `Restore docs/adversarial-benchmark.md or remove the unbacked benchmark section at ${readmeFile.relPath}:${headingLine}.`,
-      });
+        params: { count: headingCount },
+      }, locale);
       continue;
     }
 
     if (headingCount !== authoritativeTotal) {
-      findings.push({
+      pushFinding(findings, {
         code: 'BENCHMARK_COUNT_DRIFT',
+        messageKey: 'headingCountDrift',
         path: readmeFile.relPath,
         line: headingLine,
-        message: `Section heading cites ${headingCount} adversarial cases, drifting from docs/adversarial-benchmark.md (${authoritativeTotal}).`,
-        remediation: `Update the heading at ${readmeFile.relPath}:${headingLine} to ${authoritativeTotal}.`,
-      });
+        params: { count: headingCount, total: authoritativeTotal },
+      }, locale);
     }
 
     let endIdx = maskedLines.length;
@@ -1210,12 +2043,11 @@ function checkReadmeBenchmarkClaims({ readmeFile, locale, authoritativeTotal, fi
       if (bodyLine.trim() === '') continue;
       if (firstBodyLine === headingLine) firstBodyLine = bodyIdx + 1;
 
-      const clauses = locale === 'zh'
+      const clauses = docLocale === 'zh'
         ? bodyLine.split(/[，、；：,;]+/)
         : bodyLine.split(/[,;:]+/);
 
       for (const clause of clauses) {
-        // 每個子句最多評估一次歷史輪次語境，維持嚴格線性時間複雜度。
         let historicalChecked = false;
         let isHistorical = false;
         const ratioRe = /\b(\d[\d,]{1,15})\/(\1)\b/g;
@@ -1226,17 +2058,17 @@ function checkReadmeBenchmarkClaims({ readmeFile, locale, authoritativeTotal, fi
             sawAuthoritativeRatio = true;
           } else {
             if (!historicalChecked) {
-              isHistorical = isHistoricalBenchmarkClause(clause, locale);
+              isHistorical = isHistoricalBenchmarkClause(clause, docLocale);
               historicalChecked = true;
             }
             if (!isHistorical) {
-              findings.push({
+              pushFinding(findings, {
                 code: 'BENCHMARK_COUNT_DRIFT',
+                messageKey: 'proseRatioDrift',
                 path: readmeFile.relPath,
                 line: bodyIdx + 1,
-                message: `Section prose cites stale headline benchmark total ${val}/${val} instead of ${authoritativeTotal}/${authoritativeTotal}.`,
-                remediation: `Update ${readmeFile.relPath}:${bodyIdx + 1} to ${authoritativeTotal}/${authoritativeTotal} (or explicitly tie ${val}/${val} to its historical Round 1-4 clause).`,
-              });
+                params: { val, total: authoritativeTotal },
+              }, locale);
             }
           }
         }
@@ -1244,28 +2076,27 @@ function checkReadmeBenchmarkClaims({ readmeFile, locale, authoritativeTotal, fi
     }
 
     if (!sawAuthoritativeRatio) {
-      findings.push({
+      pushFinding(findings, {
         code: 'BENCHMARK_COUNT_DRIFT',
+        messageKey: 'missingAuthoritativeRatio',
         path: readmeFile.relPath,
         line: firstBodyLine,
-        message: `Adversarial benchmark section does not state the current ${authoritativeTotal}/${authoritativeTotal} pass total from docs/adversarial-benchmark.md.`,
-        remediation: `Include the verified ${authoritativeTotal}/${authoritativeTotal} benchmark result in ${readmeFile.relPath}:${firstBodyLine}.`,
-      });
+        params: { total: authoritativeTotal },
+      }, locale);
     }
   }
 
-  // 若 README 含有對抗基準徽章卻缺少可辨識的基準章節標題，必須回報漂移，避免改標題後靜默跳過內文驗證。
   if (sawBadge && !sawHeading && authoritativeTotal !== null) {
-    const expectedHeading = locale === 'zh'
+    const expectedHeading = docLocale === 'zh'
       ? `## 經過 ${authoritativeTotal} 題紅藍對抗與良性對照淬鍊`
       : `## Hardened Against ${authoritativeTotal} Adversarial & Control Cases`;
-    findings.push({
+    pushFinding(findings, {
       code: 'BENCHMARK_COUNT_DRIFT',
+      messageKey: 'badgeWithoutHeading',
       path: readmeFile.relPath,
       line: firstBadgeLine,
-      message: `README includes an adversarial benchmark badge at line ${firstBadgeLine} without a matching benchmark section heading.`,
-      remediation: `Add or restore "${expectedHeading}" in ${readmeFile.relPath} so badge and prose metrics stay synchronized.`,
-    });
+      params: { expectedHeading },
+    }, locale);
   }
 }
 
@@ -1301,7 +2132,7 @@ function hasEmpiricalCalloutBlock(maskedLines) {
   return blockStart !== -1 && maskedLines.slice(blockStart).some((l) => l.includes('empirical-150-audit.md'));
 }
 
-function checkEmpiricalCalloutDrift({ readmeFile, empiricalSummary, findings }) {
+function checkEmpiricalCalloutDrift({ readmeFile, empiricalSummary, findings, locale }) {
   const maskedLines = maskInactiveMarkdown(readRegularUtf8(readmeFile.absPath)).split('\n');
   if (!isValidEmpiricalSummary(empiricalSummary)) {
     return { schemaInvalidWithCallout: hasEmpiricalCalloutBlock(maskedLines) };
@@ -1324,17 +2155,17 @@ function checkEmpiricalCalloutDrift({ readmeFile, empiricalSummary, findings }) 
     if (line.trimStart().startsWith('>')) {
       if (blockStart === -1) blockStart = idx;
     } else if (blockStart !== -1) {
-      inspectQuoteBlock(maskedLines, blockStart, idx, readmeFile.relPath, validRatios, findings);
+      inspectQuoteBlock(maskedLines, blockStart, idx, readmeFile.relPath, validRatios, findings, locale);
       blockStart = -1;
     }
   }
   if (blockStart !== -1) {
-    inspectQuoteBlock(maskedLines, blockStart, maskedLines.length, readmeFile.relPath, validRatios, findings);
+    inspectQuoteBlock(maskedLines, blockStart, maskedLines.length, readmeFile.relPath, validRatios, findings, locale);
   }
   return { schemaInvalidWithCallout: false };
 }
 
-function inspectQuoteBlock(lines, start, end, relPath, validRatios, findings) {
+function inspectQuoteBlock(lines, start, end, relPath, validRatios, findings, locale) {
   const slice = lines.slice(start, end);
   if (!slice.some((l) => l.includes('empirical-150-audit.md'))) return;
 
@@ -1348,31 +2179,256 @@ function inspectQuoteBlock(lines, start, end, relPath, validRatios, findings) {
       const den = parseDigits(m[2]);
       const key = `${num}/${den}`;
       if (!validRatios.has(key)) {
-        findings.push({
+        pushFinding(findings, {
           code: 'ORPHAN_DOC_METRIC',
+          messageKey: 'empiricalRatioDrift',
           path: relPath,
           line: start + offset + 1,
-          message: `Empirical audit ratio (${m[1]} / ${m[2]}) does not match docs/data/empirical-150-summary.json.`,
-          remediation: `Synchronize ${relPath}:${start + offset + 1} with docs/data/empirical-150-summary.json.`,
-        });
+          params: { left: m[1], right: m[2] },
+        }, locale);
       }
     }
   }
 }
 
-export function runGardenCheck(rootDir = DEFAULT_ROOT) {
+// Phase 2：唯讀解析 package.json scripts、src/cli.ts 子指令／旗標、action.yml inputs，交叉比對非 RFC 文件與範例中的指令與 Action 輸入。
+function parsePackageScripts(pkgFile) {
+  if (!pkgFile) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(readRegularUtf8(pkgFile.absPath));
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || !parsed.scripts || typeof parsed.scripts !== 'object' || Array.isArray(parsed.scripts)) {
+    return null;
+  }
+  const names = Object.keys(parsed.scripts).filter((k) => typeof parsed.scripts[k] === 'string');
+  return names.length > 0 ? new Set(names) : null;
+}
+
+function parseCliSurface(cliFile) {
+  if (!cliFile) return null;
+  const raw = readRegularUtf8(cliFile.absPath);
+  const subcommands = new Set();
+  const flags = new Set(['--help', '-h']);
+
+  const cmdListMatch = /!\[([^\]]+)\]\.includes\(result\.command\)/.exec(raw);
+  if (cmdListMatch) {
+    for (const m of cmdListMatch[1].matchAll(/'([a-z][a-z0-9-]*)'/g)) {
+      subcommands.add(m[1]);
+    }
+  }
+
+  for (const m of raw.matchAll(/'(--[a-z][a-z0-9-]*)'/g)) {
+    flags.add(m[1]);
+  }
+
+  if (subcommands.size === 0) return null;
+  return { subcommands, flags };
+}
+
+function parseActionInputs(actionFile) {
+  if (!actionFile) return null;
+  const lines = readRegularUtf8(actionFile.absPath).split('\n');
+  const inputs = new Set();
+  let inInputs = false;
+
+  for (const line of lines) {
+    if (/^[ \t]*#/.test(line) || line.trim() === '') continue;
+    if (/^inputs:[ \t]*$/.test(line)) {
+      inInputs = true;
+      continue;
+    }
+    if (inInputs) {
+      if (/^[A-Za-z0-9_-]+:/.test(line)) {
+        break;
+      }
+      const keyMatch = /^  ([A-Za-z0-9_-]+):[ \t]*$/.exec(line);
+      if (keyMatch) {
+        inputs.add(keyMatch[1]);
+      }
+    }
+  }
+  return inputs.size > 0 ? inputs : null;
+}
+
+function isRfcDocPath(relPath) {
+  const base = basename(relPath).toLowerCase();
+  return base.startsWith('rfc-') && base.endsWith('.md');
+}
+
+function checkActionYamlWithBlocks(lines, relPath, actionInputs, findings, locale) {
+  let checked = 0;
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const line = lines[idx];
+    if (!/^[ \t]*-[ \t]+uses:[ \t]*sunpochin\/reviewlatch@/.test(line)) {
+      continue;
+    }
+    const stepIndent = countLeadingSpaces(line);
+    let withIndent = -1;
+    for (let j = idx + 1; j < lines.length; j += 1) {
+      const sub = lines[j];
+      if (sub.trim() === '' || /^[ \t]*#/.test(sub)) continue;
+      const ind = countLeadingSpaces(sub);
+      if (ind <= stepIndent) break;
+      if (withIndent !== -1 && ind <= withIndent) {
+        withIndent = -1;
+      }
+      if (withIndent === -1 && /^[ \t]+with:[ \t]*$/.test(sub)) {
+        withIndent = ind;
+        continue;
+      }
+      if (withIndent !== -1 && ind > withIndent) {
+        const keyMatch = /^[ \t]+([A-Za-z0-9_-]+):/.exec(sub);
+        if (keyMatch) {
+          checked += 1;
+          const inputName = keyMatch[1];
+          if (!actionInputs.has(inputName)) {
+            pushFinding(findings, {
+              code: 'DOC_ACTION_INPUT_DRIFT',
+              messageKey: 'docActionInputDrift',
+              path: relPath,
+              line: j + 1,
+              params: { input: inputName, available: [...actionInputs].sort().join(', ') },
+            }, locale);
+          }
+        }
+      }
+    }
+  }
+  return checked;
+}
+
+function checkCommandAndActionReferences({ files, byRelPath, findings, locale }) {
+  const pkgScripts = parsePackageScripts(byRelPath.get('package.json') ?? null);
+  const cliSurface = parseCliSurface(byRelPath.get('src/cli.ts') ?? null);
+  const actionInputs = parseActionInputs(byRelPath.get('action.yml') ?? null);
+
+  let commandRefsChecked = 0;
+  if (!pkgScripts && !cliSurface && !actionInputs) {
+    return commandRefsChecked;
+  }
+
+  const availableScripts = pkgScripts ? [...pkgScripts].sort().join(', ') : '';
+  const availableSubcommands = cliSurface ? [...cliSurface.subcommands].sort().join(', ') : '';
+
+  // 僅針對非 RFC 的說明文件、整合文件、範例與 workflow 執行交叉檢查（RFC 文件刻意設計尚未實作之未來旗標）。
+  const docTargets = files.filter((f) => {
+    const rel = f.relPath;
+    if (isRfcDocPath(rel)) return false;
+    if (rel === 'README.md' || rel === 'README.zh-TW.md') return true;
+    if (rel.startsWith('docs/') && rel.endsWith('.md')) return true;
+    if (rel.startsWith('integrations/') && rel.endsWith('.md')) return true;
+    if ((rel.startsWith('examples/') || rel.startsWith('.github/workflows/')) && (rel.endsWith('.yml') || rel.endsWith('.yaml'))) return true;
+    return false;
+  });
+
+  const bunRunRe = /\bbun[ \t]+run[ \t]+([A-Za-z0-9:_-]+)/g;
+  const cliInvokeRe = /(?:^|[\s`$(])(?:npx[ \t]+reviewlatch|reviewlatch|bun(?:[ \t]+--no-env-file)?[ \t]+(?:\S+\/)?src\/cli\.ts|node[ \t]+(?:\S+\/)?dist\/cli\.mjs)[ \t]+([a-z][a-z0-9-]*)\b([^\n`|;&)]*)/g;
+
+  for (const fileObj of docTargets) {
+    const isMarkdown = fileObj.relPath.endsWith('.md');
+    const rawText = readRegularUtf8(fileObj.absPath);
+    // 僅遮罩 YAML frontmatter 與 HTML 註解，保留程式碼區塊與行內指令範例以供交叉驗證。
+    const activeText = isMarkdown
+      ? maskMarkdownInternal(rawText, { maskCodeBlocks: false, maskInlineCode: false })
+      : rawText;
+    const rawLines = activeText.split('\n');
+
+    if (actionInputs) {
+      commandRefsChecked += checkActionYamlWithBlocks(rawLines, fileObj.relPath, actionInputs, findings, locale);
+    }
+
+    // 合併行尾反斜線續行（保留起始行號），使多行 CLI 範例後半段的 `--expect-head` 等旗標也能完整受檢。
+    const logicalLines = [];
+    for (let idx = 0; idx < rawLines.length; idx += 1) {
+      const cur = rawLines[idx];
+      if (!isMarkdown && /^[ \t]*#/.test(cur)) continue;
+      let combined = cur;
+      const startLine = idx + 1;
+      while (combined.endsWith('\\') && idx + 1 < rawLines.length) {
+        combined = `${combined.slice(0, -1)} ${rawLines[idx + 1].trim()}`;
+        idx += 1;
+      }
+      logicalLines.push({ line: startLine, text: combined });
+    }
+
+    for (const entry of logicalLines) {
+      // integrations/ 內的文件示範「導入端專案」自訂的 package.json wrapper scripts（如 pr:status），因此 root package.json 僅比對本倉庫自身的文件與 workflow。
+      if (pkgScripts && !fileObj.relPath.startsWith('integrations/')) {
+        bunRunRe.lastIndex = 0;
+        let bm;
+        while ((bm = bunRunRe.exec(entry.text)) !== null) {
+          const scriptName = bm[1];
+          commandRefsChecked += 1;
+          if (!pkgScripts.has(scriptName)) {
+            pushFinding(findings, {
+              code: 'DOC_SCRIPT_DRIFT',
+              messageKey: 'docScriptDrift',
+              path: fileObj.relPath,
+              line: entry.line,
+              params: { script: scriptName, available: availableScripts },
+            }, locale);
+          }
+        }
+      }
+
+      if (cliSurface) {
+        cliInvokeRe.lastIndex = 0;
+        let cm;
+        while ((cm = cliInvokeRe.exec(entry.text)) !== null) {
+          const subcommand = cm[1];
+          const tail = cm[2] ?? '';
+          commandRefsChecked += 1;
+          if (!cliSurface.subcommands.has(subcommand)) {
+            pushFinding(findings, {
+              code: 'DOC_CLI_DRIFT',
+              messageKey: 'docCliSubcommandDrift',
+              path: fileObj.relPath,
+              line: entry.line,
+              params: { subcommand, available: availableSubcommands },
+            }, locale);
+            continue;
+          }
+          for (const fm of tail.matchAll(/(?:^|\s)(--[a-z][a-z0-9-]*)(?=$|[\s=`"'/])/g)) {
+            const flag = fm[1];
+            commandRefsChecked += 1;
+            if (!cliSurface.flags.has(flag)) {
+              pushFinding(findings, {
+                code: 'DOC_CLI_DRIFT',
+                messageKey: 'docCliFlagDrift',
+                path: fileObj.relPath,
+                line: entry.line,
+                params: { flag, subcommand },
+              }, locale);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return commandRefsChecked;
+}
+
+export function runGardenCheck(rootDir = DEFAULT_ROOT, locale = 'en') {
+  const safeLocale = isSupportedLocale(locale) ? locale : 'en';
   const rawRoot = resolve(rootDir);
   let rootStat;
   try {
     rootStat = lstatSync(rawRoot);
   } catch (err) {
-    throw new GardenInputError(`Cannot access --root "${rawRoot}": ${err instanceof Error ? err.message : String(err)}`);
+    throw new GardenInputError('cannotAccessRoot', {
+      root: rawRoot,
+      detail: err instanceof Error ? err.message : String(err),
+    });
   }
   if (rootStat.isSymbolicLink()) {
-    throw new GardenInputError(`Refusing symbolic link --root: "${rawRoot}"`);
+    throw new GardenInputError('refusingSymlinkRoot', { root: rawRoot });
   }
   if (!rootStat.isDirectory()) {
-    throw new GardenInputError(`--root is not a directory: "${rawRoot}"`);
+    throw new GardenInputError('rootNotDirectory', { root: rawRoot });
   }
 
   const rootReal = realpathSync(rawRoot);
@@ -1380,27 +2436,28 @@ export function runGardenCheck(rootDir = DEFAULT_ROOT) {
   const byRelPath = new Map(files.map((f) => [f.relPath, f]));
   const findings = [];
 
-  const headerFilesChecked = checkNavigationHeaders(files, findings);
+  const headerFilesChecked = checkNavigationHeaders(files, findings, safeLocale);
 
   const markdownFiles = files.filter((f) => extname(f.relPath).toLowerCase() === '.md');
   let linksChecked = 0;
   for (const mdFile of markdownFiles) {
-    linksChecked += checkRelativeLinksForFile({ rawRoot, rootReal, mdFile, findings });
+    linksChecked += checkRelativeLinksForFile({ rawRoot, rootReal, mdFile, findings, locale: safeLocale });
   }
 
   const benchFile = byRelPath.get('docs/adversarial-benchmark.md') ?? null;
   const benchTestFile = byRelPath.get('tests/unit/adversarial-benchmark.test.ts') ?? null;
   const authoritativeBenchmarkTotal = benchFile
-    ? parseAuthoritativeBenchmark(benchFile, benchTestFile, findings)
+    ? parseAuthoritativeBenchmark(benchFile, benchTestFile, findings, safeLocale)
     : null;
 
   const readmeEn = byRelPath.get('README.md');
   if (readmeEn) {
     checkReadmeBenchmarkClaims({
       readmeFile: readmeEn,
-      locale: 'en',
+      docLocale: 'en',
       authoritativeTotal: authoritativeBenchmarkTotal,
       findings,
+      locale: safeLocale,
     });
   }
 
@@ -1408,9 +2465,10 @@ export function runGardenCheck(rootDir = DEFAULT_ROOT) {
   if (readmeZh) {
     checkReadmeBenchmarkClaims({
       readmeFile: readmeZh,
-      locale: 'zh',
+      docLocale: 'zh',
       authoritativeTotal: authoritativeBenchmarkTotal,
       findings,
+      locale: safeLocale,
     });
   }
 
@@ -1422,33 +2480,48 @@ export function runGardenCheck(rootDir = DEFAULT_ROOT) {
     try {
       empiricalSummary = JSON.parse(empiricalRaw);
     } catch {
-      findings.push({
+      pushFinding(findings, {
         code: 'ORPHAN_DOC_METRIC',
+        messageKey: 'empiricalInvalidJson',
         path: empiricalJsonFile.relPath,
         line: 1,
-        message: 'docs/data/empirical-150-summary.json is not valid JSON.',
-        remediation: `Fix or regenerate ${empiricalJsonFile.relPath} so README empirical metrics can be verified.`,
-      });
+      }, safeLocale);
     }
     if (empiricalSummary !== null) {
       let schemaInvalidWithCallout = false;
       if (readmeEn) {
-        schemaInvalidWithCallout = checkEmpiricalCalloutDrift({ readmeFile: readmeEn, empiricalSummary, findings }).schemaInvalidWithCallout || schemaInvalidWithCallout;
+        schemaInvalidWithCallout = checkEmpiricalCalloutDrift({
+          readmeFile: readmeEn,
+          empiricalSummary,
+          findings,
+          locale: safeLocale,
+        }).schemaInvalidWithCallout || schemaInvalidWithCallout;
       }
       if (readmeZh) {
-        schemaInvalidWithCallout = checkEmpiricalCalloutDrift({ readmeFile: readmeZh, empiricalSummary, findings }).schemaInvalidWithCallout || schemaInvalidWithCallout;
+        schemaInvalidWithCallout = checkEmpiricalCalloutDrift({
+          readmeFile: readmeZh,
+          empiricalSummary,
+          findings,
+          locale: safeLocale,
+        }).schemaInvalidWithCallout || schemaInvalidWithCallout;
       }
       if (schemaInvalidWithCallout) {
-        findings.push({
+        pushFinding(findings, {
           code: 'ORPHAN_DOC_METRIC',
+          messageKey: 'empiricalMissingSchema',
           path: empiricalJsonFile.relPath,
           line: 1,
-          message: 'docs/data/empirical-150-summary.json is missing required studyScope.totalMergedPrs or aggregate count fields needed to verify README empirical callouts.',
-          remediation: `Restore complete studyScope and aggregate summary fields in ${empiricalJsonFile.relPath}.`,
-        });
+        }, safeLocale);
       }
     }
   }
+
+  const commandRefsChecked = checkCommandAndActionReferences({
+    files,
+    byRelPath,
+    findings,
+    locale: safeLocale,
+  });
 
   // 使用固定字碼順序而非 localeCompare，確保不同作業系統與 LC_ALL 環境下的 JSON 輸出順序完全一致。
   const cmpStr = (x, y) => (x < y ? -1 : x > y ? 1 : 0);
@@ -1464,6 +2537,7 @@ export function runGardenCheck(rootDir = DEFAULT_ROOT) {
       markdownFiles: markdownFiles.length,
       linksChecked,
       headerFilesChecked,
+      commandRefsChecked,
       skippedSymlinks,
       authoritativeBenchmarkTotal,
     },
@@ -1488,8 +2562,9 @@ export function formatHumanReport(report, locale = 'en') {
     '',
   ];
   for (const f of report.findings) {
-    lines.push(`[${f.code}] ${f.path}:${f.line} — ${f.message}`);
-    lines.push(`  ${remLabel}: ${f.remediation}`);
+    const localized = renderLocalizedFinding(f, safeLocale);
+    lines.push(`[${f.code}] ${f.path}:${f.line} — ${localized.message}`);
+    lines.push(`  ${remLabel}: ${localized.remediation}`);
   }
   return `${lines.join('\n')}\n`;
 }
@@ -1503,7 +2578,7 @@ export function main(argv, writeStdout = (s) => process.stdout.write(s), writeSt
     opts = parseCliArgs(argv, fallbackLocale);
   } catch (err) {
     const prefix = CLI_TEXT.inputErrorPrefix[errLocale];
-    writeStderr(`${prefix}: ${err instanceof Error ? err.message : String(err)}\n${usageText(errLocale)}\n`);
+    writeStderr(`${prefix}: ${formatInputErrorDetail(err, errLocale)}\n${usageText(errLocale)}\n`);
     return 2;
   }
 
@@ -1514,10 +2589,10 @@ export function main(argv, writeStdout = (s) => process.stdout.write(s), writeSt
 
   let report;
   try {
-    report = runGardenCheck(opts.root);
+    report = runGardenCheck(opts.root, opts.locale);
   } catch (err) {
     const prefix = CLI_TEXT.inputErrorPrefix[opts.locale];
-    writeStderr(`${prefix}: ${err instanceof Error ? err.message : String(err)}\n`);
+    writeStderr(`${prefix}: ${formatInputErrorDetail(err, opts.locale)}\n`);
     return 2;
   }
 

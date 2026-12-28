@@ -773,7 +773,8 @@ function activeReceiptLines(body: string): string[] | null {
   const isOpenFence = (line: string): { ch: '`' | '~'; len: number } | null => {
     const m = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
     if (!m) return null;
-    const ch = m[1]![0] as '`' | '~';
+    // 以 startsWith 推導字面量聯集，避免新增型別斷言。
+    const ch: '`' | '~' = m[1]!.startsWith('~') ? '~' : '`';
     if (ch === '`' && m[2]!.includes('`')) return null;
     return { ch, len: m[1]!.length };
   };
@@ -792,6 +793,7 @@ function activeReceiptLines(body: string): string[] | null {
       idx++;
       continue;
     }
+    let resumedAfterComment = false;
     if (inNonReceiptHtmlComment) {
       const closeIdx = rawLine.indexOf('-->');
       if (closeIdx === -1) {
@@ -800,16 +802,24 @@ function activeReceiptLines(body: string): string[] | null {
       }
       inNonReceiptHtmlComment = false;
       workLines[idx] = rawLine.slice(closeIdx + 3);
-      continue;
+      resumedAfterComment = true;
     }
-    const openFence = isOpenFence(rawLine);
-    if (openFence) {
-      fenceChar = openFence.ch;
-      fenceLen = openFence.len;
-      idx++;
-      continue;
+    const line = workLines[idx]!;
+    // 從 `-->` 行中恢復時不可再套用區塊起始判斷，避免行內殘留的縮排、`>` 或反引號偷渡後續註解或吞掉停損收據。
+    if (!resumedAfterComment) {
+      const openFence = isOpenFence(line);
+      if (openFence) {
+        fenceChar = openFence.ch;
+        fenceLen = openFence.len;
+        idx++;
+        continue;
+      }
+      if (isQuoteOrIndent(line)) {
+        idx++;
+        continue;
+      }
     }
-    if (isQuoteOrIndent(rawLine) || isBlank(rawLine)) {
+    if (isBlank(line)) {
       idx++;
       continue;
     }

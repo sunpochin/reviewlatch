@@ -218,7 +218,10 @@ function activeMarkdownLines(body: string, options: { stripQuotesAndIndent?: boo
             // 僅在未進入更深層巢狀引用時沿用段落延續規則，否則內層縮排程式碼須中斷外層引用段落。
             const continuing = stripped.depth <= blockquoteDepth;
             if (blockquoteStartsParagraph(stripped.content, continuing)) {
-              blockquoteDepth = Math.max(blockquoteDepth, stripped.depth);
+              // 較淺層可中斷清單項依 CommonMark §5.1–§5.2 會關閉內層引用並於較淺層開啟新段落；非中斷列則保留原深度以維持 fail-closed。
+              blockquoteDepth = stripped.depth < blockquoteDepth && LIST_ITEM_RE.test(stripped.content)
+                ? stripped.depth
+                : Math.max(blockquoteDepth, stripped.depth);
             } else {
               inBlockquoteParagraph = false;
               blockquoteDepth = 0;
@@ -375,7 +378,10 @@ function activeHtmlCommentMarkers(body: string): string[] | null {
           const stripped = stripBlockquotePrefix(line);
           const continuing = stripped.depth <= blockquoteDepth;
           if (blockquoteStartsParagraph(stripped.content, continuing)) {
-            blockquoteDepth = Math.max(blockquoteDepth, stripped.depth);
+            // 與 activeMarkdownLines 同步：較淺層可中斷清單項會關閉內層引用並重設深度為 stripped.depth。
+            blockquoteDepth = stripped.depth < blockquoteDepth && LIST_ITEM_RE.test(stripped.content)
+              ? stripped.depth
+              : Math.max(blockquoteDepth, stripped.depth);
           } else {
             inBlockquoteParagraph = false;
             blockquoteDepth = 0;

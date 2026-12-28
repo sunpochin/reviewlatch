@@ -1249,6 +1249,69 @@ describe('parser security regression tests (PR #27 review fixes)', () => {
     expect(parseCodeRabbitReview(shallowThenSameDepth)).toBeNull();
     assertBlocked('coderabbit', 'coderabbitai[bot]', shallowThenSameDepth);
 
+    const shallowNonInterrupting = '> > Quoted:\n> foo\n> >     code';
+    const cpV2ShallowMarker = [
+      shallowNonInterrupting,
+      'prefix <!-- ccr-overview-v2 -->',
+      '',
+      '### 🟢 Approval recommended',
+      '**No open issues**',
+    ].join('\n');
+    expect(parseCopilotReview(cpV2ShallowMarker)).toBeNull();
+    assertBlocked('copilot', 'copilot-pull-request-reviewer[bot]', cpV2ShallowMarker);
+
+    const claudeShallowLgtm = [
+      shallowNonInterrupting,
+      'LGTM',
+      '',
+      `<!-- bhfs:${'1'.repeat(48)} -->`,
+      `<!-- bhrv:${'2'.repeat(16)} -->`,
+    ].join('\n');
+    expect(parseClaudeReview(claudeShallowLgtm)).toBeNull();
+    assertBlocked('claude', 'claude[bot]', claudeShallowLgtm);
+
+    // 較淺層可中斷清單項依 CommonMark §5.1–§5.2 會關閉內層引用並於較淺層開啟新段落，後續較深縮排程式碼須結束引用段落
+    const shallowInterruptingListPrefixes = [
+      ['> > Quoted:', '> - item', '> >     code'],
+      ['> > Quoted:', '> 1. item', '> >     code'],
+      ['> > Quoted:', '> * item', '> >     code'],
+      ['> > Quoted:', '> + item', '> >     code'],
+      ['> > Quoted:', '> 1) item', '> >     code'],
+      ['> > Quoted:', '> 000000001. item', '> >     code'],
+      ['> > Quoted:', '> \t- item', '> >     code'],
+      ['> > > Quoted:', '> > 1. item', '> > >     code'],
+    ];
+
+    for (const prefixLines of shallowInterruptingListPrefixes) {
+      const prefix = prefixLines.join('\n');
+
+      // Claude：阻擋訊號不可被吞掉
+      const claudeBody = [
+        '## Claude Code Review',
+        '',
+        'Summary.',
+        '',
+        prefix,
+        '**Blocking issues**: 1',
+      ].join('\n');
+      expect(parseClaudeReview(claudeBody)?.hasBlockingSignal).toBe(true);
+      assertBlocked('claude', 'claude[bot]', claudeBody);
+
+      // Copilot v2：後續重複 HTML 註解標記不可被吞掉
+      const cpDupBody = `${copilotV2CleanBody()}\n\n${prefix}\n<!-- ccr-overview-v2 -->`;
+      expect(parseCopilotReview(cpDupBody)).toBeNull();
+      assertBlocked('copilot', 'copilot-pull-request-reviewer[bot]', cpDupBody);
+
+      // CodeRabbit：後續範圍外意見與未完成 batch 標記皆須保持有效
+      const crOutsideBody = `${coderabbitCleanBody()}\n\n${prefix}\nOutside diff range comments (2)`;
+      expect(parseCodeRabbitReview(crOutsideBody)?.outsideDiffCount).toBe(2);
+      assertBlocked('coderabbit', 'coderabbitai[bot]', crOutsideBody);
+
+      const crDupBatchBody = `${coderabbitCleanBody()}\n\n${prefix}\n<!-- coderabbit-review-publication v1 publication=1 attempt=1 batch=1/2 -->`;
+      expect(parseCodeRabbitReview(crDupBatchBody)?.batchIncomplete).toBe(true);
+      assertBlocked('coderabbit', 'coderabbitai[bot]', crDupBatchBody);
+    }
+
     // 對照：> Previous note\n<textarea> 開頭標籤仍維持中斷語意
     const claudeTextarea = [
       '## Claude Code Review',

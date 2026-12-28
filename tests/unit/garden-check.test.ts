@@ -3,7 +3,7 @@
 主要關聯：scripts/garden-check.mjs、.github/workflows/gardening.yml、README.md、README.zh-TW.md、docs/adversarial-benchmark.md。
 */
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { expect, test } from 'bun:test';
@@ -458,6 +458,126 @@ test('gardening.yml shell summary renderer formats both clean and drifted report
     expect(driftMd).toContain('DRIFT DETECTED');
     expect(driftMd).toContain('MISSING_NAVIGATION_HEADER');
     expect(driftMd).toContain('src/drifted.ts:1');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('handles HTML-comment fences, indented code vs list items, nested brackets, quoted titles, multiline HTML tags, and escaped targets', () => {
+  const dir = createCleanSyntheticRepo();
+  try {
+    writeFixture(dir, 'docs/a(b).md', '<!-- 檔案用途：括號檔名目標；所在層：測試；主要關聯：README.md。 -->\n# Paren\n');
+    writeFixture(
+      dir,
+      'docs/markdown-edge-cases.md',
+      [
+        '<!-- 檔案用途：驗證 Markdown 解析邊界與效能；所在層：單元測試；主要關聯：README.md。 -->',
+        '# Edge Cases',
+        '',
+        '<!--',
+        '```',
+        '-->',
+        '[after-comment-fence](missing-after-comment.md)',
+        '',
+        '    [indented-code-example](missing-indented-code.md)',
+        '',
+        '- List item',
+        '    [list-continuation-link](missing-in-list.md)',
+        '',
+        '[![badge](https://example.org/badge.svg)](missing-outer-badge-link.md)',
+        '[quoted-title](missing-quoted.md "a ( title")',
+        '[escaped-target](a\\(b\\).md)',
+        '<a',
+        '  href="missing-multiline-html.md">Multiline</a>',
+        '',
+        '['.repeat(40000),
+      ].join('\n'),
+    );
+
+    const startedAt = Date.now();
+    const report = runGardenCheck(dir);
+    const elapsedMs = Date.now() - startedAt;
+
+    expect(elapsedMs).toBeLessThan(1500);
+    expect(report.ok).toBe(false);
+    const broken = report.findings
+      .filter((f: { code: string; path: string }) => f.code === 'BROKEN_RELATIVE_LINK' && f.path === 'docs/markdown-edge-cases.md')
+      .map((f: { line: number; message: string }) => ({ line: f.line, message: f.message }));
+
+    // indented-code-example (第 9 行) 與 escaped-target (第 16 行) 皆不得誤報；多行 <a> 起始於第 17 行，其餘真實斷鏈需全數抓出。
+    expect(broken.map((b) => b.line)).toEqual([7, 12, 14, 15, 17]);
+    expect(broken.some((b) => b.message.includes('missing-indented-code.md'))).toBe(false);
+    expect(broken.some((b) => b.message.includes('a\\(b\\).md'))).toBe(false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('flags regex.test() false suites, unequal latest wave counts, invalid empirical schema, I/O errors, and large piped stdout without truncation', () => {
+  const dir = createCleanSyntheticRepo();
+  try {
+    // 1. 僅含 regex.test() 的假測試檔不得通過可執行測試偵測。
+    writeFixture(
+      dir,
+      'tests/unit/adversarial-benchmark.test.ts',
+      [
+        '/* 檔案用途：假測試定義探針；所在層：單元測試；主要關聯：docs/adversarial-benchmark.md。 */',
+        'const regex = /x/;',
+        'const matched = regex.test("x");',
+        'export { matched };',
+      ].join('\n'),
+    );
+    // 2. 最新 Wave 出現前後不一致數字時，不可靜默退回上一輪。
+    writeFixture(
+      dir,
+      'docs/adversarial-benchmark.md',
+      [
+        '<!-- 檔案用途：矛盾波次測試報告；所在層：測試；主要關聯：README.md。 -->',
+        '- Wave 5 — Result: **374/374** benchmark cases pass.',
+        '- Wave 6 — Result: **374/375** benchmark cases pass.',
+      ].join('\n'),
+    );
+    // 3. README 含實證數據但 summary JSON 欄位缺失時，必須回報而非靜默通過。
+    writeFixture(
+      dir,
+      'README.md',
+      [
+        '<!-- 檔案用途：合成實證驗證入口；所在層：根目錄；主要關聯：docs/empirical-150-audit.md。 -->',
+        '> - **99.9%** (999 / 1,000) sample claim; see [report](docs/empirical-150-audit.md).',
+      ].join('\n'),
+    );
+    writeFixture(dir, 'docs/empirical-150-audit.md', '<!-- 檔案用途：實證報告；所在層：文件；主要關聯：README.md。 -->\n# E\n');
+    writeFixture(dir, 'docs/data/empirical-150-summary.json', '{}');
+
+    const report = runGardenCheck(dir);
+    expect(report.ok).toBe(false);
+    expect(report.findings.some((f: { message: string }) => f.message.includes('374/375'))).toBe(true);
+    expect(report.findings.some((f: { path: string }) => f.path === 'docs/data/empirical-150-summary.json')).toBe(true);
+
+    // 4. 不可讀取的 empirical JSON 必須保留為 exit code 2，不可降級成 exit 1 invalid JSON。
+    const empPath = join(dir, 'docs/data/empirical-150-summary.json');
+    chmodSync(empPath, 0o000);
+    const ioCode = main(['--root', dir, '--json'], () => {}, () => {});
+    chmodSync(empPath, 0o644);
+    expect(ioCode).toBe(2);
+
+    // 5. 大量漂移產出超過 64 KiB pipe 緩衝區時，process.exitCode 必須等待 stdout 完全寫出。
+    const bigDir = createCleanSyntheticRepo();
+    try {
+      for (let i = 0; i < 220; i += 1) {
+        writeFixture(bigDir, `src/missing-${String(i).padStart(3, '0')}.ts`, `export const v${i} = ${i};\n`);
+      }
+      const proc = spawnSync('node', [GARDEN_SCRIPT, '--root', bigDir, '--json'], {
+        cwd: REPO_ROOT,
+        encoding: 'utf8',
+      });
+      expect(proc.status).toBe(1);
+      expect(proc.stdout.length).toBeGreaterThan(65536);
+      const parsed: unknown = JSON.parse(proc.stdout);
+      expect(typeof parsed === 'object' && parsed !== null && 'ok' in parsed && parsed.ok === false).toBe(true);
+    } finally {
+      rmSync(bigDir, { recursive: true, force: true });
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

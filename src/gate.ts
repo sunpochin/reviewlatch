@@ -19,7 +19,7 @@ function stripInvisible(value: string): string {
 }
 
 const IS_BLANK_LINE = (line: string) => /^[ \t]*$/.test(line);
-const INLINE_BOT_MARKER_RE = /\*\*Reviewed commit:\*\*|\*\*Actionable comments posted:\s*\d+\*\*|Copilot reviewed \d+ out of \d+ changed files|Approval recommended|\*\*No open issues\*\*|<!--\s*(?:ccr-overview-v2|bhfs:|bhrv:|coderabbit-review-publication)|##\s*(?:Claude Code Review|Pull request overview|Code Review)/i;
+const INLINE_BOT_MARKER_RE = /\*\*Reviewed commit:\*\*|\*\*Actionable comments posted:\s*\d+\*\*|Copilot reviewed \d+ out of \d+ changed files|Approval recommended|\*\*No open issues\*\*|<!--\s*(?:ccr-overview-v2|bhfs:|bhrv:|coderabbit-review-publication)|#{2,4}\s*(?:Claude Code Review|Pull request overview|Code Review|Summary of Findings|Merge Readiness)/i;
 
 function isOpeningFence(rawLine: string): { ch: '`' | '~'; len: number } | null {
   const m = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(rawLine);
@@ -598,32 +598,162 @@ export function codexReviewedCommit(body: string): string | null {
   return reviewedCommit(body);
 }
 
+export type GeminiReviewSummary = {
+  statedCommit: string | null;
+  hasSummaryOfFindings: boolean;
+  hasBlockingSignal: boolean;
+};
+
+// 僅擷取已排除圍欄與註解之 GFM alert（CAUTION/WARNING/IMPORTANT）區塊內容，防止 alert 包裝的阻擋訊號被一般引用剝除吞掉。
+function extractGfmAlertText(normalized: string, onlyPreHtmlBlock = false): string {
+  const unquoted = activeMarkdownLines(normalized, { stripQuotesAndIndent: false, stripInlineCode: true, onlyPreHtmlBlock });
+  const out: string[] = [];
+  let inAlert = false;
+  for (const line of unquoted) {
+    if (isIndentedCodeLine(line) || !isBlockquoteLine(line)) {
+      if (IS_BLANK_LINE(line) || isOpeningFence(line) !== null) inAlert = false;
+      else if (inAlert) out.push(line);
+      continue;
+    }
+    const content = line.replace(/^[ \t]*>(?:[ \t]?)/, '');
+    if (/^\[!(?:CAUTION|WARNING|IMPORTANT)\][ \t]*$/i.test(content.trim())) {
+      inAlert = true;
+      continue;
+    }
+    if (inAlert) out.push(content);
+  }
+  return out.join('\n');
+}
+
 // 錨定 Gemini Code Assist 失敗／配額耗盡訊息，避免把 PR 摘要中正常的 "quota" 或 "Security Review did not run" 註記誤判為失敗。
 const GEMINI_FAILURE_PATTERN =
-  /(?:daily|review|api)\s+(?:quota|rate\s+limit)\s+(?:has\s+been\s+)?(?:exceeded|reached)|you have reached your (?:daily )?(?:quota|limit)|unable to (?:complete|perform|generate) (?:the |this )?(?:code )?review|could not (?:complete|perform|generate) (?:the |this )?(?:code )?review|failed to (?:complete|perform|generate) (?:the |this )?(?:code )?review|code review (?:was )?(?:skipped|aborted|cancelled|canceled|incomplete)|an error occurred while (?:generating|performing) (?:the |this )?(?:code )?review|too large to review|exceeds the (?:maximum|size) limit|gemini code assist is (?:currently )?unable/i;
+  /(?:daily|review|api)\s+(?:quota|rate\s+limit)\s+(?:has\s+been\s+)?(?:exceeded|reached)|you have reached your (?:daily )?(?:quota|limit)|(?:maximum|daily)\s+(?:number\s+of\s+)?reviews?\s+(?:has\s+been\s+)?(?:exceeded|reached)|unable to (?:complete|perform|generate) (?:the |this )?(?:code )?review|could not (?:complete|perform|generate) (?:the |this )?(?:code )?review|failed to (?:complete|perform|generate) (?:the |this )?(?:code )?review|(?:unable|could not|failed) to review (?:this |the )?(?:pull request|pr)\b|(?:code )?review (?:was )?(?:skipped|aborted|cancelled|canceled|incomplete|timed out)|an error occurred while (?:generating|performing) (?:the |this )?(?:code )?review|too large to review|exceeds the (?:maximum|size) limit|gemini code assist is (?:currently |temporarily )?(?:unable|unavailable)/i;
+const GEMINI_HEADING_RE = /^ {0,3}## Code Review(?:\n|$)/;
+const GEMINI_SUMMARY_OF_FINDINGS_RE = /^ {0,3}#{2,4}[ \t]+Summary of Findings[ \t]*$/i;
+const GEMINI_ANY_HEADING_RE = /^ {0,3}#{1,6}(?:[ \t]|$)/;
+const GEMINI_CLEAN_FINDINGS_RE = /^(?:none|no(?:ne)?\s+(?:findings|issues|comments|blocking\s+issues)(?:\s+(?:found|reported|identified))?|0\s+(?:findings|issues))[.!]?$/i;
+const GEMINI_SEVERITY_BADGE_RE = /!\[(?:security[-_ ]?)?(?:critical|high|medium)(?:[-_ ]?priority)?\]\([^)]*\)|gstatic\.com\/codereviewagent\/(?:security[-_ ]?)?(?:critical|high|medium)/i;
+const GEMINI_SEVERITY_LABEL_RE = /(?:^|\n)[ \t]*(?:#{1,6}[ \t]*(?:critical|high|medium)(?:[ \t]+(?:severity|priority|risk))?(?:[ \t]*[-–—:]|$)|(?:[-*+]|\d+[.)])[ \t]+(?:\*\*|\[)(?:security[-_ ]?)?(?:critical|high|medium):?(?:\*\*|\])|\*\*(?:severity|risk(?:\s+level)?|priority):?\*\*:?[ \t]*(?:`?\[?[ \t]*)?(?:critical|high|medium)\b|\*\*(?:critical|high|medium|blocking|actionable|unresolved)\s+(?:findings?|issues?|comments?):?\*\*:?[ \t]*\**[1-9]\d*)/im;
+const GEMINI_COUNT_FINDINGS_RE = /\b[1-9]\d*\s+(?:critical|high|medium|blocking|unresolved|actionable)\s+(?:findings?|issues?|comments?|suggestions?)\b/i;
+const GEMINI_MERGE_BLOCKING_RE = /\bnot ready for merg(?:ing|e)\b|\bunable to approve\b|\bmust be (?:fixed|resolved|addressed) before merg(?:ing|e)\b|\bshould be addressed before merg(?:ing|e)\b|\bchanges (?:are )?requested\b|\bactionable (?:findings?|issues?|comments?) (?:were )?(?:found|identified|posted)\b/i;
+
+function inspectGeminiText(text: string): { hasSummaryOfFindings: boolean; hasBlockingSignal: boolean } {
+  const lines = text.split('\n');
+  let hasSummaryOfFindings = false;
+  let hasBlockingSignal =
+    text.includes('🔴')
+    || text.includes('🟠')
+    || text.includes('🟡')
+    || GEMINI_SEVERITY_BADGE_RE.test(text)
+    || GEMINI_SEVERITY_LABEL_RE.test(text)
+    || GEMINI_COUNT_FINDINGS_RE.test(text)
+    || GEMINI_MERGE_BLOCKING_RE.test(text);
+
+  for (let i = 0; i < lines.length; i++) {
+    if (!GEMINI_SUMMARY_OF_FINDINGS_RE.test(lines[i]!)) continue;
+    hasSummaryOfFindings = true;
+    const sectionLines: string[] = [];
+    for (let j = i + 1; j < lines.length; j++) {
+      if (GEMINI_ANY_HEADING_RE.test(lines[j]!)) break;
+      const trimmed = lines[j]!.trim();
+      if (trimmed.length > 0) sectionLines.push(trimmed);
+    }
+    const sectionText = sectionLines.join(' ').trim();
+    // 只要出現 Summary of Findings 區段且非明確宣告無發現（None / No findings），即視為含待處理意見（fail closed）。
+    if (sectionText.length === 0 || !GEMINI_CLEAN_FINDINGS_RE.test(sectionText)) {
+      hasBlockingSignal = true;
+    }
+  }
+  return { hasSummaryOfFindings, hasBlockingSignal };
+}
+
+export function parseGeminiReview(body: string): GeminiReviewSummary | null {
+  if (typeof body !== 'string') return null;
+  const normalized = body.replace(/\r\n/g, '\n');
+  if (normalized.includes('\r') || BIDI_CONTROL_RE.test(normalized)) return null;
+  const activeLines = activeMarkdownLines(normalized, { stripQuotesAndIndent: true, stripInlineCode: true });
+  const activeComments = activeHtmlCommentMarkers(normalized);
+  if (activeComments === null) return null;
+  const activeText = activeLines.join('\n');
+
+  // 拒絕前置偽裝（引用、圍欄、縮排、<pre>）與標題內含隱形字元（如 `#\u200b# Code Review`），並要求標題後必須有實際有效審查內文。
+  const trimmedLeading = normalized.replace(/^(?:[ \t]*\n)+/, '');
+  if (!GEMINI_HEADING_RE.test(trimmedLeading)) return null;
+  const headingIdx = activeLines.findIndex((line) => GEMINI_HEADING_RE.test(line));
+  const afterHeading = headingIdx === -1 ? '' : activeLines.slice(headingIdx + 1).join('\n').trim();
+  if (afterHeading.length === 0) return null;
+
+  const hasDisallowedHtml = HTML_DISALLOWED_TYPE1_RE.test(normalized);
+  const disallowedLines = hasDisallowedHtml
+    ? activeMarkdownLines(normalized, { stripQuotesAndIndent: true, stripInlineCode: true, onlyPreHtmlBlock: true })
+    : null;
+  if (hasDisallowedHtml && activeHtmlCommentMarkers(normalized, { onlyPreHtmlBlock: true }) === null) return null;
+  const disallowedText = disallowedLines ? disallowedLines.join('\n') : '';
+
+  let statedCommit: string | null = null;
+  if (/\*\*Reviewed commit:\*\*/i.test(activeText)) {
+    const parsedCommit = parseReviewedCommit(normalized, false);
+    if (parsedCommit === null) return null;
+    if (hasDisallowedHtml) {
+      const negCommit = parseReviewedCommit(normalized, true);
+      if (negCommit === null || negCommit !== parsedCommit) return null;
+    }
+    statedCommit = parsedCommit;
+  } else if (hasDisallowedHtml && /\*\*Reviewed commit:\*\*/i.test(disallowedText)) {
+    // 禁用標籤內另含 commit 宣告時必須 fail closed 檢驗，避免衝突或過期 SHA 被隱藏。
+    const negCommit = parseReviewedCommit(normalized, true);
+    if (negCommit === null) return null;
+    statedCommit = negCommit;
+  }
+
+  const activeNegativeText = stripInvisible(activeText);
+  const alertNegativeText = stripInvisible(extractGfmAlertText(normalized, false));
+  const disallowedNegativeText = stripInvisible(disallowedText);
+  const disallowedAlertNegativeText = hasDisallowedHtml ? stripInvisible(extractGfmAlertText(normalized, true)) : '';
+
+  const activeInfo = inspectGeminiText(activeNegativeText);
+  const alertInfo = alertNegativeText.length > 0 ? inspectGeminiText(alertNegativeText) : { hasSummaryOfFindings: false, hasBlockingSignal: false };
+  const disallowedInfo = disallowedNegativeText.length > 0 ? inspectGeminiText(disallowedNegativeText) : { hasSummaryOfFindings: false, hasBlockingSignal: false };
+  const disallowedAlertInfo = disallowedAlertNegativeText.length > 0 ? inspectGeminiText(disallowedAlertNegativeText) : { hasSummaryOfFindings: false, hasBlockingSignal: false };
+
+  return {
+    statedCommit,
+    hasSummaryOfFindings:
+      activeInfo.hasSummaryOfFindings
+      || alertInfo.hasSummaryOfFindings
+      || disallowedInfo.hasSummaryOfFindings
+      || disallowedAlertInfo.hasSummaryOfFindings,
+    hasBlockingSignal:
+      activeInfo.hasBlockingSignal
+      || alertInfo.hasBlockingSignal
+      || disallowedInfo.hasBlockingSignal
+      || disallowedAlertInfo.hasBlockingSignal,
+  };
+}
 
 export function isGeminiReview(body: string): boolean {
   if (typeof body !== 'string') return false;
-  const normalized = stripInvisible(body).replace(/\r\n/g, '\n').replace(/^(?:[ \t]*\n)+/, '');
-  return /^ {0,3}## Code Review(?:\n|$)/.test(normalized);
+  if (parseGeminiReview(body) !== null) return true;
+  const stripped = stripInvisible(body).replace(/\r\n/g, '\n');
+  return /^ {0,3}## Code Review(?:\n|$)/i.test(stripped.replace(/^(?:[ \t]*\n)+/, ''))
+    || /^ {0,3}#{2,4}\s*Summary of Findings(?:\n|$)/im.test(stripped)
+    || /^ {0,3}#{2,4}\s*Merge Readiness(?:\n|$)/im.test(stripped);
 }
 
 // 檢查 Gemini 留言是否包含配額耗盡或審查失敗訊息；不論是否帶有 ## Code Review 標題皆須納入訊號以作廢舊證據。
 export function isGeminiFailure(body: string): boolean {
   if (typeof body !== 'string') return false;
-  return GEMINI_FAILURE_PATTERN.test(stripInvisible(body));
+  return GEMINI_FAILURE_PATTERN.test(stripInvisible(body).replace(/\r\n/g, '\n'));
 }
 
-// 嚴格 fail closed：Gemini 審查必須是當前 HEAD 上帶有 0 則行內留言的 ## Code Review，且不含配額／失敗訊息；未記錄 inlineCommentCount 一律視為未驗證。
+// 嚴格 fail closed：Gemini 審查必須是當前 HEAD 上帶有 0 則行內留言的有效 ## Code Review 摘要、無阻擋訊號且不含配額／失敗訊息；未記錄 inlineCommentCount 一律視為未驗證。
 export function isCleanGeminiReview(review: Review): boolean {
   if (review.state !== 'COMMENTED' && review.state !== 'APPROVED') return false;
   if (review.commit === UNKNOWN_COMMIT_SHA) return false;
-  if (typeof review.body !== 'string') return false;
-  const normalized = review.body.replace(/\r\n/g, '\n');
-  if (normalized.includes('\r') || BIDI_CONTROL_RE.test(normalized)) return false;
-  // 拒絕標題字元內含隱形字元之偽造標題（如 `#\u200b# Code Review`）。
-  if (!/^ {0,3}## Code Review(?:\n|$)/.test(normalized.replace(/^(?:[ \t]*\n)+/, ''))) return false;
   if (isGeminiFailure(review.body)) return false;
+  const parsed = parseGeminiReview(review.body);
+  if (!parsed || parsed.hasBlockingSignal) return false;
+  if (parsed.statedCommit !== null && !review.commit.toLowerCase().startsWith(parsed.statedCommit)) return false;
   return review.inlineCommentCount === 0;
 }
 
@@ -799,27 +929,7 @@ const CLAUDE_BLOCKING_COUNT_RE = /[*_]{0,2}(?:blocking|critical)\s+(?:issue|bug|
 const CLAUDE_ACTIONABLE_COUNT_RE = /[*_]{0,2}(?:actionable|unresolved)\s+(?:findings?|issues?|comments?)[*_]{0,2}\s*:[*_]{0,2}\s*[*_]{0,2}[1-9]\d*/i;
 const CLAUDE_HEADING_BLOCKING_RE = /(?:^|\n)[ \t]*(?:#{1,3}\s*)?(?:❌|🔴)\s*(?:changes requested|blocking)/i;
 
-// 僅擷取已排除圍欄與註解之 GFM alert（CAUTION/WARNING/IMPORTANT）區塊內容，防止 alert 包裝的阻擋訊號被一般引用剝除吞掉。
-function extractGfmAlertText(normalized: string, onlyPreHtmlBlock = false): string {
-  const unquoted = activeMarkdownLines(normalized, { stripQuotesAndIndent: false, stripInlineCode: true, onlyPreHtmlBlock });
-  const out: string[] = [];
-  let inAlert = false;
-  for (const line of unquoted) {
-    if (isIndentedCodeLine(line) || !isBlockquoteLine(line)) {
-      if (IS_BLANK_LINE(line) || isOpeningFence(line) !== null) inAlert = false;
-      else if (inAlert) out.push(line);
-      continue;
-    }
-    const content = line.replace(/^[ \t]*>(?:[ \t]?)/, '');
-    if (/^\[!(?:CAUTION|WARNING|IMPORTANT)\][ \t]*$/i.test(content.trim())) {
-      inAlert = true;
-      continue;
-    }
-    if (inAlert) out.push(content);
-  }
-  return out.join('\n');
-}
-
+// 檢查 Claude 阻擋訊號之純文字比對 helper，抽離重複邏輯。
 function hasClaudeBlockingText(text: string, nothingBlockingDeclared: boolean): boolean {
   return text.includes('🔴')
     || CLAUDE_BLOCKING_COUNT_RE.test(text)

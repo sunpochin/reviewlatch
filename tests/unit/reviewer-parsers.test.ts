@@ -17,10 +17,13 @@ import {
   isCodeRabbitReview,
   isCopilotFailure,
   isCopilotReview,
+  isGeminiFailure,
+  isGeminiReview,
   isInlineCountReviewKind,
   parseClaudeReview,
   parseCodeRabbitReview,
   parseCopilotReview,
+  parseGeminiReview,
   parsePolicy,
   reviewedCommit,
 } from '../../src/index.ts';
@@ -624,7 +627,233 @@ describe('GitHub Copilot parser golden tests (#20)', () => {
   });
 });
 
-describe('live adapter & auditHistory integration for CodeRabbit, Claude, Copilot', () => {
+function geminiCleanBody(options: { withCommit?: boolean; withSecurityNote?: boolean; withEmptyFindingsSection?: boolean; withCrlf?: boolean } = {}): string {
+  const lines = [
+    '## Code Review',
+    '',
+    'This synthetic change updates pure parser boundaries and adds regression tests. As there are no review comments provided, I have no further feedback to offer.',
+  ];
+  if (options.withEmptyFindingsSection) {
+    lines.push('', '### Summary of Findings', '', 'No findings.');
+  }
+  if (options.withSecurityNote) {
+    lines.push('', '<sub>**Note:** Security Review did not run due to the size of the PR.</sub>');
+  }
+  if (options.withCommit) {
+    lines.push('', `**Reviewed commit:** \`${HEAD.slice(0, 10)}\``);
+  }
+  return lines.join(options.withCrlf ? '\r\n' : '\n');
+}
+
+function geminiFindingsBody(): string {
+  return [
+    '## Code Review',
+    '',
+    'This pull request introduces an example handler, but incomplete error paths remain.',
+    '',
+    '### Summary of Findings',
+    '* **Missing Validation**: Malformed inputs bypass schema checks in `src/example.ts`.',
+    '* **High**: Unhandled rejection when adapter returns null.',
+    '',
+    '### Merge Readiness',
+    'The pull request is not ready for merging due to the missing validation. I am unable to approve this pull request until these issues are addressed.',
+  ].join('\n');
+}
+
+describe('Gemini Code Assist parser golden tests (#20)', () => {
+  test('accepts clean ## Code Review summary (with benign security note, CRLF, or clean Summary of Findings) and 0 inline comments', () => {
+    const cleanVariants = [
+      geminiCleanBody(),
+      geminiCleanBody({ withSecurityNote: true }),
+      geminiCleanBody({ withCrlf: true }),
+      geminiCleanBody({ withCommit: true }),
+      geminiCleanBody({ withEmptyFindingsSection: true }),
+      '## Code Review\n\nThis PR fixes a critical bug in the parser and has no further feedback to provide.',
+    ];
+
+    const p = botPolicy('gemini', 'gemini-code-assist[bot]');
+    for (const body of cleanVariants) {
+      const parsed = parseGeminiReview(body);
+      expect(parsed).not.toBeNull();
+      expect(parsed?.hasBlockingSignal).toBe(false);
+      expect(isGeminiReview(body)).toBe(true);
+      expect(isGeminiFailure(body)).toBe(false);
+
+      const s = snapshot();
+      s.reviews = [{
+        login: 'gemini-code-assist[bot]',
+        state: 'COMMENTED',
+        commit: HEAD,
+        body,
+        at: AT_CLEAN,
+        inlineCommentCount: 0,
+      }];
+      expect(isCleanGeminiReview(s.reviews[0]!)).toBe(true);
+      expect(evaluate(s, p).ready).toBe(true);
+    }
+  });
+
+  test('rejects Summary of Findings items, Merge Readiness blockers, severity badges, inline comments, and missing inlineCommentCount', () => {
+    const p = botPolicy('gemini', 'gemini-code-assist[bot]');
+
+    const blockingBodies = [
+      geminiFindingsBody(),
+      '## Code Review\n\n### Summary of Findings\n',
+      '## Code Review\n\nOverview.\n\n### Merge Readiness\nNot ready for merging.',
+      '## Code Review\n\nOverview.\n\n### Merge Readiness\nI am unable to approve this pull request.',
+      '## Code Review\n\n![critical](https://www.gstatic.com/codereviewagent/critical.svg) SQL injection risk.',
+      '## Code Review\n\n![high](https://www.gstatic.com/codereviewagent/high-priority.svg) Missing auth check.',
+      '## Code Review\n\n![medium](https://www.gstatic.com/codereviewagent/medium-priority.svg) Edge case unhandled.',
+      '## Code Review\n\n**Severity:** High\nMissing null guard.',
+      '## Code Review\n\n- **Medium**: Missing boundary check.',
+      '## Code Review\n\nFound 2 critical findings in parser.',
+      '## Code Review\n\n🔴 Critical issue remains.',
+      '## Code Review\n\n🟠 High priority suggestion.',
+      '## Code Review\n\n🟡 Medium issue noted.',
+    ];
+
+    for (const body of blockingBodies) {
+      const parsed = parseGeminiReview(body);
+      expect(parsed?.hasBlockingSignal).toBe(true);
+      expect(isGeminiReview(body)).toBe(true);
+
+      const s = snapshot();
+      s.reviews = [{
+        login: 'gemini-code-assist[bot]',
+        state: 'COMMENTED',
+        commit: HEAD,
+        body,
+        at: AT_CLEAN,
+        inlineCommentCount: 0,
+      }];
+      expect(isCleanGeminiReview(s.reviews[0]!)).toBe(false);
+      expect(evaluate(s, p).ready).toBe(false);
+    }
+
+    // 即使摘要看似乾淨，若 inlineCommentCount > 0 或缺漏皆必須 fail closed
+    for (const inlineCommentCount of [1, undefined]) {
+      const s = snapshot();
+      s.reviews = [{
+        login: 'gemini-code-assist[bot]',
+        state: 'COMMENTED',
+        commit: HEAD,
+        body: geminiCleanBody(),
+        at: AT_CLEAN,
+        ...(inlineCommentCount !== undefined ? { inlineCommentCount } : {}),
+      }];
+      expect(evaluate(s, p).ready).toBe(false);
+    }
+  });
+
+  test('fails closed on quota/skipped/too-large banners, stale or mismatched SHA, empty body, and anti-spoofing markdown tricks', () => {
+    const p = botPolicy('gemini', 'gemini-code-assist[bot]');
+
+    // 空標題或僅含註解／引用／圍欄／<pre> 之偽造摘要不得通過
+    for (const invalidBody of [
+      '## Code Review',
+      '## Code Review\n\n',
+      '## Code Review\n\n<!-- hidden clean text -->',
+      '## Code Review\n\n```md\nNo further feedback.\n```',
+      '## Code Review\n\n> No further feedback.',
+      '## Code Review\n\n<pre>\nNo further feedback.\n</pre>',
+      '> ## Code Review\n> No further feedback.',
+      '```md\n## Code Review\nNo further feedback.\n```',
+      '    ## Code Review\n\nNo further feedback.',
+      '#\u200b# Code Review\n\nNo further feedback.',
+      '## Code Review\r\nNo further feedback.\rExtra',
+      '## Code Review\n\n\u202eNo further feedback.',
+      `## Code Review\n\nNo further feedback.\n\n**Reviewed commit:** \`${OTHER_HEAD.slice(0, 10)}\``,
+      `## Code Review\n\nNo further feedback.\n\n**Reviewed commit:** \`${HEAD}\`\n\n<textarea>\n**Reviewed commit:** \`${OTHER_HEAD}\``,
+    ]) {
+      const s = snapshot();
+      s.reviews = [{
+        login: 'gemini-code-assist[bot]',
+        state: 'COMMENTED',
+        commit: HEAD,
+        body: invalidBody,
+        at: AT_CLEAN,
+        inlineCommentCount: 0,
+      }];
+      expect(isCleanGeminiReview(s.reviews[0]!)).toBe(false);
+      expect(evaluate(s, p).ready).toBe(false);
+    }
+
+    // GFM alert 與 <textarea> 藏匿阻擋訊號或 Summary of Findings 不可逃逸
+    for (const sneakyBlocking of [
+      '## Code Review\n\nNo further feedback.\n\n> [!CAUTION]\n> ![critical](https://www.gstatic.com/codereviewagent/critical.svg) Hidden blocker.',
+      '## Code Review\n\nNo further feedback.\n\n> [!WARNING]\n> **Severity:** High',
+      '## Code Review\n\nNo further feedback.\n\n<textarea>\n### Summary of Findings\n* **Missing Check**: Hidden item.',
+    ]) {
+      expect(parseGeminiReview(sneakyBlocking)?.hasBlockingSignal).toBe(true);
+      const s = snapshot();
+      s.reviews = [{
+        login: 'gemini-code-assist[bot]',
+        state: 'COMMENTED',
+        commit: HEAD,
+        body: sneakyBlocking,
+        at: AT_CLEAN,
+        inlineCommentCount: 0,
+      }];
+      expect(evaluate(s, p).ready).toBe(false);
+    }
+
+    // 一般引文或圍欄內的範例 Summary of Findings 與 inline code 不應誤殺乾淨審查
+    const benignWithExample = [
+      '## Code Review',
+      '',
+      'As there are no review comments provided, I have no further feedback to offer.',
+      '',
+      '> Earlier note mentioned `### Summary of Findings` format.',
+      '',
+      '```md',
+      '![high](https://www.gstatic.com/codereviewagent/high.svg) example badge',
+      '```',
+    ].join('\n');
+    expect(parseGeminiReview(benignWithExample)?.hasBlockingSignal).toBe(false);
+
+    // 失敗／配額／超限／暫時無法使用等訊息必須 fail closed 並覆寫先前乾淨審查
+    for (const failureBanner of [
+      'You have reached your daily quota limit.',
+      'Maximum number of reviews reached for today.',
+      'Gemini Code Assist is currently unavailable.',
+      'Unable to review this pull request because the diff exceeds the maximum limit.',
+      'Code review was skipped due to configuration.',
+    ]) {
+      expect(isGeminiFailure(failureBanner)).toBe(true);
+      const s = snapshot();
+      s.reviews = [
+        { login: 'gemini-code-assist[bot]', state: 'COMMENTED', commit: HEAD, body: geminiCleanBody(), at: AT_CLEAN, inlineCommentCount: 0 },
+        { login: 'gemini-code-assist[bot]', state: 'COMMENTED', commit: HEAD, body: failureBanner, at: AT_LATER, inlineCommentCount: 0 },
+      ];
+      expect(evaluate(s, p).ready).toBe(false);
+    }
+
+    // 舊 commit、UNKNOWN_COMMIT_SHA、改過 base、未受信任與作者自審皆不可通過
+    const stale = snapshot();
+    stale.reviews = [{ login: 'gemini-code-assist[bot]', state: 'COMMENTED', commit: OTHER_HEAD, body: geminiCleanBody(), at: AT_CLEAN, inlineCommentCount: 0 }];
+    expect(evaluate(stale, p).ready).toBe(false);
+
+    const missingCommit = snapshot();
+    missingCommit.reviews = [{ login: 'gemini-code-assist[bot]', state: 'COMMENTED', commit: UNKNOWN_COMMIT_SHA, body: geminiCleanBody(), at: AT_CLEAN, inlineCommentCount: 0 }];
+    expect(evaluate(missingCommit, p).ready).toBe(false);
+
+    const retargeted = snapshot();
+    retargeted.lastBaseChange = AT_LATER;
+    retargeted.reviews = [{ login: 'gemini-code-assist[bot]', state: 'COMMENTED', commit: HEAD, body: geminiCleanBody(), at: AT_CLEAN, inlineCommentCount: 0 }];
+    expect(evaluate(retargeted, p).ready).toBe(false);
+
+    const untrusted = snapshot();
+    untrusted.reviews = [{ login: 'untrusted-bot[bot]', state: 'COMMENTED', commit: HEAD, body: geminiCleanBody(), at: AT_CLEAN, inlineCommentCount: 0 }];
+    expect(evaluate(untrusted, p).ready).toBe(false);
+
+    const selfAuthor = snapshot();
+    selfAuthor.author = 'gemini-code-assist[bot]';
+    selfAuthor.reviews = [{ login: 'gemini-code-assist[bot]', state: 'COMMENTED', commit: HEAD, body: geminiCleanBody(), at: AT_CLEAN, inlineCommentCount: 0 }];
+    expect(evaluate(selfAuthor, p).ready).toBe(false);
+  });
+});
+
+describe('live adapter & auditHistory integration for CodeRabbit, Claude, Copilot, Gemini', () => {
   test.each([
     {
       kind: 'coderabbit' as const,
@@ -643,6 +872,12 @@ describe('live adapter & auditHistory integration for CodeRabbit, Claude, Copilo
       login: 'copilot-pull-request-reviewer[bot]',
       cleanBody: copilotV2CleanBody(),
       failureIssueBody: 'Copilot was unable to review this pull request because the user who requested the review has reached their quota limit.',
+    },
+    {
+      kind: 'gemini' as const,
+      login: 'gemini-code-assist[bot]',
+      cleanBody: geminiCleanBody(),
+      failureIssueBody: 'You have reached your daily quota limit. Unable to complete code review.',
     },
   ])('$kind adapter populates inlineCommentCount, fails closed on missing IDs, and invalidates on trusted issue failure', ({ kind, login, cleanBody, failureIssueBody }) => {
     const p = botPolicy(kind, login);

@@ -51,8 +51,8 @@ const ATX_HEADING_RE = /^ {0,3}#{1,6}(?:[ \t]|$)/;
 const THEMATIC_BREAK_RE = /^ {0,3}(?:\*(?:[ \t]*\*){2,}|-(?:[ \t]*-){2,}|_(?:[ \t]*_){2,})[ \t]*$/;
 // 依 CommonMark 0.31.2 §5.2，僅非空無序清單項或起始編號為 1（含前導零、總長不超過 9 位）的非空有序清單項可中斷段落。
 const LIST_ITEM_RE = /^ {0,3}(?:[-+*]|0{0,8}1[.)])[ \t]+\S/;
-// 涵蓋 CommonMark 0.31.2 §4.6 第 1–6 類可中斷段落的 HTML 區塊開頭，保守避免引用段落狀態誤吞後續標記或阻擋訊號。
-const HTML_BLOCK_OPENER_RE = /^ {0,3}<(?:!--|\?|![A-Z]|!\[CDATA\[|\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|pre|script|search|section|style|summary|table|tbody|td|textarea|tfoot|th|thead|title|tr|track|ul)(?:[\s/>]|$))/i;
+// 涵蓋 CommonMark 0.31.2 §4.6 第 1–6 類可中斷段落的 HTML 區塊開頭；第 1 類（pre/script/style/textarea）僅接受開頭標籤，不含閉合或自閉合標籤。
+const HTML_BLOCK_OPENER_RE = /^ {0,3}<(?:!--|\?|![A-Z]|!\[CDATA\[|(?:pre|script|style|textarea)(?:[ \t>]|$)|\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?:[\s/>]|$))/i;
 
 function isNonParagraphBlock(line: string): boolean {
   return isOpeningFence(line) !== null
@@ -65,21 +65,52 @@ function isParagraphInterruptingBlock(line: string): boolean {
   return isNonParagraphBlock(line) || LIST_ITEM_RE.test(line);
 }
 
-// 逐層剝除前導 `>` 引用標記（每層最多 3 個前導空白與 1 個可選空白/Tab），避免 4 空白縮排程式碼被誤當成巢狀引用。
-function stripBlockquotePrefix(line: string): string {
-  let rest = line;
-  while (true) {
-    const m = /^ {0,3}>[ \t]?/.exec(rest);
-    if (!m) break;
-    rest = rest.slice(m[0].length);
+// 依 CommonMark 0.31.2 §2.2 以 4 欄為 tab stop 展開前導空白與 Tab，確保引用內縮排依實際欄寬計算。
+function expandLeadingIndent(line: string, startCol: number): string {
+  let i = 0;
+  let col = startCol;
+  let spaces = 0;
+  while (i < line.length) {
+    const ch = line[i]!;
+    if (ch === ' ') {
+      spaces += 1;
+      col += 1;
+      i += 1;
+    } else if (ch === '\t') {
+      const width = 4 - (col % 4);
+      spaces += width;
+      col += width;
+      i += 1;
+    } else {
+      break;
+    }
   }
-  return rest;
+  return spaces > 0 ? ' '.repeat(spaces) + line.slice(i) : line;
+}
+
+// 逐層剝除前導 `>` 引用標記並回傳層數與展開前導縮排後的內容；
+// 每層追蹤欄寬並最多消耗 1 個空白欄，避免 Tab 展開不足 4 欄（如 `> \tfoo`）被誤判為縮排程式碼，或 4 空白縮排被當成巢狀引用。
+function stripBlockquotePrefix(line: string): { content: string; depth: number } {
+  let rest = expandLeadingIndent(line, 0);
+  let col = 0;
+  let depth = 0;
+  while (true) {
+    const m = /^( {0,3})>/.exec(rest);
+    if (!m) return { content: rest, depth };
+    col += m[1]!.length + 1;
+    depth += 1;
+    rest = expandLeadingIndent(rest.slice(m[0].length), col);
+    // 原字元若為 Tab 已依 tab stop 展開成虛擬空白欄，此處僅消耗可選的單一空白欄。
+    if (rest[0] === ' ') {
+      rest = rest.slice(1);
+      col += 1;
+    }
+  }
 }
 
 // 判斷引用列除去前導 `>` 標記後是否處於引用內段落：不可沿用含 LIST_ITEM_RE 的 isParagraphInterruptingBlock
 // （引用內清單項本身可開啟段落形成 lazy continuation）；僅在開啟新段落時才排除縮排程式碼（CommonMark §4.4）。
-function blockquoteStartsParagraph(line: string, continuingParagraph = false): boolean {
-  const afterMarkers = stripBlockquotePrefix(line);
+function blockquoteStartsParagraph(afterMarkers: string, continuingParagraph = false): boolean {
   return !IS_BLANK_LINE(afterMarkers)
     && (continuingParagraph || !isIndentedCodeLine(afterMarkers))
     && !isNonParagraphBlock(afterMarkers);
@@ -123,6 +154,7 @@ function activeMarkdownLines(body: string, options: { stripQuotesAndIndent?: boo
   let fenceLen = 0;
   let inHtmlComment = false;
   let inBlockquoteParagraph = false;
+  let blockquoteDepth = 0;
 
   const isQuoteOrIndent = (line: string) =>
     stripQuotes && (isIndentedCodeLine(line) || isBlockquoteLine(line));
@@ -158,6 +190,7 @@ function activeMarkdownLines(body: string, options: { stripQuotesAndIndent?: boo
     if (!resumedAfterComment) {
       if (IS_BLANK_LINE(line)) {
         inBlockquoteParagraph = false;
+        blockquoteDepth = 0;
         active.push(line);
         idx++;
         continue;
@@ -166,6 +199,7 @@ function activeMarkdownLines(body: string, options: { stripQuotesAndIndent?: boo
       if (openFence) {
         // 圍欄可中斷段落，先關閉引用段落狀態以免後續反引號圍欄配對反轉。
         inBlockquoteParagraph = false;
+        blockquoteDepth = 0;
         fenceChar = openFence.ch;
         fenceLen = openFence.len;
         active.push('');
@@ -176,10 +210,19 @@ function activeMarkdownLines(body: string, options: { stripQuotesAndIndent?: boo
         if (isParagraphInterruptingBlock(line)) {
           // CommonMark 段落可被標題、分隔線、可中斷清單、圍欄或 HTML 區塊中斷，須先重置以免誤吞後續阻擋訊號或重複標記。
           inBlockquoteParagraph = false;
+          blockquoteDepth = 0;
         }
         if (inBlockquoteParagraph) {
           if (!isIndentedCodeLine(line) && isBlockquoteLine(line)) {
-            inBlockquoteParagraph = blockquoteStartsParagraph(line, true);
+            const stripped = stripBlockquotePrefix(line);
+            // 僅在未進入更深層巢狀引用時沿用段落延續規則，否則內層縮排程式碼須中斷外層引用段落。
+            const continuing = stripped.depth <= blockquoteDepth;
+            if (blockquoteStartsParagraph(stripped.content, continuing)) {
+              blockquoteDepth = Math.max(blockquoteDepth, stripped.depth);
+            } else {
+              inBlockquoteParagraph = false;
+              blockquoteDepth = 0;
+            }
           }
           active.push('');
           idx++;
@@ -191,7 +234,9 @@ function activeMarkdownLines(body: string, options: { stripQuotesAndIndent?: boo
           continue;
         }
         if (isBlockquoteLine(line)) {
-          inBlockquoteParagraph = blockquoteStartsParagraph(line, false);
+          const stripped = stripBlockquotePrefix(line);
+          inBlockquoteParagraph = blockquoteStartsParagraph(stripped.content, false);
+          blockquoteDepth = inBlockquoteParagraph ? stripped.depth : 0;
           active.push('');
           idx++;
           continue;
@@ -271,6 +316,7 @@ function activeHtmlCommentMarkers(body: string): string[] | null {
   let fenceLen = 0;
   let inHtmlComment = false;
   let inBlockquoteParagraph = false;
+  let blockquoteDepth = 0;
   let currentComment = '';
 
   const isQuoteOrIndent = (line: string) => isIndentedCodeLine(line) || isBlockquoteLine(line);
@@ -306,12 +352,14 @@ function activeHtmlCommentMarkers(body: string): string[] | null {
     if (!resumedAfterComment) {
       if (IS_BLANK_LINE(line)) {
         inBlockquoteParagraph = false;
+        blockquoteDepth = 0;
         idx++;
         continue;
       }
       const openFence = isOpeningFence(line);
       if (openFence) {
         inBlockquoteParagraph = false;
+        blockquoteDepth = 0;
         fenceChar = openFence.ch;
         fenceLen = openFence.len;
         idx++;
@@ -320,10 +368,18 @@ function activeHtmlCommentMarkers(body: string): string[] | null {
       if (isParagraphInterruptingBlock(line)) {
         // 與 activeMarkdownLines 同步：可中斷段落的區塊會結束引用段落，避免漏抓後續重複或衝突 HTML 註解標記。
         inBlockquoteParagraph = false;
+        blockquoteDepth = 0;
       }
       if (inBlockquoteParagraph) {
         if (!isIndentedCodeLine(line) && isBlockquoteLine(line)) {
-          inBlockquoteParagraph = blockquoteStartsParagraph(line, true);
+          const stripped = stripBlockquotePrefix(line);
+          const continuing = stripped.depth <= blockquoteDepth;
+          if (blockquoteStartsParagraph(stripped.content, continuing)) {
+            blockquoteDepth = Math.max(blockquoteDepth, stripped.depth);
+          } else {
+            inBlockquoteParagraph = false;
+            blockquoteDepth = 0;
+          }
         }
         idx++;
         continue;
@@ -333,7 +389,9 @@ function activeHtmlCommentMarkers(body: string): string[] | null {
         continue;
       }
       if (isBlockquoteLine(line)) {
-        inBlockquoteParagraph = blockquoteStartsParagraph(line, false);
+        const stripped = stripBlockquotePrefix(line);
+        inBlockquoteParagraph = blockquoteStartsParagraph(stripped.content, false);
+        blockquoteDepth = inBlockquoteParagraph ? stripped.depth : 0;
         idx++;
         continue;
       }

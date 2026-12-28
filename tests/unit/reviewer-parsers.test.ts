@@ -1175,6 +1175,92 @@ describe('parser security regression tests (PR #27 review fixes)', () => {
     for (const prefixLines of nonInterruptingContinuations) {
       assertLazyPrefixRejected(prefixLines);
     }
+
+    // 依 CommonMark §2.2，引用標記後 Tab 未達 4 欄縮排時仍開啟段落，後續無引用列皆為 lazy continuation
+    const tabIndentParagraphOpeners = [
+      ['> \tfoo'],
+      [' > \tfoo'],
+      ['   > \tfoo'],
+      ['>\tfoo'],
+      ['   >\tfoo'],
+    ];
+    for (const prefixLines of tabIndentParagraphOpeners) {
+      assertLazyPrefixRejected(prefixLines);
+    }
+
+    // 依 CommonMark §4.6 第 1 類，閉合或自閉合 textarea 標籤不可中斷引用段落，後續無引用列須維持 lazy continuation
+    const nonInterruptingType1Tags = [
+      ['> Previous note', '</textarea>'],
+      ['> Previous note', '<textarea/>'],
+    ];
+    for (const prefixLines of nonInterruptingType1Tags) {
+      assertLazyPrefixRejected(prefixLines);
+    }
+  });
+
+  test('deeper nested blockquote indented code interrupts outer blockquote paragraph across parsers', () => {
+    const assertBlocked = (
+      kind: 'claude' | 'copilot' | 'coderabbit',
+      login: string,
+      body: string,
+    ) => {
+      const s = snapshot();
+      s.reviews = [{ login, state: 'COMMENTED', commit: HEAD, body, at: AT_CLEAN, inlineCommentCount: 0 }];
+      expect(evaluate(s, botPolicy(kind, login)).ready).toBe(false);
+    };
+
+    const nestedIndentPrefixes = [
+      ['> Quoted:', '> >     nested code'],
+      ['> > Quoted:', '> > >     code'],
+    ];
+
+    for (const prefixLines of nestedIndentPrefixes) {
+      const prefix = prefixLines.join('\n');
+
+      // Claude：內層巢狀縮排程式碼結束外層引用段落，後續阻擋訊號須保持有效
+      const claudeBody = [
+        '## Claude Code Review',
+        '',
+        'Summary.',
+        '',
+        prefix,
+        '**Blocking issues**: 1',
+      ].join('\n');
+      expect(parseClaudeReview(claudeBody)?.hasBlockingSignal).toBe(true);
+      assertBlocked('claude', 'claude[bot]', claudeBody);
+
+      // Copilot v2：後續重複標記（HTML 註解掃描）不可被吞掉
+      const cpDupBody = `${copilotV2CleanBody()}\n\n${prefix}\n<!-- ccr-overview-v2 -->`;
+      expect(parseCopilotReview(cpDupBody)).toBeNull();
+      assertBlocked('copilot', 'copilot-pull-request-reviewer[bot]', cpDupBody);
+
+      // CodeRabbit：後續範圍外意見與衝突 SHA 不可被吞掉
+      const crOutsideBody = `${coderabbitCleanBody()}\n\n${prefix}\nOutside diff range comments (2)`;
+      expect(parseCodeRabbitReview(crOutsideBody)?.outsideDiffCount).toBe(2);
+      assertBlocked('coderabbit', 'coderabbitai[bot]', crOutsideBody);
+
+      const crDupBatchBody = `${coderabbitCleanBody()}\n\n${prefix}\n<!-- coderabbit-review-publication v1 publication=1 attempt=1 batch=1/2 -->`;
+      expect(parseCodeRabbitReview(crDupBatchBody)?.batchIncomplete).toBe(true);
+      assertBlocked('coderabbit', 'coderabbitai[bot]', crDupBatchBody);
+    }
+
+    // 對照：較淺層 lazy continuation 後同原深度的縮排程式碼仍須 fail closed，不可誤判為中斷
+    const shallowThenSameDepth = '> > Quoted:\n> foo\n> >     code\n**Actionable comments posted: 0**';
+    expect(parseCodeRabbitReview(shallowThenSameDepth)).toBeNull();
+    assertBlocked('coderabbit', 'coderabbitai[bot]', shallowThenSameDepth);
+
+    // 對照：> Previous note\n<textarea> 開頭標籤仍維持中斷語意
+    const claudeTextarea = [
+      '## Claude Code Review',
+      '',
+      'Summary.',
+      '',
+      '> Previous note',
+      '<textarea>',
+      '**Blocking issues**: 1',
+    ].join('\n');
+    expect(parseClaudeReview(claudeTextarea)?.hasBlockingSignal).toBe(true);
+    assertBlocked('claude', 'claude[bot]', claudeTextarea);
   });
 
   test('activeHtmlCommentMarkers keeps trailing markers after --> on blank-line closed HTML comments', () => {

@@ -52,11 +52,11 @@ const THEMATIC_BREAK_RE = /^ {0,3}(?:\*(?:[ \t]*\*){2,}|-(?:[ \t]*-){2,}|_(?:[ \
 // 依 CommonMark 0.31.2 §5.2，僅非空無序清單項或起始編號為 1（含前導零、總長不超過 9 位）的非空有序清單項可中斷段落。
 const LIST_ITEM_RE = /^ {0,3}(?:[-+*]|0{0,8}1[.)])[ \t]+\S/;
 // 涵蓋 CommonMark 0.31.2 §4.6 第 1 類原始 HTML 區塊（pre/script/style/textarea）的開頭與閉合條件。
-// GFM §6.11 會轉義禁用標籤（script/style/textarea），故正向乾淨證據排除全部四者，負向阻擋／重複檢查額外涵蓋禁用標籤內文字。
+// GFM §6.11 會轉義禁用標籤（script/style/textarea），故正向乾淨證據排除全部四者；
+// 負向阻擋／重複檢查額外以 onlyPreHtmlBlock 僅排除 <pre>，且閉合條件仍嚴格維持 CommonMark §4.6 的四者任一閉合標籤。
 const HTML_TYPE1_OPEN_RE = /^ {0,3}<(?:pre|script|style|textarea)(?:[ \t>]|$)/i;
 const HTML_PRE_OPEN_RE = /^ {0,3}<pre(?:[ \t>]|$)/i;
 const HTML_TYPE1_CLOSE_RE = /<\/(?:pre|script|style|textarea)>/i;
-const HTML_PRE_CLOSE_RE = /<\/pre>/i;
 const HTML_DISALLOWED_TYPE1_RE = /<(?:script|style|textarea)(?:[ \t>]|$)/im;
 // 涵蓋 CommonMark 0.31.2 §4.6 第 1–6 類可中斷段落的 HTML 區塊開頭；第 1 類（pre/script/style/textarea）僅接受開頭標籤，不含閉合或自閉合標籤。
 const HTML_BLOCK_OPENER_RE = /^ {0,3}<(?:!--|\?|![A-Z]|!\[CDATA\[|(?:pre|script|style|textarea)(?:[ \t>]|$)|\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?:[\s/>]|$))/i;
@@ -158,7 +158,8 @@ function activeMarkdownLines(body: string, options: { stripQuotesAndIndent?: boo
   const active: string[] = [];
   const stripQuotes = Boolean(options.stripQuotesAndIndent);
   const openHtmlRe = options.onlyPreHtmlBlock ? HTML_PRE_OPEN_RE : HTML_TYPE1_OPEN_RE;
-  const closeHtmlRe = options.onlyPreHtmlBlock ? HTML_PRE_CLOSE_RE : HTML_TYPE1_CLOSE_RE;
+  // CommonMark §4.6 第 1 類區塊一律在任一 </pre>/</script>/</style>/</textarea> 處結束，即使僅排除 <pre> 亦不可縮窄閉合條件。
+  const closeHtmlRe = HTML_TYPE1_CLOSE_RE;
   let fenceChar: '`' | '~' | null = null;
   let fenceLen = 0;
   let inHtmlComment = false;
@@ -343,7 +344,8 @@ function activeHtmlCommentMarkers(body: string, options: { onlyPreHtmlBlock?: bo
   if (normalized.includes('\r')) return null;
   const workLines = normalized.split('\n');
   const openHtmlRe = options.onlyPreHtmlBlock ? HTML_PRE_OPEN_RE : HTML_TYPE1_OPEN_RE;
-  const closeHtmlRe = options.onlyPreHtmlBlock ? HTML_PRE_CLOSE_RE : HTML_TYPE1_CLOSE_RE;
+  // CommonMark §4.6 第 1 類區塊一律在任一 </pre>/</script>/</style>/</textarea> 處結束。
+  const closeHtmlRe = HTML_TYPE1_CLOSE_RE;
   const comments: string[] = [];
   let fenceChar: '`' | '~' | null = null;
   let fenceLen = 0;
@@ -489,13 +491,8 @@ const REVIEWED_COMMIT_RE = /\*\*Reviewed commit:\*\*[ \t]*(?:\n[ \t]*)?`([0-9a-f
 // 避免把 "No review findings."、"Didn't find any issues," 等描述無問題的良性摘要誤判為未完成審查。
 const NEGATION_BEFORE_MARKER_RE = /\b(?:not(?:\s+(?:a|an|yet|actually|fully|valid|completed?))?|never(?:\s+(?:completed?|finished|ran|run|reviewed))?|(?:did\s+not|didn't)(?:\s+(?:complete|finish|run|perform|pass|validate|verify|review))?|no(?:\s+(?:review(?:ed)?|valid|completed?))?|without(?:\s+(?:a|any|valid|completing|completed?|finishing|running))?|failed(?:\s+to\s+(?:complete|finish|run|review|validate|verify))?|skip(?:ped)?|incomplete|pending|unreviewed)[\s,:;\-—]*$/i;
 
-// 從原閘門抽出：只認明確且不在註解、引用、程式碼區塊、否定語句或多重衝突聲明中的 commit 證據。
-export function reviewedCommit(body: string): string | null {
-  if (typeof body !== 'string') return null;
-  // GitHub 網頁表單與部分 API 回應會保留配對 CRLF，先正規化為 LF；仍拒絕任何孤立裸 CR（\r）以防行邊界混淆。
-  const normalized = body.replace(/\r\n/g, '\n');
-  if (normalized.includes('\r')) return null;
-  const lines = activeMarkdownLines(normalized, { stripQuotesAndIndent: true, stripInlineCode: true });
+function parseReviewedCommit(normalized: string, onlyPreHtmlBlock = false): string | null {
+  const lines = activeMarkdownLines(normalized, { stripQuotesAndIndent: true, stripInlineCode: true, onlyPreHtmlBlock });
   const matches: Array<{ sha: string; prefix: string }> = [];
   let start = 0;
   while (start < lines.length) {
@@ -518,6 +515,15 @@ export function reviewedCommit(body: string): string | null {
   if (matches.length !== 1) return null;
   if (NEGATION_BEFORE_MARKER_RE.test(matches[0]!.prefix)) return null;
   return matches[0]!.sha;
+}
+
+// 從原閘門抽出：只認明確且不在註解、引用、程式碼區塊、否定語句或多重衝突聲明中的 commit 證據。
+export function reviewedCommit(body: string): string | null {
+  if (typeof body !== 'string') return null;
+  // GitHub 網頁表單與部分 API 回應會保留配對 CRLF，先正規化為 LF；仍拒絕任何孤立裸 CR（\r）以防行邊界混淆。
+  const normalized = body.replace(/\r\n/g, '\n');
+  if (normalized.includes('\r')) return null;
+  return parseReviewedCommit(normalized, false);
 }
 
 const CODEX_SUMMARY_MARKER = '<!-- codex-pull-request-review-summary -->';
@@ -692,42 +698,49 @@ export function parseCodeRabbitReview(body: string): CodeRabbitReviewSummary | n
   if (actionableMatches.length !== 1) return null;
   if (NEGATION_BEFORE_MARKER_RE.test(stripInvisible(actionableMatches[0]!.prefix))) return null;
 
-  // 正向乾淨標記維持嚴格比對；負向計數與衝突 SHA 檢查先剝除隱形字元並額外涵蓋 GFM §6.11 禁用標籤內文字，以防 \u200b 拆分或未閉合 <textarea> 繞過。
+  // 正向乾淨標記維持嚴格比對；負向計數、衝突 SHA 與未完成 batch 取預設與 onlyPreHtmlBlock 雙重掃描之聯集，絕不以寬鬆集合覆蓋預設結果。
   const hasDisallowedHtml = HTML_DISALLOWED_TYPE1_RE.test(normalized);
-  const activeNegativeText = stripInvisible(
-    hasDisallowedHtml
-      ? activeMarkdownLines(normalized, { stripQuotesAndIndent: true, stripInlineCode: true, onlyPreHtmlBlock: true }).join('\n')
-      : activeLines.join('\n'),
-  );
+  const negTextSources = [stripInvisible(activeLines.join('\n'))];
+  if (hasDisallowedHtml) {
+    negTextSources.push(stripInvisible(activeMarkdownLines(normalized, { stripQuotesAndIndent: true, stripInlineCode: true, onlyPreHtmlBlock: true }).join('\n')));
+  }
   let outsideDiffCount = 0;
-  CODERABBIT_OUTSIDE_DIFF_RE.lastIndex = 0;
-  let outMatch: RegExpExecArray | null;
-  while ((outMatch = CODERABBIT_OUTSIDE_DIFF_RE.exec(activeNegativeText)) !== null) {
-    outsideDiffCount += Number(outMatch[1]);
-  }
-
   const foundCommits = new Set<string>();
-  CODERABBIT_BETWEEN_RE.lastIndex = 0;
-  let bm: RegExpExecArray | null;
-  while ((bm = CODERABBIT_BETWEEN_RE.exec(activeNegativeText)) !== null) {
-    foundCommits.add(bm[2]!.toLowerCase());
-  }
-  CODERABBIT_COMMIT_LINE_RE.lastIndex = 0;
-  let cm: RegExpExecArray | null;
-  while ((cm = CODERABBIT_COMMIT_LINE_RE.exec(activeNegativeText)) !== null) {
-    foundCommits.add(cm[1]!.toLowerCase());
+  for (const src of negTextSources) {
+    let srcOutside = 0;
+    CODERABBIT_OUTSIDE_DIFF_RE.lastIndex = 0;
+    let outMatch: RegExpExecArray | null;
+    while ((outMatch = CODERABBIT_OUTSIDE_DIFF_RE.exec(src)) !== null) {
+      srcOutside += Number(outMatch[1]);
+    }
+    outsideDiffCount = Math.max(outsideDiffCount, srcOutside);
+
+    CODERABBIT_BETWEEN_RE.lastIndex = 0;
+    let bm: RegExpExecArray | null;
+    while ((bm = CODERABBIT_BETWEEN_RE.exec(src)) !== null) {
+      foundCommits.add(bm[2]!.toLowerCase());
+    }
+    CODERABBIT_COMMIT_LINE_RE.lastIndex = 0;
+    let cm: RegExpExecArray | null;
+    while ((cm = CODERABBIT_COMMIT_LINE_RE.exec(src)) !== null) {
+      foundCommits.add(cm[1]!.toLowerCase());
+    }
   }
   if (foundCommits.size > 1) return null;
   const statedCommit = foundCommits.size === 1 ? [...foundCommits][0]! : null;
 
   let batchIncomplete = false;
-  const negativeComments = hasDisallowedHtml
-    ? activeHtmlCommentMarkers(normalized, { onlyPreHtmlBlock: true })
-    : activeComments;
-  if (negativeComments === null) {
-    batchIncomplete = true;
-  } else {
-    for (const comment of negativeComments) {
+  const commentSets: string[][] = [activeComments];
+  if (hasDisallowedHtml) {
+    const negComments = activeHtmlCommentMarkers(normalized, { onlyPreHtmlBlock: true });
+    if (negComments === null) {
+      batchIncomplete = true;
+    } else {
+      commentSets.push(negComments);
+    }
+  }
+  for (const comments of commentSets) {
+    for (const comment of comments) {
       if (CODERABBIT_PUBLICATION_OPEN_RE.test(comment) && isCodeRabbitPublicationIncomplete(comment)) {
         batchIncomplete = true;
       }
@@ -787,8 +800,8 @@ const CLAUDE_ACTIONABLE_COUNT_RE = /[*_]{0,2}(?:actionable|unresolved)\s+(?:find
 const CLAUDE_HEADING_BLOCKING_RE = /(?:^|\n)[ \t]*(?:#{1,3}\s*)?(?:❌|🔴)\s*(?:changes requested|blocking)/i;
 
 // 僅擷取已排除圍欄與註解之 GFM alert（CAUTION/WARNING/IMPORTANT）區塊內容，防止 alert 包裝的阻擋訊號被一般引用剝除吞掉。
-function extractGfmAlertText(normalized: string): string {
-  const unquoted = activeMarkdownLines(normalized, { stripQuotesAndIndent: false, stripInlineCode: true });
+function extractGfmAlertText(normalized: string, onlyPreHtmlBlock = false): string {
+  const unquoted = activeMarkdownLines(normalized, { stripQuotesAndIndent: false, stripInlineCode: true, onlyPreHtmlBlock });
   const out: string[] = [];
   let inAlert = false;
   for (const line of unquoted) {
@@ -842,25 +855,47 @@ export function parseClaudeReview(body: string): ClaudeReviewSummary | null {
   }
   if (format === null) return null;
 
-  let statedCommit: string | null = null;
-  if (/\*\*Reviewed commit:\*\*/i.test(activeText)) {
-    const parsedCommit = reviewedCommit(normalized);
-    if (parsedCommit === null) return null;
-    statedCommit = parsedCommit;
+  const hasDisallowedHtml = HTML_DISALLOWED_TYPE1_RE.test(normalized);
+  const disallowedLines = hasDisallowedHtml
+    ? activeMarkdownLines(normalized, { stripQuotesAndIndent: true, stripInlineCode: true, onlyPreHtmlBlock: true })
+    : null;
+  const disallowedText = disallowedLines ? disallowedLines.join('\n') : '';
+  const disallowedNegativeText = stripInvisible(disallowedText);
+  if (hasDisallowedHtml) {
+    // 避免未閉合的 GFM §6.11 禁用標籤（script/style/textarea）藏匿重複的 bhfs/bhrv 收據標記。
+    const negComments = activeHtmlCommentMarkers(normalized, { onlyPreHtmlBlock: true });
+    if (negComments === null) return null;
+    if (negComments.filter((c) => CLAUDE_BHFS_RE.test(c)).length > 1) return null;
+    if (negComments.filter((c) => CLAUDE_BHRV_RE.test(c)).length > 1) return null;
   }
 
-  // 正向宣告 **Nothing blocking.** 維持嚴格比對；阻擋訊號先剝除隱形字元並額外涵蓋 GFM alert 區塊。
+  let statedCommit: string | null = null;
+  if (/\*\*Reviewed commit:\*\*/i.test(activeText)) {
+    const parsedCommit = parseReviewedCommit(normalized, false);
+    if (parsedCommit === null) return null;
+    if (hasDisallowedHtml) {
+      const negCommit = parseReviewedCommit(normalized, true);
+      if (negCommit === null || negCommit !== parsedCommit) return null;
+    }
+    statedCommit = parsedCommit;
+  } else if (hasDisallowedHtml && /\*\*Reviewed commit:\*\*/i.test(disallowedText)) {
+    // 禁用標籤內另含 commit 宣告時必須 fail closed 檢驗，避免衝突或過期 SHA 被隱藏。
+    const negCommit = parseReviewedCommit(normalized, true);
+    if (negCommit === null) return null;
+    statedCommit = negCommit;
+  }
+
+  // 正向宣告 **Nothing blocking.** 維持嚴格比對；阻擋與額外發現訊號先剝除隱形字元並涵蓋 GFM alert 與禁用標籤內文。
   const nothingBlockingDeclared = /(?:^|\n)[ \t]*\*\*Nothing blocking\.\*\*/i.test(activeText);
   const activeNegativeText = stripInvisible(activeText);
-  const hasAdditionalFindings = /\*\*Additional findings\*\*/i.test(activeNegativeText);
-  const alertNegativeText = stripInvisible(extractGfmAlertText(normalized));
-  // GFM §6.11 禁用標籤（script/style/textarea）會被 GitHub 轉義為可見文字，故阻擋訊號須額外掃描其內文以維持 fail-closed。
-  const disallowedNegativeText = HTML_DISALLOWED_TYPE1_RE.test(normalized)
-    ? stripInvisible(activeMarkdownLines(normalized, { stripQuotesAndIndent: true, stripInlineCode: true, onlyPreHtmlBlock: true }).join('\n'))
-    : '';
+  const hasAdditionalFindings = /\*\*Additional findings\*\*/i.test(activeNegativeText)
+    || /\*\*Additional findings\*\*/i.test(disallowedNegativeText);
+  const alertNegativeText = stripInvisible(extractGfmAlertText(normalized, false));
+  const disallowedAlertNegativeText = hasDisallowedHtml ? stripInvisible(extractGfmAlertText(normalized, true)) : '';
   const hasBlockingSignal = hasClaudeBlockingText(activeNegativeText, nothingBlockingDeclared)
     || (alertNegativeText.length > 0 && hasClaudeBlockingText(alertNegativeText, nothingBlockingDeclared))
-    || (disallowedNegativeText.length > 0 && hasClaudeBlockingText(disallowedNegativeText, nothingBlockingDeclared));
+    || (disallowedNegativeText.length > 0 && hasClaudeBlockingText(disallowedNegativeText, nothingBlockingDeclared))
+    || (disallowedAlertNegativeText.length > 0 && hasClaudeBlockingText(disallowedAlertNegativeText, nothingBlockingDeclared));
 
   return {
     format,
@@ -924,21 +959,34 @@ export function parseCopilotReview(body: string): CopilotReviewSummary | null {
 
   const v2Markers = activeComments.filter((c) => COPILOT_V2_MARKER_RE.test(c));
   if (v2Markers.length === 1) {
-    // 若存在 GFM §6.11 禁用標籤（如未閉合 <textarea>），仍須檢查其後方是否出現重複的 ccr-overview-v2 標記。
-    if (HTML_DISALLOWED_TYPE1_RE.test(normalized)) {
+    const hasDisallowedHtml = HTML_DISALLOWED_TYPE1_RE.test(normalized);
+    let negLines: string[] | null = null;
+    // 若存在 GFM §6.11 禁用標籤（如未閉合 <textarea>），須同時檢查重複標記、Changes recommended 與 open issues。
+    if (hasDisallowedHtml) {
       const negComments = activeHtmlCommentMarkers(normalized, { onlyPreHtmlBlock: true });
       if (negComments === null || negComments.filter((c) => COPILOT_V2_MARKER_RE.test(c)).length > 1) return null;
+      negLines = activeMarkdownLines(normalized, { stripQuotesAndIndent: true, stripInlineCode: true, onlyPreHtmlBlock: true });
     }
     const hasApprovalRecommended = activeLines.some((l) => /^###\s*🟢\s*Approval recommended\s*$/.test(l.trim()));
     const hasNoOpenIssues = activeLines.some((l) => /^\*\*No open issues\*\*(?:\s*🎉)?\s*$/.test(l.trim()));
-    const hasChangesRecommended = activeLines.some((l) => /^###\s*(?:🟡|🔴)\s*Changes recommended/i.test(stripInvisible(l).trim()));
-    const activeNegativeText = stripInvisible(activeText);
-    let openIssueCount = 0;
-    COPILOT_V2_OPEN_ISSUES_RE.lastIndex = 0;
-    let om: RegExpExecArray | null;
-    while ((om = COPILOT_V2_OPEN_ISSUES_RE.exec(activeNegativeText)) !== null) {
-      openIssueCount += Number(om[1]);
-    }
+    const checkChangesRecommended = (lines: string[]) =>
+      lines.some((l) => /^###\s*(?:🟡|🔴)\s*Changes recommended/i.test(stripInvisible(l).trim()));
+    const hasChangesRecommended = checkChangesRecommended(activeLines)
+      || (negLines !== null && checkChangesRecommended(negLines));
+    const countOpenIssues = (text: string) => {
+      const neg = stripInvisible(text);
+      let count = 0;
+      COPILOT_V2_OPEN_ISSUES_RE.lastIndex = 0;
+      let om: RegExpExecArray | null;
+      while ((om = COPILOT_V2_OPEN_ISSUES_RE.exec(neg)) !== null) {
+        count += Number(om[1]);
+      }
+      return count;
+    };
+    const openIssueCount = Math.max(
+      countOpenIssues(activeText),
+      negLines !== null ? countOpenIssues(negLines.join('\n')) : 0,
+    );
     const cleanSignal = hasApprovalRecommended && hasNoOpenIssues && !hasChangesRecommended && openIssueCount === 0;
     return {
       format: 'v2',

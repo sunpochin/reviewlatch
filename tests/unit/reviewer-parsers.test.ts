@@ -1475,5 +1475,41 @@ describe('parser security regression tests (PR #27 review fixes)', () => {
     const crSameLinePreThenOutside = `${coderabbitCleanBody()}\n\n<pre>const x = 1;</pre>\nOutside diff range comments (1)`;
     expect(parseCodeRabbitReview(crSameLinePreThenOutside)?.outsideDiffCount).toBe(1);
     assertBlocked('coderabbit', 'coderabbitai[bot]', crSameLinePreThenOutside);
+
+    // GFM §6.11 禁用標籤（textarea/script/style）後方負向訊號、重複標記、衝突 SHA、GFM alert 與跨標籤閉合（CommonMark §4.6）皆須 fail closed
+    const cpTextareaChanges = `${copilotV2CleanBody()}\n\n<textarea>\n### 🔴 Changes recommended\n**2 open issues**`;
+    expect(parseCopilotReview(cpTextareaChanges)?.cleanSignal).toBe(false);
+    expect(parseCopilotReview(cpTextareaChanges)?.openIssueCount).toBe(2);
+    assertBlocked('copilot', 'copilot-pull-request-reviewer[bot]', cpTextareaChanges);
+
+    const cpScriptOpenIssues = `${copilotV2CleanBody()}\n\n<script>\n**2 open issues**`;
+    expect(parseCopilotReview(cpScriptOpenIssues)?.cleanSignal).toBe(false);
+    expect(parseCopilotReview(cpScriptOpenIssues)?.openIssueCount).toBe(2);
+    assertBlocked('copilot', 'copilot-pull-request-reviewer[bot]', cpScriptOpenIssues);
+
+    const crCrossTagClose = '**Actionable comments posted: 0**\n\n<pre>\n<textarea>\n</script>\nOutside diff range comments (2)\n</pre>';
+    expect(parseCodeRabbitReview(crCrossTagClose)?.outsideDiffCount).toBe(2);
+    assertBlocked('coderabbit', 'coderabbitai[bot]', crCrossTagClose);
+
+    const crCrossTagBatch = '**Actionable comments posted: 0**\n\n<pre>\n<textarea>\n</script>\n<!-- coderabbit-review-publication v1 publication=1 attempt=1 batch=1/2 -->\n</pre>';
+    expect(parseCodeRabbitReview(crCrossTagBatch)?.batchIncomplete).toBe(true);
+    assertBlocked('coderabbit', 'coderabbitai[bot]', crCrossTagBatch);
+
+    const otherSha = 'f'.repeat(40);
+    const claudeConflictSha = `## Claude Code Review\n\n**Nothing blocking.**\n\n**Reviewed commit:** \`${HEAD}\`\n\n<textarea>\n**Reviewed commit:** \`${otherSha}\``;
+    expect(parseClaudeReview(claudeConflictSha)).toBeNull();
+    assertBlocked('claude', 'claude[bot]', claudeConflictSha);
+
+    const claudeDupMarker = `${claudeCleanLgtmBody()}\n\n<textarea>\n<!-- bhfs:${'f'.repeat(48)} -->`;
+    expect(parseClaudeReview(claudeDupMarker)).toBeNull();
+    assertBlocked('claude', 'claude[bot]', claudeDupMarker);
+
+    const claudeAdditional = '## Claude Code Review\n\nSummary.\n\n<textarea>\n**Additional findings**\n- Bug';
+    expect(parseClaudeReview(claudeAdditional)?.hasAdditionalFindings).toBe(true);
+    assertBlocked('claude', 'claude[bot]', claudeAdditional);
+
+    const claudeTextareaAlert = '## Claude Code Review\n\n**Nothing blocking.**\n\n<textarea>\n> [!CAUTION]\n> **Blocking issues**: 1';
+    expect(parseClaudeReview(claudeTextareaAlert)?.hasBlockingSignal).toBe(true);
+    assertBlocked('claude', 'claude[bot]', claudeTextareaAlert);
   });
 });

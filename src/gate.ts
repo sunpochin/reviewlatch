@@ -39,17 +39,61 @@ function isClosingFence(rawLine: string, fenceChar: '`' | '~', fenceLen: number)
   return marker[0] === fenceChar && marker.length >= fenceLen;
 }
 
-// 依 CommonMark 順序先追蹤程式碼圍欄、引用與縮排區塊，再於有效段落內左至右同步解析 inline code span 與 HTML 註解：
+function isBlockquoteLine(line: string): boolean {
+  return line.trimStart().startsWith('>');
+}
+
+function isIndentedCodeLine(line: string): boolean {
+  return /^(?: {4}|\t)/.test(line);
+}
+
+// 判斷引用列除去前導 `>` 與空白後是否仍有內容；空引用列會終止引用內段落，避免誤吞後續非引用列。
+function blockquoteStartsParagraph(line: string): boolean {
+  const afterMarkers = line.replace(/^(?:[ \t]*>)+/, '');
+  return !IS_BLANK_LINE(afterMarkers);
+}
+
+// 預先建立反引號區段長度索引，使段落內 inline code span 配對維持線性攤銷時間，避免畸形輸入造成 O(N^2)。
+function createBacktickMatcher(para: string): (openStart: number, tickLen: number) => number {
+  const runsByLen = new Map<number, number[]>();
+  let scan = 0;
+  while (scan < para.length) {
+    if (para[scan] !== '`') { scan++; continue; }
+    let runEnd = scan;
+    while (runEnd < para.length && para[runEnd] === '`') runEnd++;
+    const len = runEnd - scan;
+    let list = runsByLen.get(len);
+    if (!list) {
+      list = [];
+      runsByLen.set(len, list);
+    }
+    list.push(scan);
+    scan = runEnd;
+  }
+  const cursors = new Map<number, number>();
+  return (openStart: number, tickLen: number): number => {
+    const list = runsByLen.get(tickLen);
+    if (!list) return -1;
+    let cursor = cursors.get(tickLen) ?? 0;
+    while (cursor < list.length && list[cursor]! <= openStart) cursor++;
+    cursors.set(tickLen, cursor);
+    return cursor < list.length ? list[cursor]! : -1;
+  };
+}
+
+// 依 CommonMark 順序先追蹤程式碼圍欄、引用（含 §5.1 lazy continuation）與縮排區塊，再於有效段落內左至右同步解析 inline code span 與 HTML 註解：
 // 既避免圍欄或行內反引號中的字面 `<!--` 吞掉後續合法標記，也擋下註解、引用與程式碼區段內的假標記。
 function activeMarkdownLines(body: string, options: { stripQuotesAndIndent?: boolean; stripInlineCode?: boolean } = {}): string[] {
   const workLines = body.split('\n');
   const active: string[] = [];
+  const stripQuotes = Boolean(options.stripQuotesAndIndent);
   let fenceChar: '`' | '~' | null = null;
   let fenceLen = 0;
   let inHtmlComment = false;
+  let inBlockquoteParagraph = false;
 
   const isQuoteOrIndent = (line: string) =>
-    Boolean(options.stripQuotesAndIndent) && (/^(?: {4}|\t)/.test(line) || line.trimStart().startsWith('>'));
+    stripQuotes && (isIndentedCodeLine(line) || isBlockquoteLine(line));
 
   const isBlockBoundary = (line: string) =>
     IS_BLANK_LINE(line) || isOpeningFence(line) !== null || isQuoteOrIndent(line) || /^ {0,3}<!--/.test(line);
@@ -80,18 +124,42 @@ function activeMarkdownLines(body: string, options: { stripQuotesAndIndent?: boo
     }
     const line = workLines[idx]!;
     if (!resumedAfterComment) {
+      if (IS_BLANK_LINE(line)) {
+        inBlockquoteParagraph = false;
+        active.push(line);
+        idx++;
+        continue;
+      }
       const openFence = isOpeningFence(line);
       if (openFence) {
+        // 圍欄可中斷段落，先關閉引用段落狀態以免後續反引號圍欄配對反轉。
+        inBlockquoteParagraph = false;
         fenceChar = openFence.ch;
         fenceLen = openFence.len;
         active.push('');
         idx++;
         continue;
       }
-      if (isQuoteOrIndent(line)) {
-        active.push('');
-        idx++;
-        continue;
+      if (stripQuotes) {
+        if (inBlockquoteParagraph) {
+          if (!isIndentedCodeLine(line) && isBlockquoteLine(line)) {
+            inBlockquoteParagraph = blockquoteStartsParagraph(line);
+          }
+          active.push('');
+          idx++;
+          continue;
+        }
+        if (isIndentedCodeLine(line)) {
+          active.push('');
+          idx++;
+          continue;
+        }
+        if (isBlockquoteLine(line)) {
+          inBlockquoteParagraph = blockquoteStartsParagraph(line);
+          active.push('');
+          idx++;
+          continue;
+        }
       }
       if (/^ {0,3}<!--/.test(line)) {
         inHtmlComment = true;
@@ -107,6 +175,7 @@ function activeMarkdownLines(body: string, options: { stripQuotesAndIndent?: boo
     let end = idx + 1;
     while (end < workLines.length && !isBlockBoundary(workLines[end]!)) end++;
     const para = workLines.slice(idx, end).join('\n');
+    const findClosingBackticks = createBacktickMatcher(para);
     let out = '';
     let p = 0;
     while (p < para.length) {
@@ -114,15 +183,7 @@ function activeMarkdownLines(body: string, options: { stripQuotesAndIndent?: boo
         let runEnd = p;
         while (runEnd < para.length && para[runEnd] === '`') runEnd++;
         const tickLen = runEnd - p;
-        let search = runEnd;
-        let closeStart = -1;
-        while (search < para.length) {
-          if (para[search] !== '`') { search++; continue; }
-          let closeEnd = search;
-          while (closeEnd < para.length && para[closeEnd] === '`') closeEnd++;
-          if (closeEnd - search === tickLen) { closeStart = search; break; }
-          search = closeEnd;
-        }
+        const closeStart = findClosingBackticks(p, tickLen);
         if (closeStart === -1) {
           out += para.slice(p, runEnd);
           p = runEnd;
@@ -163,7 +224,7 @@ function activeMarkdownLines(body: string, options: { stripQuotesAndIndent?: boo
   return active;
 }
 
-// 依 CommonMark 順序擷取有效段落內完整閉合的 HTML 註解標記，略過圍欄、引用、縮排區塊與 inline code span 內的範例。
+// 依 CommonMark 順序擷取有效段落內完整閉合的 HTML 註解標記，略過圍欄、引用（含 lazy continuation）、縮排區塊與 inline code span 內的範例。
 function activeHtmlCommentMarkers(body: string): string[] | null {
   if (typeof body !== 'string') return null;
   const normalized = body.replace(/\r\n/g, '\n');
@@ -173,9 +234,10 @@ function activeHtmlCommentMarkers(body: string): string[] | null {
   let fenceChar: '`' | '~' | null = null;
   let fenceLen = 0;
   let inHtmlComment = false;
+  let inBlockquoteParagraph = false;
   let currentComment = '';
 
-  const isQuoteOrIndent = (line: string) => /^(?: {4}|\t)/.test(line) || line.trimStart().startsWith('>');
+  const isQuoteOrIndent = (line: string) => isIndentedCodeLine(line) || isBlockquoteLine(line);
   const isBlockBoundary = (line: string) =>
     IS_BLANK_LINE(line) || isOpeningFence(line) !== null || isQuoteOrIndent(line);
 
@@ -190,6 +252,7 @@ function activeHtmlCommentMarkers(body: string): string[] | null {
       idx++;
       continue;
     }
+    let resumedAfterComment = false;
     if (inHtmlComment) {
       const closeIdx = rawLine.indexOf('-->');
       if (closeIdx === -1) {
@@ -201,42 +264,56 @@ function activeHtmlCommentMarkers(body: string): string[] | null {
       currentComment = '';
       inHtmlComment = false;
       workLines[idx] = rawLine.slice(closeIdx + 3);
-      continue;
+      resumedAfterComment = true;
     }
-    const openFence = isOpeningFence(rawLine);
-    if (openFence) {
-      fenceChar = openFence.ch;
-      fenceLen = openFence.len;
-      idx++;
-      continue;
-    }
-    if (isQuoteOrIndent(rawLine) || IS_BLANK_LINE(rawLine)) {
+    const line = workLines[idx]!;
+    if (!resumedAfterComment) {
+      if (IS_BLANK_LINE(line)) {
+        inBlockquoteParagraph = false;
+        idx++;
+        continue;
+      }
+      const openFence = isOpeningFence(line);
+      if (openFence) {
+        inBlockquoteParagraph = false;
+        fenceChar = openFence.ch;
+        fenceLen = openFence.len;
+        idx++;
+        continue;
+      }
+      if (inBlockquoteParagraph) {
+        if (!isIndentedCodeLine(line) && isBlockquoteLine(line)) {
+          inBlockquoteParagraph = blockquoteStartsParagraph(line);
+        }
+        idx++;
+        continue;
+      }
+      if (isIndentedCodeLine(line)) {
+        idx++;
+        continue;
+      }
+      if (isBlockquoteLine(line)) {
+        inBlockquoteParagraph = blockquoteStartsParagraph(line);
+        idx++;
+        continue;
+      }
+    } else if (IS_BLANK_LINE(line)) {
+      // `-->` 之後的同行尾端在 CommonMark §4.6 屬原 HTML 區塊延續，不可當成縮排或引用丟棄（否則會漏抓重複或未完成標記）。
       idx++;
       continue;
     }
     let end = idx + 1;
     while (end < workLines.length && !isBlockBoundary(workLines[end]!)) end++;
     const para = workLines.slice(idx, end).join('\n');
+    const findClosingBackticks = createBacktickMatcher(para);
     let p = 0;
     while (p < para.length) {
       if (para[p] === '`') {
         let runEnd = p;
         while (runEnd < para.length && para[runEnd] === '`') runEnd++;
         const tickLen = runEnd - p;
-        let search = runEnd;
-        let closeStart = -1;
-        while (search < para.length) {
-          if (para[search] !== '`') { search++; continue; }
-          let closeEnd = search;
-          while (closeEnd < para.length && para[closeEnd] === '`') closeEnd++;
-          if (closeEnd - search === tickLen) { closeStart = search; break; }
-          search = closeEnd;
-        }
-        if (closeStart === -1) {
-          p = runEnd;
-        } else {
-          p = closeStart + tickLen;
-        }
+        const closeStart = findClosingBackticks(p, tickLen);
+        p = closeStart === -1 ? runEnd : closeStart + tickLen;
         continue;
       }
       if (para.startsWith('<!--', p)) {
@@ -403,25 +480,47 @@ export type CodeRabbitReviewSummary = {
 
 const CODERABBIT_FAILURE_RE =
   /<!--\s*This is an auto-generated comment:\s*(?:rate limited|skip review|review in progress) by coderabbit\.ai\s*-->|^ {0,3}#{1,3}\s*Review limit reached\b|Review skipped\b|Automatic review is disabled|review paused|incremental review skipped|(?:rate|review)\s+limit\s+(?:exceeded|reached)|(?:unable|could not|failed) to (?:complete|perform|generate) (?:the |this )?(?:code )?review/im;
-const CODERABBIT_BATCH_COMMENT_RE = /^<!--\s*coderabbit-review-publication\s+v1\b[^>]*\bbatch=(\d+)\/(\d+)\s*-->$/i;
-const CODERABBIT_BATCH_BODY_RE = /<!--\s*coderabbit-review-publication\s+v1\b[^>]*\bbatch=(\d+)\/(\d+)\s*-->/gi;
+const CODERABBIT_PUBLICATION_OPEN_RE = /^<!--\s*coderabbit-review-publication\b/i;
 const CODERABBIT_ACTIONABLE_RE = /\*\*Actionable comments posted:\s*(\d+)\*\*/gi;
 const CODERABBIT_OUTSIDE_DIFF_RE = /Outside diff range comments\s*\((\d+)\)/gi;
 const CODERABBIT_BETWEEN_RE = /\bbetween\s+([0-9a-f]{40})\s+and\s+([0-9a-f]{40})\b/gi;
 const CODERABBIT_COMMIT_LINE_RE = /(?:^|\n)[ \t]*(?:-\s*)?\*\*(?:Reviewed\s+)?Commit:?\*\*:?[ \t]*`?([0-9a-f]{40})`?(?=[ \t]*(?:\n|$))/gi;
 
+// 容許 batch=x/y 後附帶其他屬性（如 partial=true），且任何格式異常、缺漏 batch 或 partial=true 的 publication 標記皆 fail closed。
+function isCodeRabbitPublicationIncomplete(comment: string): boolean {
+  const match = /^<!--\s*coderabbit-review-publication\s+v1\b([^>]*?)-->$/i.exec(comment);
+  if (!match) return true;
+  const attrs = match[1]!;
+  const batchMatches = [...attrs.matchAll(/\bbatch=(\d+)\/(\d+)(?=\s|$)/gi)];
+  if (batchMatches.length !== 1) return true;
+  const cur = Number(batchMatches[0]![1]);
+  const total = Number(batchMatches[0]![2]);
+  if (!Number.isSafeInteger(cur) || !Number.isSafeInteger(total) || total < 1 || cur !== total) return true;
+  return /\bpartial=true\b/i.test(attrs);
+}
+
+// 以單次線性掃描取代含 [^>]* 的全域正規表示式，防止重複未閉合前綴造成二次方耗時。
+function hasIncompleteCodeRabbitPublication(text: string): boolean {
+  let pos = 0;
+  while ((pos = text.indexOf('<!--', pos)) !== -1) {
+    const closeIdx = text.indexOf('-->', pos + 4);
+    if (closeIdx === -1) {
+      return CODERABBIT_PUBLICATION_OPEN_RE.test(text.slice(pos));
+    }
+    const comment = text.slice(pos, closeIdx + 3);
+    if (CODERABBIT_PUBLICATION_OPEN_RE.test(comment) && isCodeRabbitPublicationIncomplete(comment)) {
+      return true;
+    }
+    pos = closeIdx + 3;
+  }
+  return false;
+}
+
 export function isCodeRabbitFailure(body: string): boolean {
   if (typeof body !== 'string') return false;
   const stripped = stripInvisible(body).replace(/\r\n/g, '\n');
   if (CODERABBIT_FAILURE_RE.test(stripped)) return true;
-  CODERABBIT_BATCH_BODY_RE.lastIndex = 0;
-  let m: RegExpExecArray | null;
-  while ((m = CODERABBIT_BATCH_BODY_RE.exec(stripped)) !== null) {
-    const cur = Number(m[1]);
-    const total = Number(m[2]);
-    if (total < 1 || cur !== total) return true;
-  }
-  return false;
+  return hasIncompleteCodeRabbitPublication(stripped);
 }
 
 export function parseCodeRabbitReview(body: string): CodeRabbitReviewSummary | null {
@@ -443,23 +542,24 @@ export function parseCodeRabbitReview(body: string): CodeRabbitReviewSummary | n
   if (actionableMatches.length !== 1) return null;
   if (NEGATION_BEFORE_MARKER_RE.test(stripInvisible(actionableMatches[0]!.prefix))) return null;
 
-  const activeText = activeLines.join('\n');
+  // 正向乾淨標記維持嚴格比對；負向計數與衝突 SHA 檢查先剝除隱形字元以防 \u200b 拆分繞過。
+  const activeNegativeText = stripInvisible(activeLines.join('\n'));
   let outsideDiffCount = 0;
   CODERABBIT_OUTSIDE_DIFF_RE.lastIndex = 0;
   let outMatch: RegExpExecArray | null;
-  while ((outMatch = CODERABBIT_OUTSIDE_DIFF_RE.exec(activeText)) !== null) {
+  while ((outMatch = CODERABBIT_OUTSIDE_DIFF_RE.exec(activeNegativeText)) !== null) {
     outsideDiffCount += Number(outMatch[1]);
   }
 
   const foundCommits = new Set<string>();
   CODERABBIT_BETWEEN_RE.lastIndex = 0;
   let bm: RegExpExecArray | null;
-  while ((bm = CODERABBIT_BETWEEN_RE.exec(activeText)) !== null) {
+  while ((bm = CODERABBIT_BETWEEN_RE.exec(activeNegativeText)) !== null) {
     foundCommits.add(bm[2]!.toLowerCase());
   }
   CODERABBIT_COMMIT_LINE_RE.lastIndex = 0;
   let cm: RegExpExecArray | null;
-  while ((cm = CODERABBIT_COMMIT_LINE_RE.exec(activeText)) !== null) {
+  while ((cm = CODERABBIT_COMMIT_LINE_RE.exec(activeNegativeText)) !== null) {
     foundCommits.add(cm[1]!.toLowerCase());
   }
   if (foundCommits.size > 1) return null;
@@ -467,11 +567,8 @@ export function parseCodeRabbitReview(body: string): CodeRabbitReviewSummary | n
 
   let batchIncomplete = false;
   for (const comment of activeComments) {
-    const batchMatch = CODERABBIT_BATCH_COMMENT_RE.exec(comment);
-    if (batchMatch) {
-      const cur = Number(batchMatch[1]);
-      const total = Number(batchMatch[2]);
-      if (total < 1 || cur !== total) batchIncomplete = true;
+    if (CODERABBIT_PUBLICATION_OPEN_RE.test(comment) && isCodeRabbitPublicationIncomplete(comment)) {
+      batchIncomplete = true;
     }
   }
 
@@ -523,6 +620,39 @@ export function isClaudeFailure(body: string): boolean {
   return CLAUDE_FAILURE_RE.test(stripInvisible(body).replace(/\r\n/g, '\n'));
 }
 
+const CLAUDE_BLOCKING_COUNT_RE = /[*_]{0,2}(?:blocking|critical)\s+(?:issue|bug|finding)s?[*_]{0,2}\s*:[*_]{0,2}\s*[*_]{0,2}[1-9]\d*/i;
+const CLAUDE_ACTIONABLE_COUNT_RE = /[*_]{0,2}(?:actionable|unresolved)\s+(?:findings?|issues?|comments?)[*_]{0,2}\s*:[*_]{0,2}\s*[*_]{0,2}[1-9]\d*/i;
+const CLAUDE_HEADING_BLOCKING_RE = /(?:^|\n)[ \t]*(?:#{1,3}\s*)?(?:❌|🔴)\s*(?:changes requested|blocking)/i;
+
+// 僅擷取已排除圍欄與註解之 GFM alert（CAUTION/WARNING/IMPORTANT）區塊內容，防止 alert 包裝的阻擋訊號被一般引用剝除吞掉。
+function extractGfmAlertText(normalized: string): string {
+  const unquoted = activeMarkdownLines(normalized, { stripQuotesAndIndent: false, stripInlineCode: true });
+  const out: string[] = [];
+  let inAlert = false;
+  for (const line of unquoted) {
+    if (isIndentedCodeLine(line) || !isBlockquoteLine(line)) {
+      if (IS_BLANK_LINE(line) || isOpeningFence(line) !== null) inAlert = false;
+      else if (inAlert) out.push(line);
+      continue;
+    }
+    const content = line.replace(/^[ \t]*>(?:[ \t]?)/, '');
+    if (/^\[!(?:CAUTION|WARNING|IMPORTANT)\][ \t]*$/i.test(content.trim())) {
+      inAlert = true;
+      continue;
+    }
+    if (inAlert) out.push(content);
+  }
+  return out.join('\n');
+}
+
+function hasClaudeBlockingText(text: string, nothingBlockingDeclared: boolean): boolean {
+  return text.includes('🔴')
+    || CLAUDE_BLOCKING_COUNT_RE.test(text)
+    || CLAUDE_ACTIONABLE_COUNT_RE.test(text)
+    || CLAUDE_HEADING_BLOCKING_RE.test(text)
+    || (/Findings marked 🟡 are optional suggestions/i.test(text) && !nothingBlockingDeclared);
+}
+
 export function parseClaudeReview(body: string): ClaudeReviewSummary | null {
   if (typeof body !== 'string') return null;
   const normalized = body.replace(/\r\n/g, '\n');
@@ -557,13 +687,13 @@ export function parseClaudeReview(body: string): ClaudeReviewSummary | null {
     statedCommit = parsedCommit;
   }
 
+  // 正向宣告 **Nothing blocking.** 維持嚴格比對；阻擋訊號先剝除隱形字元並額外涵蓋 GFM alert 區塊。
   const nothingBlockingDeclared = /(?:^|\n)[ \t]*\*\*Nothing blocking\.\*\*/i.test(activeText);
-  const hasAdditionalFindings = /\*\*Additional findings\*\*/i.test(activeText);
-  const hasBlockingSignal = activeText.includes('🔴')
-    || /(?:\*\*)?(?:blocking|critical)\s+(?:issue|bug|finding)s?(?:\*\*)?\s*:\s*[1-9]\d*/i.test(activeText)
-    || /(?:actionable|unresolved)\s+(?:findings|issues|comments)\s*:\s*[1-9]\d*/i.test(activeText)
-    || /(?:^|\n)[ \t]*(?:#{1,3}\s*)?(?:❌|🔴)\s*(?:changes requested|blocking)/i.test(activeText)
-    || (/Findings marked 🟡 are optional suggestions/i.test(activeText) && !nothingBlockingDeclared);
+  const activeNegativeText = stripInvisible(activeText);
+  const hasAdditionalFindings = /\*\*Additional findings\*\*/i.test(activeNegativeText);
+  const alertNegativeText = stripInvisible(extractGfmAlertText(normalized));
+  const hasBlockingSignal = hasClaudeBlockingText(activeNegativeText, nothingBlockingDeclared)
+    || (alertNegativeText.length > 0 && hasClaudeBlockingText(alertNegativeText, nothingBlockingDeclared));
 
   return {
     format,
@@ -578,9 +708,9 @@ export function isClaudeReview(body: string): boolean {
   if (typeof body !== 'string') return false;
   if (parseClaudeReview(body) !== null) return true;
   const stripped = stripInvisible(body).replace(/\r\n/g, '\n');
-  const lowered = stripped.toLowerCase();
-  return lowered.includes('<!-- bhfs:')
-    || lowered.includes('<!-- bhrv:')
+  // 與 CLAUDE_BHFS_RE/CLAUDE_BHRV_RE 一致允許 `<!--` 後接任意空白（含零空白、Tab、換行），避免無效收據保留舊乾淨審查。
+  return /<!--\s*bhfs:/i.test(stripped)
+    || /<!--\s*bhrv:/i.test(stripped)
     || /^ {0,3}#{2,3} claude code review(?:\n|$)/i.test(stripped.replace(/^(?:[ \t]*\n)+/, ''));
 }
 
@@ -629,11 +759,12 @@ export function parseCopilotReview(body: string): CopilotReviewSummary | null {
   if (v2Markers.length === 1) {
     const hasApprovalRecommended = activeLines.some((l) => /^###\s*🟢\s*Approval recommended\s*$/.test(l.trim()));
     const hasNoOpenIssues = activeLines.some((l) => /^\*\*No open issues\*\*(?:\s*🎉)?\s*$/.test(l.trim()));
-    const hasChangesRecommended = activeLines.some((l) => /^###\s*(?:🟡|🔴)\s*Changes recommended/i.test(l.trim()));
+    const hasChangesRecommended = activeLines.some((l) => /^###\s*(?:🟡|🔴)\s*Changes recommended/i.test(stripInvisible(l).trim()));
+    const activeNegativeText = stripInvisible(activeText);
     let openIssueCount = 0;
     COPILOT_V2_OPEN_ISSUES_RE.lastIndex = 0;
     let om: RegExpExecArray | null;
-    while ((om = COPILOT_V2_OPEN_ISSUES_RE.exec(activeText)) !== null) {
+    while ((om = COPILOT_V2_OPEN_ISSUES_RE.exec(activeNegativeText)) !== null) {
       openIssueCount += Number(om[1]);
     }
     const cleanSignal = hasApprovalRecommended && hasNoOpenIssues && !hasChangesRecommended && openIssueCount === 0;

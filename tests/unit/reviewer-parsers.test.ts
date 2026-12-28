@@ -22,6 +22,7 @@ import {
   parseCodeRabbitReview,
   parseCopilotReview,
   parsePolicy,
+  reviewedCommit,
 } from '../../src/index.ts';
 import { collectMergedHistory, collectSnapshot, type Runner } from '../../src/github.ts';
 import { UNKNOWN_COMMIT_SHA } from '../../src/model.ts';
@@ -771,5 +772,246 @@ describe('live adapter & auditHistory integration for CodeRabbit, Claude, Copilo
       const editedLive = collectMergedHistory(makeLiveRunner(true), 'example/project', { limit: 1, policy: p });
       expect(auditHistory(editedLive, p).pullRequests[0]?.findings).toEqual([{ code: 'unreviewedHead' }]);
     }
+  });
+});
+
+describe('parser security regression tests (PR #27 review fixes)', () => {
+  test('Claude blocking/actionable counts match emphasis around colons, counts, and newlines without false-blocking zero', () => {
+    const p = botPolicy('claude', 'claude[bot]');
+    const blockingLabels = [
+      '**Blocking issues:** 1',
+      '**Blocking issues**: 1',
+      'Blocking issues: **1**',
+      '**Blocking issues:** **1**',
+      '**Blocking issues:**\n1',
+      '**Blocking issues:**\n**1**',
+      '**Blocking issues: 1**',
+      '*Blocking issues:* 1',
+      '**Critical bug:** 2',
+      '**Actionable findings:** 1',
+      '**Unresolved issues**: 2',
+      'Actionable comments: **1**',
+      '**Unresolved finding:**\n1',
+      'Blocking\u200b issues: 1',
+    ];
+    for (const label of blockingLabels) {
+      const body = `## Claude Code Review\n\n${label}`;
+      expect(parseClaudeReview(body)?.hasBlockingSignal).toBe(true);
+      const s = snapshot();
+      s.reviews = [{
+        login: 'claude[bot]',
+        state: 'COMMENTED',
+        commit: HEAD,
+        body,
+        at: AT_CLEAN,
+        inlineCommentCount: 0,
+      }];
+      expect(evaluate(s, p).ready).toBe(false);
+    }
+
+    // 明確為 0 的計數不可誤判為阻擋訊號
+    for (const cleanLabel of ['**Blocking issues:** 0', '**Actionable findings:** 0', '**Unresolved issues**: **0**']) {
+      const body = `## Claude Code Review\n\n${cleanLabel}`;
+      expect(parseClaudeReview(body)?.hasBlockingSignal).toBe(false);
+      const s = snapshot();
+      s.reviews = [{
+        login: 'claude[bot]',
+        state: 'COMMENTED',
+        commit: HEAD,
+        body,
+        at: AT_CLEAN,
+        inlineCommentCount: 0,
+      }];
+      expect(evaluate(s, p).ready).toBe(true);
+    }
+
+    // **Additional findings** 夾帶 \u200b 時仍須識別為額外問題
+    const invisibleAdditional = claudeNothingBlockingBody(true)
+      .replace('**Nothing blocking.** The comments below are optional suggestions. There is no need to push a fix for them before merging.\n\n', '')
+      .replace('**Additional findings**', '**Additional\u200b findings**');
+    expect(parseClaudeReview(invisibleAdditional)?.hasAdditionalFindings).toBe(true);
+    const sAdd = snapshot();
+    sAdd.reviews = [{
+      login: 'claude[bot]',
+      state: 'COMMENTED',
+      commit: HEAD,
+      body: invisibleAdditional,
+      at: AT_CLEAN,
+      inlineCommentCount: 0,
+    }];
+    expect(evaluate(sAdd, p).ready).toBe(false);
+  });
+
+  test('isClaudeReview recognizes zero-space, tab, multi-space, and newline bhfs/bhrv receipts to invalidate stale clean reviews', () => {
+    const p = botPolicy('claude', 'claude[bot]');
+    const receiptVariants = [
+      `<!--bhfs:${'1'.repeat(48)} -->\n<!--bhrv:${'2'.repeat(16)} -->`,
+      `<!--\tbhfs:${'1'.repeat(48)} -->\n<!--\tbhrv:${'2'.repeat(16)} -->`,
+      `<!--   bhfs:${'1'.repeat(48)} -->`,
+      `<!--\nbhfs:${'1'.repeat(48)} -->`,
+      `<!--\nbhrv:${'2'.repeat(16)} -->`,
+      `<!--bhrv:${'2'.repeat(16)} -->`,
+      `<!-- BHFS:${'1'.repeat(48)} -->`,
+    ];
+    for (const invalidBody of receiptVariants) {
+      expect(parseClaudeReview(invalidBody)).toBeNull();
+      expect(isClaudeReview(invalidBody)).toBe(true);
+      const s = snapshot();
+      s.reviews = [
+        {
+          login: 'claude[bot]',
+          state: 'COMMENTED',
+          commit: HEAD,
+          body: claudeCleanLgtmBody(),
+          at: AT_CLEAN,
+          inlineCommentCount: 0,
+        },
+        {
+          login: 'claude[bot]',
+          state: 'COMMENTED',
+          commit: HEAD,
+          body: invalidBody,
+          at: AT_LATER,
+          inlineCommentCount: 0,
+        },
+      ];
+      expect(evaluate(s, p)).toEqual({ ready: false, reasons: [{ code: 'reviewMissing' }], reviewers: [] });
+    }
+  });
+
+  test('lazy blockquote continuations are excluded across CodeRabbit, Copilot v1/v2, Claude app-markers, HTML comments, and Codex', () => {
+    // 1. CodeRabbit
+    const crLazy = '> A previous review said:\n**Actionable comments posted: 0**';
+    expect(parseCodeRabbitReview(crLazy)).toBeNull();
+    const crSnap = snapshot();
+    crSnap.reviews = [{ login: 'coderabbitai[bot]', state: 'COMMENTED', commit: HEAD, body: crLazy, at: AT_CLEAN, inlineCommentCount: 0 }];
+    expect(evaluate(crSnap, botPolicy('coderabbit', 'coderabbitai[bot]')).ready).toBe(false);
+
+    // 跨過縮排續行後仍屬於同一引用段落
+    const crLazyIndented = '> A previous review said:\n    still quoted\n**Actionable comments posted: 0**';
+    expect(parseCodeRabbitReview(crLazyIndented)).toBeNull();
+
+    // 2. Copilot v2 (正文與 HTML comment 標記)
+    const cpV2LazyNoOpen = [
+      '<!-- ccr-overview-v2 -->',
+      '### 🟢 Approval recommended',
+      '> Quoted:',
+      '**No open issues**',
+    ].join('\n');
+    expect(parseCopilotReview(cpV2LazyNoOpen)?.cleanSignal).toBe(false);
+
+    const cpV2LazyMarker = [
+      '> Quoted:',
+      'prefix <!-- ccr-overview-v2 -->',
+      '',
+      '### 🟢 Approval recommended',
+      '**No open issues**',
+    ].join('\n');
+    expect(parseCopilotReview(cpV2LazyMarker)).toBeNull();
+
+    // 3. Copilot v1
+    const cpV1Lazy = [
+      '## Pull request overview',
+      '',
+      '> Previous:',
+      'Copilot reviewed 3 out of 3 changed files in this pull request and generated no comments.',
+    ].join('\n');
+    expect(parseCopilotReview(cpV1Lazy)).toBeNull();
+
+    // 4. Claude app-markers (LGTM 與 HTML comment 收據)
+    const claudeLazyLgtm = [
+      '> Quoted:',
+      'LGTM',
+      '',
+      `<!-- bhfs:${'1'.repeat(48)} -->`,
+      `<!-- bhrv:${'2'.repeat(16)} -->`,
+    ].join('\n');
+    expect(parseClaudeReview(claudeLazyLgtm)).toBeNull();
+
+    const claudeLazyMarkers = [
+      '> Quoted:',
+      `prefix <!-- bhfs:${'1'.repeat(48)} -->`,
+      `prefix <!-- bhrv:${'2'.repeat(16)} -->`,
+      '',
+      'LGTM',
+    ].join('\n');
+    expect(parseClaudeReview(claudeLazyMarkers)).toBeNull();
+
+    // 5. Codex reviewedCommit
+    expect(reviewedCommit(`> Quoted:\n**Reviewed commit:** \`${HEAD}\``)).toBeNull();
+
+    // 正向對照：空白行或空引用列 `>` 之後的合法乾淨摘要仍須通過
+    expect(parseCodeRabbitReview('> Prior note.\n\n**Actionable comments posted: 0**')?.actionableCount).toBe(0);
+    expect(parseCodeRabbitReview('> Prior note.\n>\n**Actionable comments posted: 0**')?.actionableCount).toBe(0);
+    expect(reviewedCommit(`> Prior note.\n\n**Reviewed commit:** \`${HEAD}\``)).toBe(HEAD);
+    expect(parseCodeRabbitReview('    indented code\n**Actionable comments posted: 0**')?.actionableCount).toBe(0);
+    expect(reviewedCommit(`    > not a blockquote\n**Reviewed commit:** \`${HEAD}\``)).toBe(HEAD);
+  });
+
+  test('activeHtmlCommentMarkers keeps trailing markers after --> on blank-line closed HTML comments', () => {
+    for (const sep of ['    ', '\t', '> ']) {
+      // Copilot v2：不得藉 `-->    <!-- ccr-overview-v2 -->` 吞掉第二個衝突標記
+      const dupCopilot = `${copilotV2CleanBody()}\n<!-- outer\n\n-->${sep}<!-- ccr-overview-v2 -->`;
+      expect(parseCopilotReview(dupCopilot)).toBeNull();
+
+      // Claude：不得藉 `-->    <!-- bhfs:... -->` 吞掉第二個重複收據
+      const dupClaude = `${claudeCleanLgtmBody()}\n<!-- outer\n\n-->${sep}<!-- bhfs:${'f'.repeat(48)} -->`;
+      expect(parseClaudeReview(dupClaude)).toBeNull();
+
+      // CodeRabbit：尾隨在 `-->` 後的未完成 batch 標記仍須進入 activeComments 被攔下
+      const dupCrBatch = `${coderabbitCleanBody()}\n<!-- outer\n\n-->${sep}<!-- coderabbit-review-publication v1 publication=1 attempt=1 batch=1/2 -->`;
+      expect(parseCodeRabbitReview(dupCrBatch)?.batchIncomplete).toBe(true);
+    }
+  });
+
+  test('CodeRabbit publication trailing attributes, invisible negative checks, GFM alerts, and linear-time scanning', () => {
+    // 尾隨屬性：partial=true 或 batch=1/2 必須阻擋，batch=1/1 partial=false 仍可通過
+    const partialBatch = `${coderabbitCleanBody()}\n<!-- coderabbit-review-publication v1 publication=1 attempt=1 batch=1/2 partial=true -->`;
+    expect(isCodeRabbitFailure(partialBatch)).toBe(true);
+    expect(parseCodeRabbitReview(partialBatch)?.batchIncomplete).toBe(true);
+
+    const partialOneOfOne = `${coderabbitCleanBody()}\n<!-- coderabbit-review-publication v1 publication=1 attempt=1 batch=1/1 partial=true -->`;
+    expect(isCodeRabbitFailure(partialOneOfOne)).toBe(true);
+    expect(parseCodeRabbitReview(partialOneOfOne)?.batchIncomplete).toBe(true);
+
+    const malformedPub = `${coderabbitCleanBody()}\n<!-- coderabbit-review-publication v1 publication=1 -->`;
+    expect(isCodeRabbitFailure(malformedPub)).toBe(true);
+    expect(parseCodeRabbitReview(malformedPub)?.batchIncomplete).toBe(true);
+
+    const completeExtraAttr = `${coderabbitCleanBody()}\n<!-- coderabbit-review-publication v1 publication=1 attempt=1 batch=1/1 partial=false -->`;
+    expect(isCodeRabbitFailure(completeExtraAttr)).toBe(false);
+    expect(parseCodeRabbitReview(completeExtraAttr)?.batchIncomplete).toBe(false);
+
+    // CodeRabbit 負向／SHA 衝突檢查須忽略隱形字元
+    const invisibleOutside = `${coderabbitCleanBody()}\nOutside diff range comments\u200b (2)`;
+    expect(parseCodeRabbitReview(invisibleOutside)?.outsideDiffCount).toBe(2);
+    const invisibleBetween = coderabbitCleanBody().replace(`between ${BASE} and ${HEAD}`, `between ${BASE} and\u200b ${OTHER_HEAD}`);
+    expect(parseCodeRabbitReview(invisibleBetween)?.statedCommit).toBe(OTHER_HEAD);
+
+    // Copilot 負向計數須忽略隱形字元
+    const invisibleCopilot = `${copilotV2CleanBody()}\n<strong>2\u200b open issues</strong>`;
+    expect(parseCopilotReview(invisibleCopilot)?.openIssueCount).toBe(2);
+    expect(parseCopilotReview(invisibleCopilot)?.cleanSignal).toBe(false);
+
+    // Claude GFM alert 引用區塊中的阻擋訊號不可被一般引用剝除吞掉；程式碼圍欄與一般引用不誤報
+    const cautionAlert = '## Claude Code Review\n\nSummary.\n\n> [!CAUTION]\n> 🔴 Critical security bug found.';
+    expect(parseClaudeReview(cautionAlert)?.hasBlockingSignal).toBe(true);
+    const warningAlert = '## Claude Code Review\n\nSummary.\n\n> [!WARNING]\n> **Blocking issues:** 1';
+    expect(parseClaudeReview(warningAlert)?.hasBlockingSignal).toBe(true);
+    const fencedAlert = '## Claude Code Review\n\nSummary.\n\n```md\n> [!CAUTION]\n> 🔴 example\n```';
+    expect(parseClaudeReview(fencedAlert)?.hasBlockingSignal).toBe(false);
+    const plainQuoteRed = '## Claude Code Review\n\nSummary.\n\n> Earlier review noted 🔴 already fixed.';
+    expect(parseClaudeReview(plainQuoteRed)?.hasBlockingSignal).toBe(false);
+
+    // 線性時間防護（114 KB 重複前綴與 81 KB 不同長度反引號序列）
+    const repeatedPrefix = '<!-- coderabbit-review-publication v1 '.repeat(3000);
+    const t0 = performance.now();
+    expect(isCodeRabbitFailure(repeatedPrefix)).toBe(true);
+    expect(performance.now() - t0).toBeLessThan(100);
+
+    const distinctTicks = Array.from({ length: 400 }, (_, i) => '`'.repeat(i + 1)).join(' ');
+    const t1 = performance.now();
+    expect(parseCodeRabbitReview(`${distinctTicks}\n\n**Actionable comments posted: 0**`)?.actionableCount).toBe(0);
+    expect(performance.now() - t1).toBeLessThan(100);
   });
 });

@@ -129,6 +129,17 @@ For multi-model review orchestration, `review-post`, explicit `threads --resolve
 | 2. Session Continuity | [`sunpochin/antigravity-session-radar`](https://github.com/sunpochin/antigravity-session-radar) | Sub-second session discovery, safety-gated parallel resume, and `O(1)` auto-archiving |
 | 3. Delivery Enforcement | [`sunpochin/reviewlatch`](https://github.com/sunpochin/reviewlatch) | Fail-closed GitHub PR gate, read-only `audit-history`, merge-head lock, and cross-vendor review loop SSOT (this repo) |
 
+## Cross-Repo Offline Benchmark Summary
+
+Hosted in [`sunpochin/agent-verification-skills/benchmarks`](https://github.com/sunpochin/agent-verification-skills/tree/main/benchmarks), two separate offline, deterministic Python stdlib suites verify pure-Python replicas of the **3 self-built suite repositories** (`Agent Verification Skills` × `Antigravity Session Radar` × `ReviewLatch`), keeping third-party [Compaction Guard](https://github.com/Riho-He/antigravity-compaction-guard) strictly distinct as **optional external interop**:
+
+| Suite | Scope | Baseline | **Hardened 3-Layer Stack** | AST Mutation Kill Score |
+| --- | --- | --- | --- | --- |
+| [`synthetic-harness`](https://github.com/sunpochin/agent-verification-skills/tree/main/benchmarks/synthetic-harness) | 36 single-pass cases (`23` landmines + `13` benign controls) | `2/23 (8.7%)` caught, `4/13 (30.8%)` FP, `13.8%` F1, `0.0356 ms` median | **`23/23 (100.0%)` caught, `0/13 (0.0%)` FP, `100.0%` F1, `0.4995 ms` median** | — |
+| [`lifecycle-mutation-arena`](https://github.com/sunpochin/agent-verification-skills/tree/main/benchmarks/lifecycle-mutation-arena) | 50 multi-turn traces (`34` chaos + `16` paired controls) & 195 AST mutants | `0/34 (0.0%)` caught, `3/16 (18.75%)` FP, `2/16 (12.5%)` behavioral mismatches | **`34/34 (100.0%)` caught, `0/16 (0.0%)` FP, `0/16` mismatches, `0` replay drift** | **`195/195 (100.0%)`** (`chaos_only=90`, `both=62`, `control_only=43`; `killed_by_chaos=152`, `killed_by_control=105`) |
+
+AST attribution across layers: Layer 1 AVS `25/25`, optional external interop (Compaction Guard) `34/34`, Layer 2 Session Radar `43/43`, Layer 3 ReviewLatch `93/93`. These numbers measure deterministic local Python replicas only — not live LLM inference, token cost, real GitHub merges, or IDE hook execution.
+
 ## Contributing & Status
 
 Want to add a **CodeRabbit / Gemini / Claude / Copilot** summary parser, another community CLI locale (beyond `en`, `zh`, `id`, `ja`, `ko`, `es`), or try breaking the pure decision core in the **Adversarial Bypass Challenge**? Read [CONTRIBUTING.md](CONTRIBUTING.md) — tests run in under 1 second with zero tokens or dependencies.

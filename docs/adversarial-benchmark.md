@@ -23,6 +23,12 @@ All test cases in `tests/unit/adversarial-benchmark.test.ts` use **fictitious id
    - Patched **14 files** strictly following separation of pure decisions, GitHub reads, and explicit writes, keeping `en` / `zh` / `id` trilingual parity and zero new dependencies.
    - Executed three independent clean-context PR review rounds (`agy-pr-review-loop` + external bot review) on PR #5, fixing 15 additional verified review findings (localized `action.yml` validation diagnostics, `gh api` `stdout` 422 structured JSON fallback parsing, same-second classic status ordering & mixed-id handling, case-insensitive `[BOT]` login suffix, ASCII-strict check/status uppercasing, mandatory timestamp verification on all Codex summaries, HTML-comment mention check, fence-first CommonMark code-span & HTML-comment scanning, paired CRLF normalization & active-paragraph soft-newline wrap, completion-scoped negation matching, and `https://github.com` default-port URL validation) and adding 20 Round 3/4 regression tests (**326 total benchmark cases**).
    - Full regression result: **326/326** adversarial & benign control cases pass (**100.0% recall, 0% false positives**); full suite `bun run test`: **404 pass, 0 fail** (78 baseline + 326 benchmark).
+5. **Wave 5 — AI Review Gate Adversarial Bypass Challenge (#11, 48 Cases)**:
+   - Added **48 synthetic cases** (`[R5-01]`..`[R5-48]`, 42 adversarial bypass probes + 6 benign controls, raising `tests/unit/adversarial-benchmark.test.ts` to **374 total cases**) targeting the new multi-bot parsers (`CodeRabbit`, `Claude Code Review`, `GitHub Copilot`, `Gemini`, `Codex`), handoff receipts, `/gemini` slash-command smuggling, `auditHistory`, and `parsePolicy` boundaries.
+   - Closed four newly uncovered pure-core bypasses during Round 5 hardening:
+     - `src/gate.ts`: `reviewedCommit()` now rejects bidi control characters and strips invisible characters prior to `NEGATION_BEFORE_MARKER_RE`.
+     - `src/review-loop.ts`: `activeReceiptLines()` now scans left-to-right across paragraphs so same-line `<!-- ok --> <!-- unclosed`, mid-line `prose <!--`, and chained `<!-- a\n--> <!-- b` comments cannot smuggle fake `agy-review-state:v1` receipts; `deriveReviewLoopState()` enforces strict equal-timestamp tie-breaking (`stop_loss > needs_owner_decision > fix_and_continue > clean`) and blocks rogue `clean` receipts after `stop_loss` or `completedRounds > maxRounds`; `assertNoGeminiCommand()` + `CONFUSABLE_MAP` block bare-CR newlines, blockquote/list prefixes (`> /gemini`, `- /gemini`), dotless-i (`\u0131`), and Greek gamma (`\u03b3`).
+   - Result: **374/374** benchmark cases pass (**100.0% recall, 0% false positives**); full suite `bun run test`: **499 pass, 0 fail**.
 
 > Workflow orchestration note: Total compute footprint across 9 `pro` workflow agents was ~10.34M tokens (803k input, 561k output, 8.98M cache read) in 23m47s.
 
@@ -114,10 +120,11 @@ Key observations from the dry-run matrix (non-benign catch rate excluding `bun -
 
 ## 6. Verification & Scope Limits
 
-Executed inside the isolated worktree after Round 4 hardening:
+Executed inside the isolated worktree after Round 5 hardening:
 
-- `bun run test` → `404 pass, 0 fail` across 8 files (78 baseline + 326 benchmark)
+- `bun run test` → `499 pass, 0 fail` across 12 files (including `374` cases in `tests/unit/adversarial-benchmark.test.ts` and `12` golden/adapter tests in `tests/unit/reviewer-parsers.test.ts`)
+- `bun run build` & `bun run smoke:node` → exit `0`
 - `bun run demo` → exit `0`
-- `bun build src/cli.ts --target=bun --outfile=/tmp/reviewlatch-cli.js` → exit `0` (`97.85 KB`, 11 modules)
+- `bun build src/cli.ts --target=bun --outfile=/tmp/reviewlatch-cli.js` → exit `0`
 
 Remaining limits are unchanged from `docs/security.md`: ReviewLatch cannot close server-side TOCTOU windows after the final GitHub read, and GitHub branch protection / rulesets remain the authoritative server-side enforcement layer.

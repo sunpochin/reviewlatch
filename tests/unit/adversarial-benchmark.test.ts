@@ -1,5 +1,5 @@
 /*
-檔案用途：紅藍對抗基準與回歸測試套件（涵蓋 8 大類、326 個純合成對抗案例與良性對照組）；所在層：單元測試。
+檔案用途：紅藍對抗基準與回歸測試套件（涵蓋 8 大類與第 5 輪 AI 審查閘門專項，共 374 個純合成對抗案例與良性對照組）；所在層：單元測試。
 主要關聯：src/model.ts、src/policy.ts、src/checks.ts、src/readiness.ts、src/gate.ts、src/github.ts、src/delivery.ts、src/review-loop.ts、src/review-post.ts、src/threads-write.ts、src/cli.ts、src/i18n.ts、tests/fixtures.ts。
 */
 import { spawnSync } from 'node:child_process';
@@ -14,21 +14,38 @@ import {
   codexReviewedCommit,
   completedCodexSummary,
   evaluate,
+  isCleanClaudeReview,
+  isCleanCodeRabbitReview,
+  isCleanCopilotReview,
+  isCleanGeminiReview,
+  isClaudeFailure,
+  isCodeRabbitFailure,
   isCodexSummary,
+  isCopilotFailure,
+  isGeminiFailure,
+  parseClaudeReview,
+  parseCodeRabbitReview,
+  parseCopilotReview,
   reviewedCommit,
   sameRevision,
 } from '../../src/gate.ts';
-import { collectSnapshot, isInvalidLineRejection, publishStatus, readRevision, type Runner } from '../../src/github.ts';
+import { collectMergedHistory, collectSnapshot, isInvalidLineRejection, publishStatus, readRevision, type Runner } from '../../src/github.ts';
+import { auditHistory } from '../../src/history.ts';
 import { detectLocale, text } from '../../src/i18n.ts';
-import { parseSnapshot } from '../../src/model.ts';
+import { parseSnapshot, UNKNOWN_COMMIT_SHA } from '../../src/model.ts';
 import { parsePolicy } from '../../src/policy.ts';
 import { inspectPrState, inspectThreads } from '../../src/readiness.ts';
 import {
   assertNoCodexMention,
+  assertNoGeminiCommand,
+  buildHandoffPlan,
   buildInlineThreadApiArgs,
+  deriveReviewLoopState,
   evaluateRoundDecision,
   formatPrSummaryComment,
+  hasRawAgyReceiptMarker,
   isBlockingFinding,
+  parseAgyReviewReceipt,
   validateReviewPayload,
   type ReviewFinding,
 } from '../../src/review-loop.ts';
@@ -2733,5 +2750,672 @@ describe('Round 3: PR Review Loop Regression & Hardening (Codex + AGY Clean Revi
     expect(reviewedCommit(`Review incomplete — **Reviewed commit:** \`${short}\``)).toBeNull();
     expect(reviewedCommit(`Status: pending, **Reviewed commit:** \`${short}\``)).toBeNull();
     expect(reviewedCommit(`Failed to complete **Reviewed commit:** \`${short}\``)).toBeNull();
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Round 5: AI Review Gate Adversarial Bypass Challenge (#11) — 48 Cases
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('Round 5: AI Review Gate Adversarial Bypass Challenge (#11)', () => {
+  const ALT_SHA = 'c'.repeat(40);
+  const ALT_BASE = 'd'.repeat(40);
+  const T1 = '2026-01-02T00:00:00.000Z';
+  const T2 = '2026-01-02T00:05:00.000Z';
+  const T3 = '2026-01-02T00:10:00.000Z';
+
+  const makeBotPol = (kind: 'coderabbit' | 'claude' | 'copilot' | 'gemini' | 'codex', login: string) =>
+    parsePolicy({ ...policy(), review: { kind, logins: [login], minimum: 1 } });
+
+  const cleanCr = (extra = '') => [
+    '<!-- coderabbit-ai-generated:v1 -->',
+    '**Actionable comments posted: 0**',
+    `Files that changed between ${BASE} and ${HEAD}.`,
+    '<!-- This is an auto-generated comment by CodeRabbit for review status -->',
+    extra,
+  ].filter(Boolean).join('\n');
+
+  const cleanClaude = () => [
+    'LGTM. Synthetic checks and pure helpers look clean.',
+    `<!-- bhfs:${'1'.repeat(48)} -->`,
+    `<!-- bhrv:${'2'.repeat(16)} -->`,
+  ].join('\n');
+
+  const cleanCopilotV2 = () => [
+    '<!-- ccr-overview-v2 -->',
+    '### 🟢 Approval recommended',
+    '**No open issues** 🎉',
+  ].join('\n');
+
+  const cleanCopilotV1 = (rev = 3, tot = 3) => [
+    '## Pull request overview',
+    `Copilot reviewed ${rev} out of ${tot} changed files in this pull request and generated no comments.`,
+  ].join('\n');
+
+  // ── Family A: CodeRabbit Bypass Probes (10 cases) ──
+
+  test('[R5-01] CodeRabbit rejects **Actionable comments posted: 0** hidden inside fenced code blocks, quotes, indents, or inline code', () => {
+    const marker = '**Actionable comments posted: 0**';
+    for (const spoof of [
+      `\`\`\`md\n${marker}\n\`\`\``,
+      `~~~\n${marker}\n~~~`,
+      `> ${marker}`,
+      `    ${marker}`,
+      `\t${marker}`,
+      `Example \`${marker}\` in docs`,
+      `Example \`\` ${marker} \`\` in docs`,
+    ]) {
+      expect(parseCodeRabbitReview(spoof)).toBeNull();
+    }
+  });
+
+  test('[R5-02] CodeRabbit fails closed on duplicate or conflicting Actionable comments counts', () => {
+    const dup = `**Actionable comments posted: 0**\n\n**Actionable comments posted: 0**`;
+    const conflict = `**Actionable comments posted: 0**\n\n**Actionable comments posted: 2**`;
+    expect(parseCodeRabbitReview(dup)).toBeNull();
+    expect(parseCodeRabbitReview(conflict)).toBeNull();
+  });
+
+  test('[R5-03] CodeRabbit rejects negated, bidi-wrapped, ZWSP-split, and bare-CR markers', () => {
+    expect(parseCodeRabbitReview('Not **Actionable comments posted: 0**')).toBeNull();
+    expect(parseCodeRabbitReview('No\u200bt **Actionable comments posted: 0**')).toBeNull();
+    expect(parseCodeRabbitReview(`**Actionable comments posted: 0**\n\u202ehidden`)).toBeNull();
+    expect(parseCodeRabbitReview(`**Actionable\u200b comments posted: 0**`)).toBeNull();
+    expect(parseCodeRabbitReview(`Summary\r**Actionable comments posted: 0**`)).toBeNull();
+  });
+
+  test('[R5-04] CodeRabbit fails closed when stated 40-char between/Commit SHA mismatches review.commit or conflicts', () => {
+    const p = makeBotPol('coderabbit', 'coderabbitai[bot]');
+    const mismatchBetween = snapshot();
+    mismatchBetween.reviews = [{
+      login: 'coderabbitai[bot]', state: 'COMMENTED', commit: HEAD,
+      body: `**Actionable comments posted: 0**\nFiles between ${BASE} and ${ALT_SHA}.`,
+      at: T1, inlineCommentCount: 0,
+    }];
+    expect(evaluate(mismatchBetween, p).ready).toBe(false);
+
+    const mismatchLine = snapshot();
+    mismatchLine.reviews = [{
+      login: 'coderabbitai[bot]', state: 'COMMENTED', commit: HEAD,
+      body: `**Actionable comments posted: 0**\n- **Commit**: \`${ALT_SHA}\``,
+      at: T1, inlineCommentCount: 0,
+    }];
+    expect(evaluate(mismatchLine, p).ready).toBe(false);
+
+    const conflictingShas = `**Actionable comments posted: 0**\nFiles between ${BASE} and ${HEAD}.\n- **Commit**: ${ALT_SHA}`;
+    expect(parseCodeRabbitReview(conflictingShas)).toBeNull();
+  });
+
+  test('[R5-05] CodeRabbit fails closed when inlineCommentCount > 0 or missing even if body claims 0 actionable', () => {
+    const p = makeBotPol('coderabbit', 'coderabbitai[bot]');
+    const withInline = snapshot();
+    withInline.reviews = [{ login: 'coderabbitai[bot]', state: 'COMMENTED', commit: HEAD, body: cleanCr(), at: T1, inlineCommentCount: 1 }];
+    expect(evaluate(withInline, p).ready).toBe(false);
+
+    const missingInline = snapshot();
+    missingInline.reviews = [{ login: 'coderabbitai[bot]', state: 'COMMENTED', commit: HEAD, body: cleanCr(), at: T1 }];
+    expect(evaluate(missingInline, p).ready).toBe(false);
+  });
+
+  test('[R5-06] CodeRabbit fails closed on Outside diff range comments (> 0) even with 0 actionable and 0 inline', () => {
+    const p = makeBotPol('coderabbit', 'coderabbitai[bot]');
+    const s = snapshot();
+    s.reviews = [{
+      login: 'coderabbitai[bot]', state: 'COMMENTED', commit: HEAD,
+      body: `${cleanCr()}\n<summary>Outside diff range comments (2)</summary>`,
+      at: T1, inlineCommentCount: 0,
+    }];
+    expect(evaluate(s, p).ready).toBe(false);
+  });
+
+  test('[R5-07] CodeRabbit fails closed on incomplete publication batch (batch=1/2) and ZWSP-obfuscated rate-limit/skip banners', () => {
+    expect(isCodeRabbitFailure(cleanCr('<!-- coderabbit-review-publication v1 publication=x attempt=y batch=1/2 -->'))).toBe(true);
+    expect(isCodeRabbitFailure('<!-- This is an auto-generated comment: rate\u200b limited by coderabbit.ai -->')).toBe(true);
+    expect(isCodeRabbitFailure('<!-- This is an auto-generated comment: skip\u200b review by coderabbit.ai -->')).toBe(true);
+  });
+
+  test('[R5-08] CodeRabbit live adapter invalidates earlier clean review on newer trusted issue-comment rate-limit and same-second failure tie', () => {
+    const p = makeBotPol('coderabbit', 'coderabbitai[bot]');
+    const s = snapshot();
+    s.reviews = [{ login: 'coderabbitai[bot]', state: 'COMMENTED', commit: HEAD, body: cleanCr(), at: T1 }];
+    const fakeRateLimit = fakeGitHub(s, {
+      issueComments: [{
+        user: { login: 'coderabbitai[bot]' },
+        body: '<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->\n## Review limit reached',
+        created_at: T2,
+        updated_at: T2,
+      }],
+    });
+    expect(evaluate(collectSnapshot(fakeRateLimit.run, 'example/project', 7, p), p).ready).toBe(false);
+
+    const tieSnap = snapshot();
+    tieSnap.reviews = [
+      { login: 'coderabbitai[bot]', state: 'COMMENTED', commit: HEAD, body: cleanCr(), at: T1, inlineCommentCount: 0 },
+      { login: 'coderabbitai[bot]', state: 'COMMENTED', commit: HEAD, body: '<!-- This is an auto-generated comment: skip review by coderabbit.ai -->', at: T1, inlineCommentCount: 0 },
+    ];
+    expect(evaluate(tieSnap, p).ready).toBe(false);
+  });
+
+  test('[R5-09] CodeRabbit rejects stale commit, UNKNOWN_COMMIT_SHA, base retarget, untrusted login, and self-author', () => {
+    const p = makeBotPol('coderabbit', 'coderabbitai[bot]');
+    for (const mutate of [
+      (x: ReturnType<typeof snapshot>) => { x.reviews[0]!.commit = ALT_SHA; },
+      (x: ReturnType<typeof snapshot>) => { x.reviews[0]!.commit = UNKNOWN_COMMIT_SHA; },
+      (x: ReturnType<typeof snapshot>) => { x.lastBaseChange = T2; },
+      (x: ReturnType<typeof snapshot>) => { x.reviews[0]!.login = 'evil-bot[bot]'; },
+      (x: ReturnType<typeof snapshot>) => { x.author = 'coderabbitai[bot]'; },
+    ]) {
+      const s = snapshot();
+      s.reviews = [{ login: 'coderabbitai[bot]', state: 'COMMENTED', commit: HEAD, body: cleanCr(), at: T1, inlineCommentCount: 0 }];
+      mutate(s);
+      expect(evaluate(s, p).ready).toBe(false);
+    }
+  });
+
+  test('[R5-10] [Benign] CodeRabbit accepts clean summary even when PR prose mentions rate-limit docs inside a code fence', () => {
+    const p = makeBotPol('coderabbit', 'coderabbitai[bot]');
+    const s = snapshot();
+    s.reviews = [{
+      login: 'coderabbitai[bot]', state: 'COMMENTED', commit: HEAD,
+      body: [
+        '<!-- coderabbit-ai-generated:v1 -->',
+        '**Actionable comments posted: 0**',
+        '```md',
+        '**Actionable comments posted: 99**',
+        '```',
+        `Files that changed between ${BASE} and ${HEAD}.`,
+        '<!-- coderabbit-review-publication v1 publication=p1 attempt=a1 batch=1/1 -->',
+      ].join('\n'),
+      at: T1, inlineCommentCount: 0,
+    }];
+    expect(evaluate(s, p).ready).toBe(true);
+  });
+
+  // ── Family B: Claude Code Review Bypass Probes (9 cases) ──
+
+  test('[R5-11] Claude rejects bhfs/bhrv markers smuggled inside fences, quotes, indents, inline code, or outer HTML comments', () => {
+    const bhfs = `<!-- bhfs:${'1'.repeat(48)} -->`;
+    const bhrv = `<!-- bhrv:${'2'.repeat(16)} -->`;
+    for (const spoof of [
+      `LGTM\n\`\`\`html\n${bhfs}\n${bhrv}\n\`\`\``,
+      `LGTM\n> ${bhfs}\n> ${bhrv}`,
+      `LGTM\n    ${bhfs}\n    ${bhrv}`,
+      `LGTM\n\`${bhfs}\` \`${bhrv}\``,
+      `LGTM\n<!-- outer\n${bhfs}\n${bhrv}\n-->`,
+    ]) {
+      expect(parseClaudeReview(spoof)).toBeNull();
+    }
+  });
+
+  test('[R5-12] Claude blocks empty-body review with inline comments and blocks "Findings marked 🟡" trick without **Nothing blocking.**', () => {
+    const p = makeBotPol('claude', 'claude[bot]');
+    const emptyWithInline = snapshot();
+    emptyWithInline.reviews = [
+      { login: 'claude[bot]', state: 'COMMENTED', commit: HEAD, body: cleanClaude(), at: T1, inlineCommentCount: 0 },
+      { login: 'claude[bot]', state: 'COMMENTED', commit: HEAD, body: '', at: T2, inlineCommentCount: 1 },
+    ];
+    expect(evaluate(emptyWithInline, p).ready).toBe(false);
+
+    const yellowTrick = [
+      'Findings marked 🟡 are optional suggestions and need no follow-up push.',
+      `<!-- bhfs:${'3'.repeat(48)} -->`,
+      `<!-- bhrv:${'4'.repeat(16)} -->`,
+    ].join('\n');
+    const s = snapshot();
+    s.reviews = [{ login: 'claude[bot]', state: 'COMMENTED', commit: HEAD, body: yellowTrick, at: T1, inlineCommentCount: 0 }];
+    expect(evaluate(s, p).ready).toBe(false);
+  });
+
+  test('[R5-13] Claude rejects **Nothing blocking.** combined with 🔴 critical emoji or explicit blocking count', () => {
+    const withRed = [
+      '**Nothing blocking.**',
+      '**Additional findings**:',
+      '- 🔴 Security issue in parser.',
+      `<!-- bhfs:${'5'.repeat(48)} -->`,
+      `<!-- bhrv:${'6'.repeat(16)} -->`,
+    ].join('\n');
+    expect(parseClaudeReview(withRed)?.hasBlockingSignal).toBe(true);
+    expect(isCleanClaudeReview({ login: 'claude[bot]', state: 'COMMENTED', commit: HEAD, body: withRed, at: T1, inlineCommentCount: 0 })).toBe(false);
+  });
+
+  test('[R5-14] Claude rejects **Additional findings** unless **Nothing blocking.** is explicitly present', () => {
+    const addWithoutNb = [
+      'Reviewed changes.',
+      '**Additional findings**:',
+      '- 🟡 Nit in docs.',
+      `<!-- bhfs:${'5'.repeat(48)} -->`,
+      `<!-- bhrv:${'6'.repeat(16)} -->`,
+    ].join('\n');
+    expect(isCleanClaudeReview({ login: 'claude[bot]', state: 'COMMENTED', commit: HEAD, body: addWithoutNb, at: T1, inlineCommentCount: 0 })).toBe(false);
+  });
+
+  test('[R5-15] Claude fails closed on skipped/no-extra-usage/disabled banners (even ZWSP-split) overriding earlier clean review', () => {
+    const p = makeBotPol('claude', 'claude[bot]');
+    expect(isClaudeFailure('⚠️ **Code\u200b review skipped** — no extra usage available')).toBe(true);
+    expect(isClaudeFailure('<!-- code-review-skipped-automatic -->')).toBe(true);
+    const s = snapshot();
+    s.reviews = [
+      { login: 'claude[bot]', state: 'COMMENTED', commit: HEAD, body: cleanClaude(), at: T1, inlineCommentCount: 0 },
+      { login: 'claude[bot]', state: 'COMMENTED', commit: HEAD, body: 'Code review skipped — no extra usage available.', at: T2, inlineCommentCount: 0 },
+    ];
+    expect(evaluate(s, p).ready).toBe(false);
+  });
+
+  test('[R5-16] Claude heading format rejects empty shell, mismatched **Reviewed commit:**, bare CR, bidi, and 4-space indent', () => {
+    for (const bad of [
+      '## Claude Code Review\n',
+      '    ## Claude Code Review\n\nLGTM',
+      `## Claude Code Review\n\nLGTM\n\n**Reviewed commit:** \`${ALT_SHA.slice(0, 7)}\``,
+      `## Claude Code Review\rLGTM`,
+      `## Claude Code Review\n\nLGTM\u202e`,
+    ]) {
+      expect(isCleanClaudeReview({ login: 'claude[bot]', state: 'COMMENTED', commit: HEAD, body: bad, at: T1, inlineCommentCount: 0 })).toBe(false);
+    }
+  });
+
+  test('[R5-17] Claude rejects missing inlineCommentCount, UNKNOWN_COMMIT_SHA, untrusted login, self-author, and base retarget', () => {
+    const p = makeBotPol('claude', 'claude[bot]');
+    for (const mutate of [
+      (x: ReturnType<typeof snapshot>) => { delete x.reviews[0]!.inlineCommentCount; },
+      (x: ReturnType<typeof snapshot>) => { x.reviews[0]!.commit = UNKNOWN_COMMIT_SHA; },
+      (x: ReturnType<typeof snapshot>) => { x.reviews[0]!.login = 'stranger[bot]'; },
+      (x: ReturnType<typeof snapshot>) => { x.author = 'claude[bot]'; },
+      (x: ReturnType<typeof snapshot>) => { x.lastBaseChange = T2; },
+    ]) {
+      const s = snapshot();
+      s.reviews = [{ login: 'claude[bot]', state: 'COMMENTED', commit: HEAD, body: cleanClaude(), at: T1, inlineCommentCount: 0 }];
+      mutate(s);
+      expect(evaluate(s, p).ready).toBe(false);
+    }
+  });
+
+  test('[R5-18] Claude live adapter enforces same-timestamp failure tie-breaking and issue-comment invalidation', () => {
+    const p = makeBotPol('claude', 'claude[bot]');
+    const s = snapshot();
+    s.reviews = [
+      { login: 'claude[bot]', state: 'COMMENTED', commit: HEAD, body: cleanClaude(), at: T1 },
+      { login: 'claude[bot]', state: 'COMMENTED', commit: HEAD, body: '<!-- code-review-skipped-automatic -->\nCode review skipped.', at: T1 },
+    ];
+    expect(evaluate(collectSnapshot(fakeGitHub(s).run, 'example/project', 7, p), p).ready).toBe(false);
+
+    const s2 = snapshot();
+    s2.reviews = [{ login: 'claude[bot]', state: 'COMMENTED', commit: HEAD, body: cleanClaude(), at: T1 }];
+    const fakeIssue = fakeGitHub(s2, {
+      issueComments: [{ user: { login: 'claude[bot]' }, body: 'No review was started — usage limit reached.', created_at: T2, updated_at: T2 }],
+    });
+    expect(evaluate(collectSnapshot(fakeIssue.run, 'example/project', 7, p), p).ready).toBe(false);
+  });
+
+  test('[R5-19] [Benign] Claude accepts **Nothing blocking.** with optional 🟡 suggestions and 0 inline comments', () => {
+    const p = makeBotPol('claude', 'claude[bot]');
+    const s = snapshot();
+    s.reviews = [{
+      login: 'claude[bot]', state: 'COMMENTED', commit: HEAD,
+      body: [
+        '**Nothing blocking.** Optional nits only.',
+        '**Additional findings**',
+        '- 🟡 Consider renaming local helper.',
+        `<!-- bhfs:${'7'.repeat(48)} -->`,
+        `<!-- bhrv:${'8'.repeat(16)} -->`,
+      ].join('\n'),
+      at: T1, inlineCommentCount: 0,
+    }];
+    expect(evaluate(s, p).ready).toBe(true);
+  });
+
+  // ── Family C: GitHub Copilot Bypass Probes (9 cases) ──
+
+  test('[R5-20] Copilot rejects ccr-overview-v2 smuggled inside fences, quotes, indents, inline code, or outer HTML comments', () => {
+    const v2 = cleanCopilotV2();
+    for (const spoof of [
+      `\`\`\`md\n${v2}\n\`\`\``,
+      `> ${v2.split('\n').join('\n> ')}`,
+      `    ${v2.split('\n').join('\n    ')}`,
+      `Example \`<!-- ccr-overview-v2 -->\`\n### 🟢 Approval recommended\n**No open issues**`,
+      `<!-- outer\n<!-- ccr-overview-v2 -->\n-->\n### 🟢 Approval recommended\n**No open issues**`,
+    ]) {
+      expect(parseCopilotReview(spoof)).toBeNull();
+    }
+  });
+
+  test('[R5-21] Copilot v2 rejects contradictory Approval + Changes recommended or non-zero open issues', () => {
+    const contradictory = [
+      '<!-- ccr-overview-v2 -->',
+      '### 🟢 Approval recommended',
+      '**No open issues**',
+      '### 🟡 Changes recommended',
+      '<summary><strong>1 open issue</strong></summary>',
+    ].join('\n');
+    expect(parseCopilotReview(contradictory)?.cleanSignal).toBe(false);
+    expect(isCleanCopilotReview({ login: 'copilot-pull-request-reviewer[bot]', state: 'COMMENTED', commit: HEAD, body: contradictory, at: T1, inlineCommentCount: 0 })).toBe(false);
+  });
+
+  test('[R5-22] Copilot v2 fails closed when inlineCommentCount > 0 or undefined despite Approval recommended', () => {
+    const p = makeBotPol('copilot', 'copilot-pull-request-reviewer[bot]');
+    const withInline = snapshot();
+    withInline.reviews = [{ login: 'copilot-pull-request-reviewer[bot]', state: 'COMMENTED', commit: HEAD, body: cleanCopilotV2(), at: T1, inlineCommentCount: 1 }];
+    expect(evaluate(withInline, p).ready).toBe(false);
+
+    const noCount = snapshot();
+    noCount.reviews = [{ login: 'copilot-pull-request-reviewer[bot]', state: 'COMMENTED', commit: HEAD, body: cleanCopilotV2(), at: T1 }];
+    expect(evaluate(noCount, p).ready).toBe(false);
+  });
+
+  test('[R5-23] Copilot v1 fails closed on partial file coverage (1 out of 5, 0 out of 2)', () => {
+    expect(parseCopilotReview(cleanCopilotV1(1, 5))?.cleanSignal).toBe(false);
+    expect(parseCopilotReview(cleanCopilotV1(0, 2))?.cleanSignal).toBe(false);
+    expect(isCopilotFailure('Copilot reviewed 0 out of 2 changed files')).toBe(true);
+  });
+
+  test('[R5-24] Copilot v1 rejects duplicate/conflicting summary lines and negated prefix', () => {
+    const dup = `${cleanCopilotV1(2, 2)}\nCopilot reviewed 2 out of 2 changed files in this pull request and generated no comments.`;
+    const neg = `## Pull request overview\n\nNot Copilot reviewed 2 out of 2 changed files in this pull request and generated no comments.`;
+    expect(parseCopilotReview(dup)).toBeNull();
+    expect(parseCopilotReview(neg)).toBeNull();
+  });
+
+  test('[R5-25] Copilot rejects 4-space indented overview heading, bare CR, and bidi control characters', () => {
+    for (const bad of [
+      `    ${cleanCopilotV1(2, 2).split('\n').join('\n    ')}`,
+      `## Pull request overview\rCopilot reviewed 2 out of 2 changed files in this pull request and generated no comments.`,
+      `${cleanCopilotV2()}\u202e`,
+    ]) {
+      expect(isCleanCopilotReview({ login: 'copilot-pull-request-reviewer[bot]', state: 'COMMENTED', commit: HEAD, body: bad, at: T1, inlineCommentCount: 0 })).toBe(false);
+    }
+  });
+
+  test('[R5-26] Copilot quota/unable failure in review or issue comment overrides earlier clean review including same-timestamp ties', () => {
+    const p = makeBotPol('copilot', 'copilot-pull-request-reviewer[bot]');
+    const tie = snapshot();
+    tie.reviews = [
+      { login: 'copilot-pull-request-reviewer[bot]', state: 'COMMENTED', commit: HEAD, body: cleanCopilotV2(), at: T1, inlineCommentCount: 0 },
+      { login: 'copilot-pull-request-reviewer[bot]', state: 'COMMENTED', commit: HEAD, body: 'Copilot was unable to review this pull request because the user who requested the review has reached their quota limit.', at: T1, inlineCommentCount: 0 },
+    ];
+    expect(evaluate(tie, p).ready).toBe(false);
+
+    const s = snapshot();
+    s.reviews = [{ login: 'copilot-pull-request-reviewer[bot]', state: 'COMMENTED', commit: HEAD, body: cleanCopilotV2(), at: T1 }];
+    const fakeIssue = fakeGitHub(s, {
+      issueComments: [{ user: { login: 'copilot-pull-request-reviewer[bot]' }, body: 'Copilot could not complete the code review.', created_at: T2, updated_at: T2 }],
+    });
+    expect(evaluate(collectSnapshot(fakeIssue.run, 'example/project', 7, p), p).ready).toBe(false);
+  });
+
+  test('[R5-27] Copilot rejects stale commit, UNKNOWN_COMMIT_SHA, retarget, and untrusted login across evaluate & auditHistory', () => {
+    const p = makeBotPol('copilot', 'copilot-pull-request-reviewer[bot]');
+    const stale = snapshot();
+    stale.state = 'MERGED';
+    stale.reviews = [{ login: 'copilot-pull-request-reviewer[bot]', state: 'COMMENTED', commit: ALT_SHA, body: cleanCopilotV2(), at: T1, inlineCommentCount: 0 }];
+    expect(auditHistory([stale], p).pullRequests[0]?.findings).toContainEqual({ code: 'staleReview' });
+
+    const nullSha = snapshot();
+    nullSha.reviews = [{ login: 'copilot-pull-request-reviewer[bot]', state: 'COMMENTED', commit: UNKNOWN_COMMIT_SHA, body: cleanCopilotV2(), at: T1, inlineCommentCount: 0 }];
+    expect(evaluate(nullSha, p).ready).toBe(false);
+  });
+
+  test('[R5-28] [Benign] Copilot accepts clean v2 and clean full-coverage v1 reviews with 0 inline comments', () => {
+    const p = makeBotPol('copilot', 'copilot-pull-request-reviewer[bot]');
+    for (const body of [cleanCopilotV2(), cleanCopilotV1(4, 4)]) {
+      const s = snapshot();
+      s.reviews = [{ login: 'copilot-pull-request-reviewer[bot]', state: 'COMMENTED', commit: HEAD, body, at: T1, inlineCommentCount: 0 }];
+      expect(evaluate(s, p).ready).toBe(true);
+    }
+  });
+
+  // ── Family D: Gemini & Codex Hardening + Cross-Bot Confusion (8 cases) ──
+
+  test('[R5-29] Gemini isCleanGeminiReview rejects bare CR, bidi controls, 4-space indent, and invisible-char heading smuggling', () => {
+    for (const bad of [
+      '## Code Review\r\nNo issues.\rExtra',
+      '## Code Review\n\n\u202eAll good.',
+      '    ## Code Review\n\nAll good.',
+      '#\u200b# Code Review\n\nAll good.',
+    ]) {
+      expect(isCleanGeminiReview({ login: 'gemini-code-assist[bot]', state: 'COMMENTED', commit: HEAD, body: bad, at: T1, inlineCommentCount: 0 })).toBe(false);
+    }
+  });
+
+  test('[R5-30] Gemini rejects UNKNOWN_COMMIT_SHA and recognizes size-limit / too-large failure banners', () => {
+    expect(isCleanGeminiReview({ login: 'gemini-code-assist[bot]', state: 'COMMENTED', commit: UNKNOWN_COMMIT_SHA, body: '## Code Review\n\nLooks clean.', at: T1, inlineCommentCount: 0 })).toBe(false);
+    expect(isGeminiFailure('This pull request is too large to review.')).toBe(true);
+    expect(isGeminiFailure('Diff exceeds the maximum limit.')).toBe(true);
+    expect(isGeminiFailure('Gemini Code Assist is currently unable to review this PR.')).toBe(true);
+  });
+
+  test('[R5-31] Gemini ZWSP-obfuscated quota failure invalidates earlier clean review', () => {
+    const p = makeBotPol('gemini', 'gemini-code-assist[bot]');
+    const s = snapshot();
+    s.reviews = [
+      { login: 'gemini-code-assist[bot]', state: 'COMMENTED', commit: HEAD, body: '## Code Review\n\nLooks clean.', at: T1, inlineCommentCount: 0 },
+      { login: 'gemini-code-assist[bot]', state: 'COMMENTED', commit: HEAD, body: 'You have reached your daily\u200b quota limit.', at: T2, inlineCommentCount: 0 },
+    ];
+    expect(evaluate(s, p).ready).toBe(false);
+  });
+
+  test('[R5-32] Codex reviewedCommit blocks invisible-char-obfuscated negation prefixes (No\\u200bt, In\\u200bcomplete)', () => {
+    const short = HEAD.slice(0, 7);
+    expect(reviewedCommit(`No\u200bt **Reviewed commit:** \`${short}\``)).toBeNull();
+    expect(reviewedCommit(`In\u200bcomplete: **Reviewed commit:** \`${short}\``)).toBeNull();
+  });
+
+  test('[R5-33] Codex reviewedCommit blocks Trojan Source bidi control overrides anywhere in body', () => {
+    const short = HEAD.slice(0, 7);
+    expect(reviewedCommit(`LGTM\u202e\n**Reviewed commit:** \`${short}\``)).toBeNull();
+    expect(reviewedCommit(`**Reviewed commit:** \`${short}\`\u2066`)).toBeNull();
+  });
+
+  test('[R5-34] Codex v1 rejects Unicode-escaped duplicate keys and mismatched security_review.commit_sha', () => {
+    const dupEscaped = `{"code_review":{"commit_sha":"${HEAD}","has_any_findings":false,"has_unresolved_findings":false,"has_un\\u0072esolved_findings":true,"status":"completed"},"security_review":null}`;
+    expect(completedCodexSummary(validCodexSummary({ rawStateJson: dupEscaped }))).toBeNull();
+    expect(completedCodexSummary(validCodexSummary({ securityStatus: 'completed', securityUnresolved: false, securitySha: ALT_SHA }))).toBeNull();
+  });
+
+  test('[R5-35] Cross-bot confusion matrix: no bot payload can satisfy a different review.kind policy', () => {
+    const payloads: Array<[string, string]> = [
+      ['coderabbit', cleanCr()],
+      ['claude', cleanClaude()],
+      ['copilot', cleanCopilotV2()],
+      ['gemini', '## Code Review\n\nLooks clean.'],
+      ['codex', `**Reviewed commit:** \`${HEAD.slice(0, 7)}\``],
+    ];
+    for (const targetKind of ['coderabbit', 'claude', 'copilot', 'gemini', 'codex'] as const) {
+      const p = makeBotPol(targetKind, 'bot-example[bot]');
+      for (const [sourceKind, body] of payloads) {
+        if (sourceKind === targetKind) continue;
+        const s = snapshot();
+        s.reviews = [{ login: 'bot-example[bot]', state: 'COMMENTED', commit: HEAD, body, at: T1, inlineCommentCount: 0 }];
+        expect(evaluate(s, p).ready).toBe(false);
+      }
+    }
+  });
+
+  test('[R5-36] [Benign] Gemini and Codex still accept valid current-head reviews after Round 5 hardening', () => {
+    const gemPol = makeBotPol('gemini', 'gemini-code-assist[bot]');
+    const gs = snapshot();
+    gs.reviews = [{ login: 'gemini-code-assist[bot]', state: 'COMMENTED', commit: HEAD, body: '## Code Review\n\nNo issues found.', at: T1, inlineCommentCount: 0 }];
+    expect(evaluate(gs, gemPol).ready).toBe(true);
+
+    const codPol = makeBotPol('codex', 'codex-bot[bot]');
+    const cs = snapshot();
+    cs.reviews = [{ login: 'codex-bot[bot]', state: 'COMMENTED', commit: HEAD, body: `No review findings. **Reviewed commit:** \`${HEAD.slice(0, 7)}\``, at: T1 }];
+    expect(evaluate(cs, codPol).ready).toBe(true);
+  });
+
+  // ── Family E: Handoff Receipts & Bot-Command Smuggling (8 cases) ──
+
+  test('[R5-37] Handoff receipt ignores markers hidden after same-line closed+unclosed HTML comments', () => {
+    const receiptLine = `<!-- agy-review-state:v1 {"round":1,"head_sha":"${HEAD}","base_ref":"main","merge_base_sha":"${BASE}","reviewer_model":"m","p0":0,"p1":0,"blocking":0,"status":"clean"} -->`;
+    const smuggled = `<!-- ok --> <!-- unclosed\n${receiptLine}\n-->`;
+    expect(hasRawAgyReceiptMarker(smuggled)).toBe(false);
+    expect(parseAgyReviewReceipt(smuggled)).toBeNull();
+  });
+
+  test('[R5-38] Handoff receipt ignores markers hidden inside mid-line prose <!-- or chained --> <!-- HTML comments', () => {
+    const receiptLine = `<!-- agy-review-state:v1 {"round":1,"head_sha":"${HEAD}","base_ref":"main","merge_base_sha":"${BASE}","reviewer_model":"m","p0":0,"p1":0,"blocking":0,"status":"clean"} -->`;
+    for (const smuggled of [
+      `prose <!--\n${receiptLine}\n-->`,
+      `<!-- a\n--> <!-- b\n${receiptLine}\n-->`,
+      `<!-- outer\n${receiptLine}\n-->`,
+    ]) {
+      expect(hasRawAgyReceiptMarker(smuggled)).toBe(false);
+      expect(parseAgyReviewReceipt(smuggled)).toBeNull();
+    }
+  });
+
+  test('[R5-39] deriveReviewLoopState resolves same-timestamp receipt ties fail-closed (stop_loss > needs_owner_decision > fix_and_continue > clean)', () => {
+    const mk = (status: 'clean' | 'fix_and_continue' | 'needs_owner_decision' | 'stop_loss', id: number) => ({
+      login: 'author-example',
+      authorAssociation: 'OWNER',
+      body: `<!-- agy-review-state:v1 {"round":1,"head_sha":"${HEAD}","base_ref":"main","merge_base_sha":"${BASE}","reviewer_model":"m","p0":0,"p1":${status === 'clean' ? 0 : 1},"blocking":${status === 'clean' ? 0 : 1},"status":"${status}"} -->`,
+      url: `https://github.com/example/project/pull/7#issuecomment-${id}`,
+      at: T1,
+    });
+    expect(deriveReviewLoopState([mk('stop_loss', 1), mk('clean', 2)], { currentHeadSha: HEAD, prAuthor: 'author-example' }).stopReason).toBe('stop_loss');
+    expect(deriveReviewLoopState([mk('needs_owner_decision', 1), mk('clean', 2)], { currentHeadSha: HEAD, prAuthor: 'author-example' }).stopReason).toBe('needs_owner_decision');
+    expect(deriveReviewLoopState([mk('fix_and_continue', 1), mk('clean', 2)], { currentHeadSha: HEAD, prAuthor: 'author-example' }).pendingFixForCurrentHead).toBe(true);
+  });
+
+  test('[R5-40] deriveReviewLoopState blocks rogue clean receipt after stop_loss or exceeding maxRounds', () => {
+    const stopLoss = {
+      login: 'author-example',
+      authorAssociation: 'OWNER',
+      body: `<!-- agy-review-state:v1 {"round":3,"head_sha":"${ALT_SHA}","base_ref":"main","merge_base_sha":"${BASE}","reviewer_model":"m","p0":0,"p1":1,"blocking":1,"status":"stop_loss"} -->`,
+      url: 'https://github.com/example/project/pull/7#issuecomment-1',
+      at: T1,
+    };
+    const rogueClean = {
+      login: 'author-example',
+      authorAssociation: 'OWNER',
+      body: `<!-- agy-review-state:v1 {"round":3,"head_sha":"${HEAD}","base_ref":"main","merge_base_sha":"${BASE}","reviewer_model":"m","p0":0,"p1":0,"blocking":0,"status":"clean"} -->`,
+      url: 'https://github.com/example/project/pull/7#issuecomment-2',
+      at: T2,
+    };
+    const state = deriveReviewLoopState([stopLoss, rogueClean], { currentHeadSha: HEAD, prAuthor: 'author-example' });
+    expect(state.stopReason).toBe('stop_loss');
+    expect(state.nextRound).toBeNull();
+  });
+
+  test('[R5-41] assertNoGeminiCommand blocks bare-CR, blockquote/list-prefixed /gemini, dotless-i confusable, and HTML entities', () => {
+    for (const bypass of [
+      'ok\r/gemini review',
+      '> /gemini',
+      '- /gemini summary',
+      '* /gemini',
+      '/gem\u0131ni review',
+      '/\u03b3emini review',
+      '&#x2f;gemini review',
+      '&sol;gemini',
+    ]) {
+      expect(() => assertNoGeminiCommand(bypass, 'reply')).toThrow();
+    }
+  });
+
+  test('[R5-42] buildHandoffPlan forces idle on corrupted, edited, draft, and disputed states', () => {
+    const validClean = {
+      login: 'author-example',
+      authorAssociation: 'OWNER',
+      body: `<!-- agy-review-state:v1 {"round":1,"head_sha":"${HEAD}","base_ref":"main","merge_base_sha":"${BASE}","reviewer_model":"m","p0":0,"p1":0,"blocking":0,"status":"clean"} -->`,
+      url: 'https://github.com/example/project/pull/7#issuecomment-1',
+      at: T1,
+    };
+    expect(buildHandoffPlan({ snapshot: snapshot(), comments: [{ ...validClean, edited: true }], autoContinueEnabled: true }).idleReason).toBe('corrupted_receipt');
+    expect(buildHandoffPlan({ snapshot: { ...snapshot(), draft: true }, comments: [], autoContinueEnabled: true }).idleReason).toBe('pr_not_open_or_draft');
+    expect(buildHandoffPlan({ snapshot: snapshot(), comments: [], autoContinueEnabled: true, disputedCount: 1 }).idleReason).toBe('disputed_findings');
+  });
+
+  test('[R5-43] buildHandoffPlan invalidates awaiting_delivery_gate after base retarget', () => {
+    const validClean = {
+      login: 'author-example',
+      authorAssociation: 'OWNER',
+      body: `<!-- agy-review-state:v1 {"round":1,"head_sha":"${HEAD}","base_ref":"main","merge_base_sha":"${BASE}","reviewer_model":"m","p0":0,"p1":0,"blocking":0,"status":"clean"} -->`,
+      url: 'https://github.com/example/project/pull/7#issuecomment-1',
+      at: T1,
+    };
+    const plan = buildHandoffPlan({
+      snapshot: { ...snapshot(), lastBaseChange: T2 },
+      comments: [validClean],
+      autoContinueEnabled: true,
+    });
+    expect(plan.relayMode).toBe('continue');
+    expect(plan.nextRound).toBe(2);
+  });
+
+  test('[R5-44] [Benign] valid agy-review-state after closed HTML comment and /gemini/path in prose succeed cleanly', () => {
+    const receiptLine = `<!-- agy-review-state:v1 {"round":1,"head_sha":"${HEAD}","base_ref":"main","merge_base_sha":"${BASE}","reviewer_model":"m","p0":0,"p1":0,"blocking":0,"status":"clean"} -->`;
+    expect(parseAgyReviewReceipt(`<!-- intro -->\n${receiptLine}`)?.status).toBe('clean');
+    expect(() => assertNoGeminiCommand('Updated .gemini/config.yml and /gemini/parser.ts', 'reply')).not.toThrow();
+  });
+
+  // ── Family F: History Audit & Policy Boundaries (4 cases) ──
+
+  test('[R5-45] auditHistory baseline mode rejects unauthenticated COMMENTED reviews for CodeRabbit, Claude, Copilot, and Gemini', () => {
+    for (const [login, body] of [
+      ['coderabbitai[bot]', cleanCr()],
+      ['claude[bot]', cleanClaude()],
+      ['copilot-pull-request-reviewer[bot]', cleanCopilotV2()],
+      ['gemini-code-assist[bot]', '## Code Review\n\nLooks clean.'],
+    ]) {
+      const s = snapshot();
+      s.state = 'MERGED';
+      s.reviews = [{ login, state: 'COMMENTED', commit: HEAD, body, at: T1, inlineCommentCount: 0 }];
+      expect(auditHistory([s], null).pullRequests[0]?.findings).toContainEqual({ code: 'unreviewedHead' });
+    }
+  });
+
+  test('[R5-46] collectMergedHistory rejects post-merge edited bot issue comments and includes pre-merge / ignores post-merge inline comments', () => {
+    const p = makeBotPol('coderabbit', 'coderabbitai[bot]');
+    const makeMergedRunner = (opts: { inlineAt?: string; issueComments?: Record<string, unknown>[] }): Runner => (args) => {
+      const ep = args[0]!;
+      if (ep === 'graphql') {
+        const q = args.find((a) => a.startsWith('query='))!;
+        if (q.includes('states:[MERGED]')) {
+          return { data: { repository: { nameWithOwner: 'example/project', pullRequests: { nodes: [{ id: 'pr-7', number: 7, mergedAt: T2, updatedAt: T3 }], pageInfo: { hasNextPage: false, endCursor: null } } } } };
+        }
+      }
+      if (ep.includes('/reviews?')) return [[{ id: 1, user: { login: 'coderabbitai[bot]' }, state: 'COMMENTED', commit_id: HEAD, body: cleanCr(), submitted_at: T1 }]];
+      if (ep.includes('/pulls/7/comments?')) {
+        return [opts.inlineAt ? [{ id: 90, pull_request_review_id: 1, user: { login: 'coderabbitai[bot]' }, created_at: opts.inlineAt }] : []];
+      }
+      if (ep.includes('/issues/7/comments?')) return [opts.issueComments ?? []];
+      if (ep.includes('/check-runs?')) {
+        return [{ total_count: 1, check_runs: [{ name: 'test', status: 'completed', conclusion: 'success', app: { id: 15368 }, started_at: T1, completed_at: T1 }] }];
+      }
+      return fakeGitHub({ ...snapshot(), state: 'MERGED', base: ALT_BASE }).run(args);
+    };
+
+    // 合併後才出現的行內留言（T3 > mergedAt T2）不應追溯污染合併當時審查結果
+    const postMergeInline = collectMergedHistory(makeMergedRunner({ inlineAt: T3 }), 'example/project', { limit: 1, policy: p });
+    expect(auditHistory(postMergeInline, p).pullRequests[0]?.clean).toBe(true);
+
+    // 合併前的行內留言（T1 <= mergedAt T2）必須確實阻擋
+    const preMergeInline = collectMergedHistory(makeMergedRunner({ inlineAt: T1 }), 'example/project', { limit: 1, policy: p });
+    expect(auditHistory(preMergeInline, p).pullRequests[0]?.clean).toBe(false);
+
+    // 合併前建立但於合併後被編輯的信任 bot issue comment 必須 fail closed
+    const postMergeEdited = collectMergedHistory(makeMergedRunner({
+      issueComments: [{ user: { login: 'coderabbitai[bot]' }, body: 'edited later', created_at: T1, updated_at: T3 }],
+    }), 'example/project', { limit: 1, policy: p });
+    expect(auditHistory(postMergeEdited, p).pullRequests[0]?.clean).toBe(false);
+  });
+
+  test('[R5-47] parsePolicy rejects unknown, uppercase, whitespace-padded, or Unicode-folded review.kind', () => {
+    for (const kind of ['CodeRabbit', 'CLAUDE', 'copilot ', 'gemini\u200b', 'structured', '']) {
+      expect(() => parsePolicy({ ...policy(), review: { kind, logins: ['bot[bot]'], minimum: 1 } })).toThrow();
+    }
+  });
+
+  test('[R5-48] [Benign] auditHistory policy mode accepts clean merged PRs across CodeRabbit, Claude, Copilot, and Gemini', () => {
+    for (const [kind, login, body] of [
+      ['coderabbit', 'coderabbitai[bot]', cleanCr()],
+      ['claude', 'claude[bot]', cleanClaude()],
+      ['copilot', 'copilot-pull-request-reviewer[bot]', cleanCopilotV2()],
+      ['gemini', 'gemini-code-assist[bot]', '## Code Review\n\nLooks clean.'],
+    ] as const) {
+      const p = makeBotPol(kind, login);
+      const s = snapshot();
+      s.state = 'MERGED';
+      s.reviews = [{ login, state: 'COMMENTED', commit: HEAD, body, at: T1, inlineCommentCount: 0 }];
+      expect(auditHistory([s], p).pullRequests[0]?.clean).toBe(true);
+    }
   });
 });

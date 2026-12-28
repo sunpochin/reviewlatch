@@ -371,19 +371,29 @@ test('handles CommonMark edge cases: empty frontmatter, HTML-commented fences, q
       ].join('\n'),
     );
 
-    // 確認大量重複 `11/11` 字串在無回溯條件下能於毫秒內線性完成。
+    // 確認大量重複 `99/99` 字串在無回溯條件下能於毫秒內線性完成，且真正進入 checkReadmeBenchmarkClaims 驗證。
     const repeatedRatios = Array.from({ length: 400 }, () => '99/99').join(' ');
     const startMs = performance.now();
     writeFixture(
       dir,
-      'docs/perf-note.md',
-      `<!-- 檔案用途：驗證線性掃描效能；所在層：測試文件；主要關聯：README.md。 -->\n# Perf\n${repeatedRatios}\n`,
+      'README.md',
+      [
+        '<!-- 檔案用途：合成 README 基準段落；所在層：測試文件；主要關聯：docs/adversarial-benchmark.md。 -->',
+        '# ReviewLatch',
+        '',
+        '## Hardened Against 374 Adversarial Cases',
+        `374/374 passing adversarial cases. ${repeatedRatios}`,
+        '',
+      ].join('\n'),
     );
 
     const report = runGardenCheck(dir);
     const elapsedMs = performance.now() - startMs;
     expect(elapsedMs).toBeLessThan(500);
     expect(report.ok).toBe(false);
+    expect(
+      report.findings.filter((f: { code: string; path: string }) => f.code === 'BENCHMARK_COUNT_DRIFT' && f.path === 'README.md').length,
+    ).toBe(400);
 
     const brokenLines = report.findings
       .filter((f: { code: string; path: string }) => f.code === 'BROKEN_RELATIVE_LINK' && f.path === 'docs/commonmark-edges.md')
@@ -949,6 +959,172 @@ test('Phase 2 cross-checks documented bun run scripts, reviewlatch subcommands/f
     expect(codes).toContain('DOC_SCRIPT_DRIFT');
     expect(codes.filter((c: string) => c === 'DOC_CLI_DRIFT').length).toBe(2);
     expect(codes).toContain('DOC_ACTION_INPUT_DRIFT');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('covers escaped backticks, list-contained fences, multiline links, unquoted HTML attrs, HTML entities, masked badges, action key order, unusable sources, bun targets, prose CLI, and value-flag skipping', () => {
+  const dir = createCleanSyntheticRepo();
+  try {
+    writeFixture(dir, 'docs/a&b.md', '<!-- 檔案用途：測試 HTML 字元參考解碼；所在層：文件；主要關聯：README.md。 -->\n# Amp\n');
+    writeFixture(dir, 'scripts/helper.mjs', '/* 檔案用途：合成輔助腳本；所在層：腳本；主要關聯：package.json。 */\nexport const ok = true;\n');
+    writeFixture(
+      dir,
+      'docs/commonmark-regressions.md',
+      [
+        '<!-- 檔案用途：驗證 CommonMark 與徽章／語法解析迴歸邊界；所在層：測試文件；主要關聯：README.md。 -->',
+        '# CommonMark Regressions',
+        '',
+        'Escaped tick \\` [missing-escaped.md](missing-escaped.md) and a stray \\` tick. Real span `` `a\\` `` [inside-real-must-still-mask](missing-inside.md) `tail`',
+        '',
+        '- ```',
+        '  [inside-list-fence](missing-in-list.md)',
+        '',
+        '[outside-list-fence](missing-after-list.md)',
+        '',
+        '[multi](',
+        'missing-multi.md',
+        ')',
+        '',
+        '<a href=missing-unquoted.md>unquoted</a>',
+        '[amp](a&amp;b.md)',
+        '[dec-amp](a&#38;b.md)',
+        '',
+        'The reviewlatch tool checks documentation. Wait: `reviewlatch threads 1 --repo acme/api --reply "Please check --ghost here"`.',
+        'Valid bun targets: `bun run test.unit` and `bun run scripts/helper.mjs`, missing: `bun run missing.script` and `bun run scripts/ghost.mjs`.',
+      ].join('\n'),
+    );
+    writeFixture(
+      dir,
+      'README.md',
+      [
+        '<!-- 檔案用途：驗證同行遮罩徽章不誤報；所在層：文件；主要關聯：docs/adversarial-benchmark.md。 -->',
+        '# ReviewLatch',
+        '<!-- ![A](https://img.shields.io/badge/adversarial%20benchmark-1%2F1%20pass) --> Prose with active text.',
+        '[![Bench](https://img.shields.io/badge/adversarial%20benchmark-374%2F374%20pass)](docs/adversarial-benchmark.md)',
+        '',
+        '## Hardened Against 374 Adversarial Cases',
+        '374/374 passing adversarial cases.',
+      ].join('\n'),
+    );
+    writeFixture(
+      dir,
+      'package.json',
+      JSON.stringify({ name: 'synthetic', scripts: { 'test.unit': 'bun test' } }),
+    );
+    writeFixture(
+      dir,
+      'src/cli.ts',
+      [
+        '/* 檔案用途：合成 CLI 入口；所在層：CLI；主要關聯：package.json。 */',
+        'const VALUE_FLAGS = new Set(["--repo", "--reply"]);',
+        'export function parse(argv: string[]) {',
+        '  const result = { command: argv[0] ?? "" };',
+        '  if (!["threads", "status"].includes(result.command)) throw new Error("cmd");',
+        '  return result;',
+        '}',
+      ].join('\n'),
+    );
+    writeFixture(
+      dir,
+      'action.yml',
+      [
+        '# 檔案用途：合成 Action 定義；所在層：根目錄；主要關聯：.github/workflows/ci.yml。',
+        'inputs:',
+        '  repository:',
+        '    required: true',
+      ].join('\n'),
+    );
+    writeFixture(
+      dir,
+      '.github/workflows/ci.yml',
+      [
+        '# 檔案用途：合成工作流程；所在層：CI；主要關聯：action.yml。',
+        'jobs:',
+        '  check:',
+        '    steps:',
+        '      - name: Check',
+        '        uses: sunpochin/reviewlatch@v1',
+        '        with:',
+        '          unsupported-key: true',
+      ].join('\n'),
+    );
+
+    const report = runGardenCheck(dir);
+    const broken = report.findings
+      .filter((f: { code: string; path: string }) => f.code === 'BROKEN_RELATIVE_LINK' && f.path === 'docs/commonmark-regressions.md')
+      .map((f: { message: string }) => f.message);
+
+    expect(broken.some((m: string) => m.includes('missing-escaped.md'))).toBe(true);
+    expect(broken.some((m: string) => m.includes('missing-after-list.md'))).toBe(true);
+    expect(broken.some((m: string) => m.includes('missing-multi.md'))).toBe(true);
+    expect(broken.some((m: string) => m.includes('missing-unquoted.md'))).toBe(true);
+    expect(broken.some((m: string) => m.includes('a&amp;b.md'))).toBe(false);
+    expect(broken.some((m: string) => m.includes('a&#38;b.md'))).toBe(false);
+    expect(broken.some((m: string) => m.includes('missing-in-list.md'))).toBe(false);
+
+    // 註解內徽章在同一行有文字時仍不得誤報。
+    expect(report.findings.some((f: { code: string; path: string }) => f.code === 'BENCHMARK_COUNT_DRIFT' && f.path === 'README.md')).toBe(false);
+    // 散文 "reviewlatch tool" 與 --reply "..." 內的 --ghost 皆不可誤報。
+    expect(report.findings.some((f: { code: string }) => f.code === 'DOC_CLI_DRIFT')).toBe(false);
+    // test.unit 與 scripts/helper.mjs 放行，僅 missing.script 與 scripts/ghost.mjs 報錯。
+    const scriptDrifts = report.findings.filter((f: { code: string }) => f.code === 'DOC_SCRIPT_DRIFT').map((f: { message: string }) => f.message);
+    expect(scriptDrifts.some((m: string) => m.includes('test.unit'))).toBe(false);
+    expect(scriptDrifts.some((m: string) => m.includes('scripts/helper.mjs'))).toBe(false);
+    expect(scriptDrifts.some((m: string) => m.includes('missing.script'))).toBe(true);
+    expect(scriptDrifts.some((m: string) => m.includes('scripts/ghost.mjs'))).toBe(true);
+    // 先 name 後 uses 的 Action step 仍須抓出 unsupported-key。
+    expect(report.findings.some((f: { code: string; message: string }) => f.code === 'DOC_ACTION_INPUT_DRIFT' && f.message.includes('unsupported-key'))).toBe(true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('gardening workflow summary formats literal filenames with underscores and distinguishes invalid/empty surfaces and unreadable package.json', () => {
+  const dir = createCleanSyntheticRepo();
+  try {
+    writeFixture(dir, 'package.json', '{ invalid json');
+    writeFixture(dir, 'action.yml', 'name: Empty\ninputs: {}\n');
+    writeFixture(
+      dir,
+      'docs/use.md',
+      [
+        '<!-- 檔案用途：測試空白與毀損來源；所在層：文件；主要關聯：package.json。 -->',
+        '- `reviewlatch`',
+        '',
+        '```yaml',
+        'steps:',
+        '  - uses: sunpochin/reviewlatch@v1',
+        '    with:',
+        '      foo: bar',
+        '```',
+      ].join('\n'),
+    );
+    const report = runGardenCheck(dir);
+    expect(report.findings.some((f: { code: string; path: string }) => f.code === 'DOC_SCRIPT_DRIFT' && f.path === 'package.json')).toBe(true);
+    expect(report.findings.some((f: { code: string; message: string }) => f.code === 'DOC_ACTION_INPUT_DRIFT' && f.message.includes('foo'))).toBe(true);
+
+    // 驗證 gardening.yml 的摘要渲染腳本會使用反引號 code span 保留 docs/__missing__.md 的雙底線。
+    const wfText = readFileSync(join(REPO_ROOT, '.github/workflows/gardening.yml'), 'utf8');
+    const scriptMatch = /node -e '([\s\S]*?)'\n\n\s*exit "\$CHECK_EXIT"/.exec(wfText);
+    expect(scriptMatch).not.toBeNull();
+    const reportFile = join(dir, 'garden-report.json');
+    writeFileSync(
+      reportFile,
+      JSON.stringify({
+        ok: false,
+        checked: { filesScanned: 1, markdownFiles: 1, headerFilesChecked: 1, linksChecked: 0, authoritativeBenchmarkTotal: null },
+        findings: [{ code: 'BROKEN_RELATIVE_LINK', path: 'docs/__missing__.md', line: 12, message: 'Missing', remediation: 'Fix' }],
+      }),
+    );
+    const rendered = spawnSync('node', ['-e', scriptMatch![1]], {
+      env: { ...process.env, REPORT_FILE: reportFile, CHECK_EXIT: '1', GITHUB_STEP_SUMMARY: '' },
+      encoding: 'utf8',
+    });
+    expect(rendered.status).toBe(0);
+    expect(rendered.stdout).toContain('| `BROKEN_RELATIVE_LINK` | <code>docs/&#95;&#95;missing&#95;&#95;.md:12</code> |');
+    expect(rendered.stdout).not.toContain('__missing__');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

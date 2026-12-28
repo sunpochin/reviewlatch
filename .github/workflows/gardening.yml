@@ -27,10 +27,15 @@ jobs:
             const reportPath = process.env.REPORT_FILE;
             const exitCode = Number(process.env.CHECK_EXIT || "0");
             const summaryPath = process.env.GITHUB_STEP_SUMMARY;
-            // 同時跳脫 HTML 實體、反引號與表格直線，防止檔名或訊息含反引號時破壞 Markdown 表格與 code span。
+            // 跳脫 HTML 實體、反引號、表格直線與 Markdown 行內標記字元（_ * ~ [ ]），防止 <code> 內的底線（如 __missing__.md）被渲染為粗體或連結。
             const esc = (v) => String(v ?? "")
               .replace(/&/g, "&amp;")
               .replace(/`/g, "&#96;")
+              .replace(/_/g, "&#95;")
+              .replace(/\*/g, "&#42;")
+              .replace(/~/g, "&#126;")
+              .replace(/\[/g, "&#91;")
+              .replace(/\]/g, "&#93;")
               .replace(/</g, "&lt;")
               .replace(/>/g, "&gt;")
               .replace(/\|/g, "\\|")
@@ -56,7 +61,7 @@ jobs:
                 md.push("| Code | Location | Message | Remediation |");
                 md.push("| --- | --- | --- | --- |");
                 for (const f of report.findings) {
-                  md.push(`| <code>${esc(f.code)}</code> | <code>${esc(f.path)}:${esc(f.line)}</code> | ${esc(f.message)} | ${esc(f.remediation)} |`);
+                  md.push(`| \`${String(f.code ?? "").replace(/[`|\r\n]/g, "")}\` | <code>${esc(f.path)}:${esc(f.line)}</code> | ${esc(f.message)} | ${esc(f.remediation)} |`);
                 }
               }
             }

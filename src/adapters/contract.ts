@@ -39,7 +39,7 @@ export type MergeHeadLockedResult = {
   readonly mergeCommit: string;
 };
 
-export interface ForgeAdapter {
+export interface ForgeReader {
   readonly kind: ForgeKind;
   readonly host: string;
   readRevision(target: string, number: number): RevisionIdentity;
@@ -49,6 +49,10 @@ export interface ForgeAdapter {
     policy: Policy | null,
     opts: SnapshotCollectOptions,
   ): Snapshot;
+}
+
+// 將唯讀 ForgeReader 與 CLI 專用 mergeHeadLocked 寫入介面分離，確保伺服器端 Gate-Only App 在型別層面不可觸及合併端點。
+export interface ForgeAdapter extends ForgeReader {
   mergeHeadLocked(
     target: string,
     number: number,
@@ -116,8 +120,8 @@ const BARE_ASCII_HOST_RE = /^[A-Za-z0-9.-]+$/;
 const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/;
 const ALPHA_TLD_RE = /^[a-z]{2,63}$/;
 const DECIMAL_OCTET_RE = /^\d{1,3}$/;
-const OCTAL_OCTET_RE = /^0[0-7]{1,3}$/;
-const HEX_OCTET_RE = /^0x[0-9a-f]{1,2}$/;
+const OCTAL_OCTET_RE = /^0+[0-7]{1,3}$/;
+const HEX_OCTET_RE = /^0x0*[0-9a-f]{1,2}$/;
 const GITHUB_APP_SLUG_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$/;
 // GitHub 支援一般帳號與 EMU（含底線，例如 alice_acme），但首尾必須為英數且不含點號。
 const GITHUB_OWNER_RE = /^[A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?$/;
@@ -145,6 +149,11 @@ const RESERVED_EXACT_HOSTS = new Set([
   'metadata.goog',
   'instance-data',
   'instance-data.ec2.internal',
+  'nip.io',
+  'sslip.io',
+  'xip.io',
+  'lvh.me',
+  'localtest.me',
 ]);
 const RESERVED_SUFFIX_HOSTS = [
   '.localhost',
@@ -268,30 +277,38 @@ function canonicalizeBareHost(raw: unknown, field: string): string {
   return host;
 }
 
+function buildValidatedAllowlist(
+  allowedHosts: readonly string[] | undefined,
+  defaults: readonly string[],
+  field: string,
+): Set<string> {
+  // 先驗證 allowlist 本身（含稀疏陣列與保留域檢查），避免設定檔夾帶異常主機時因輸入剛好為預設值而被悄悄放過。
+  const normalizedAllowlist = new Set<string>();
+  if (allowedHosts === undefined) {
+    for (const host of defaults) {
+      normalizedAllowlist.add(host);
+    }
+    return normalizedAllowlist;
+  }
+  if (!Array.isArray(allowedHosts)) {
+    throw new InputError(`${field}.allowedHosts`);
+  }
+  for (let i = 0; i < allowedHosts.length; i++) {
+    if (!Object.hasOwn(allowedHosts, i)) {
+      throw new InputError(`${field}.allowedHosts`);
+    }
+    normalizedAllowlist.add(canonicalizeBareHost(allowedHosts[i], `${field}.allowedHosts`));
+  }
+  return normalizedAllowlist;
+}
+
 // 純零 I/O 嚴格主機白名單與語法檢查；執行期網路連線仍須由配接器實作解析 IP 驗證與 socket 釘選以防 DNS rebinding。
 export function normalizeAllowedHost(
   raw: unknown,
   allowedHosts?: readonly string[],
   field = 'host',
 ): string {
-  // 先驗證 allowlist 本身再比對輸入，避免設定檔夾帶萬用字元、IP 或保留網域時因輸入剛好為 github.com 而被悄悄放過。
-  const normalizedAllowlist = new Set<string>();
-  if (allowedHosts === undefined) {
-    for (const host of DEFAULT_ALLOWED_HOSTS) {
-      normalizedAllowlist.add(host);
-    }
-  } else {
-    if (!Array.isArray(allowedHosts)) {
-      throw new InputError(`${field}.allowedHosts`);
-    }
-    for (let i = 0; i < allowedHosts.length; i++) {
-      if (!Object.hasOwn(allowedHosts, i)) {
-        throw new InputError(`${field}.allowedHosts`);
-      }
-      normalizedAllowlist.add(canonicalizeBareHost(allowedHosts[i], `${field}.allowedHosts`));
-    }
-  }
-
+  const normalizedAllowlist = buildValidatedAllowlist(allowedHosts, DEFAULT_ALLOWED_HOSTS, field);
   const normalized = canonicalizeBareHost(raw, field);
   if (!normalizedAllowlist.has(normalized)) {
     throw new InputError(field);
@@ -540,6 +557,24 @@ export function checkIssuerMatchesPolicy(
   }
 }
 
+// 若呼叫端有傳入非純 github.com 的 allowedHosts 卻省略 host，必須 fail closed，避免將 GHES appId 靜默歸屬給 github.com。
+function resolveLegacyGitHubHost(
+  host: string | undefined,
+  allowedHosts: readonly string[] | undefined,
+  field: string,
+): string {
+  if (host !== undefined) {
+    return normalizeIssuerHost('github', host, allowedHosts, undefined, field);
+  }
+  if (allowedHosts !== undefined) {
+    const validatedAllowlist = buildValidatedAllowlist(allowedHosts, DEFAULT_ALLOWED_HOSTS, field);
+    if (validatedAllowlist.size !== 1 || !validatedAllowlist.has('github.com')) {
+      throw new InputError(field);
+    }
+  }
+  return 'github.com';
+}
+
 // 僅用於「快照（Snapshot）端」Schema v1 -> v2 轉換：GitHub 快照中的 appId: null 代表無釘選經典 commit status；
 // 禁止為 GitLab/Gitea 偽造整數 appId，且禁止在 GitLab 上將模糊的 null 猜測為原生 job 或外部狀態。
 export function snapshotIssuerFromLegacyAppId(
@@ -551,7 +586,7 @@ export function snapshotIssuerFromLegacyAppId(
 ): CheckIssuer {
   const kind = parseForgeKind(forge, `${field}.forge`);
   if (kind === 'github') {
-    const normalizedHost = normalizeIssuerHost('github', host ?? 'github.com', allowedHosts, undefined, field);
+    const normalizedHost = resolveLegacyGitHubHost(host, allowedHosts, field);
     if (appId === null) {
       return { kind: 'github-classic', forge: 'github', host: normalizedHost, creatorLogin: null };
     }
@@ -581,6 +616,6 @@ export function policyIssuerFromLegacyAppId(
   if (kind !== 'github' || appId === null) {
     throw new InputError(field);
   }
-  const normalizedHost = normalizeIssuerHost('github', host ?? 'github.com', allowedHosts, undefined, field);
+  const normalizedHost = resolveLegacyGitHubHost(host, allowedHosts, field);
   return { kind: 'github-app', forge: 'github', host: normalizedHost, appId: integer(appId, field, 1) };
 }

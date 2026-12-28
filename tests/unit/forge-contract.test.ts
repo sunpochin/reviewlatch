@@ -152,6 +152,13 @@ describe('normalizeAllowedHost', () => {
       'kubernetes.default.svc',
       'api.default.svc.cluster.local',
       '169.254.169.254.nip.io',
+      'nip.io',
+      'sslip.io',
+      'xip.io',
+      'lvh.me',
+      'localtest.me',
+      '0000177.0.0.1.example.com',
+      '0x007f.0.0.1.example.com',
       '127-0-0-1.sslip.io',
       '10.0.0.1.xip.io',
       '127.0.0.1.lvh.me',
@@ -621,6 +628,7 @@ describe('validateCheckIssuer and checkIssuerMatchesPolicy', () => {
     expectInputError(() => snapshotIssuerFromLegacyAppId('gitlab', null), 'appId');
     expectInputError(() => snapshotIssuerFromLegacyAppId('gitea', 15368, 'gitea.acme.corp', ['gitea.acme.corp']), 'appId');
     expectInputError(() => snapshotIssuerFromLegacyAppId('gitea', null, 'gitea.acme.corp'), 'appId.allowedHosts');
+    expectInputError(() => snapshotIssuerFromLegacyAppId('github', 42, undefined, ['ghes.corp.example']), 'appId');
     expectInputError(() => snapshotIssuerFromLegacyAppId('github', 0), 'appId');
 
     // Policy 端：僅接受明確釘選的 GitHub 整數 appId；v1 policy 的 appId: null 原為萬用比對，一律 fail closed 要求顯式 v2 issuer。
@@ -636,6 +644,7 @@ describe('validateCheckIssuer and checkIssuerMatchesPolicy', () => {
       host: 'ghes.corp.example',
       appId: 42,
     });
+    expectInputError(() => policyIssuerFromLegacyAppId('github', 42, undefined, ['ghes.corp.example']), 'appId');
     expectInputError(() => policyIssuerFromLegacyAppId('github', null), 'appId');
     expectInputError(() => policyIssuerFromLegacyAppId('gitea', null, 'gitea.acme.corp', ['gitea.acme.corp']), 'appId');
     expectInputError(() => policyIssuerFromLegacyAppId('gitlab', null), 'appId');

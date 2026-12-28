@@ -1,8 +1,11 @@
-// 檔案用途：以合成假資料離線驗證「Review 糾正 → 確定性規則」編譯器之跨 PR 去重門檻、三種規則骨架語法安全性、反注入跳脫與符號連結防護；所在層：單元測試；主要關聯：scripts/finding-to-rule.mjs、docs/rfc-finding-to-rule.md。
+// 檔案用途：以合成假資料離線驗證「Review 糾正 → 確定性規則」編譯器之跨 PR 去重門檻、全序確定性、六語 CLI、三種規則骨架語法安全性、反注入跳脫與檔案系統防護；所在層：單元測試；主要關聯：scripts/finding-to-rule.mjs、docs/rfc-finding-to-rule.md。
 
 import {
+  chmodSync,
+  linkSync,
   lstatSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -15,15 +18,24 @@ import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { expect, test } from 'bun:test';
 import {
+  cliText,
   compileFindingsToRules,
+  detectLocale,
   InputError,
   main,
   MAX_INPUT_BYTES,
+  MAX_JSON_DEPTH,
+  MAX_MANIFEST_SKIPPED,
+  MAX_OUTPUT_FILE_BYTES,
+  MAX_RECORDED_PR_IDS,
   parseCliArgs,
   parseFindingBundle,
   parseStrictJson,
+  readBoundedRegularFile,
   serializeInertJson,
+  SUPPORTED_LOCALES,
   TARGET_KINDS,
+  writeProposalsToDir,
 } from '../../scripts/finding-to-rule.mjs';
 
 const WORKTREE_ROOT = resolve(import.meta.dir, '../..');
@@ -61,7 +73,7 @@ function extractRuleSpecWithoutExecuting(content: string): Record<string, unknow
   return JSON.parse(rawJson);
 }
 
-test('recurrence threshold: skips single occurrence and noisy same-PR repeats, promotes distinct PRs deterministically', () => {
+test('recurrence threshold & total-order permutation invariance: skips single/same-PR repeats, classifies multi-PR below-threshold accurately, and is order-independent on category', () => {
   const bundle = {
     schemaVersion: 1,
     repository: 'acme-synth/demo-app',
@@ -76,7 +88,7 @@ test('recurrence threshold: skips single occurrence and noisy same-PR repeats, p
         title: 'Single PR observation should not promote prematurely',
         remediation: 'Narrow the function parameter type at the boundary.',
       },
-      // 同一 PR 重複出現三次（混合 #105、105 與大小寫倉庫前綴）：必須折疊為 1 個 distinct PR 並以 single_pr_repeat 跳過。
+      // 同一 PR 重複出現四次（混合 #105、105、倉庫前綴與 pr-105）：必須折疊為 1 個 distinct PR 並以 single_pr_repeat 跳過。
       {
         prId: '#105',
         ruleKey: 'noisy-single-pr-rule',
@@ -113,13 +125,13 @@ test('recurrence threshold: skips single occurrence and noisy same-PR repeats, p
         title: 'Repeated comment inside one noisy PR',
         remediation: 'Validate lstatSync before opening file.',
       },
-      // 跨兩個不同 PR (#201, #202) 出現：應晉升為規則提案，且取最高嚴重度 P0。
+      // 跨兩個不同 PR (#201, #202) 出現（且 #201 內有兩筆僅在 category 不同的同權重紀錄）：應晉升且無論輸入順序為何皆選出 alpha-io-safety。
       {
         prId: '#202',
         ruleKey: 'require-nofollow-read',
         targetKind: 'contract-test',
         severity: 'P2',
-        category: 'io-safety',
+        category: 'zeta-io-safety',
         title: 'File reader skips O_NOFOLLOW flag',
         remediation: 'Open untrusted paths with O_RDONLY | O_NOFOLLOW and verify fstatSync(fd).isFile().',
         filePath: 'src/reader-b.ts',
@@ -129,7 +141,18 @@ test('recurrence threshold: skips single occurrence and noisy same-PR repeats, p
         ruleKey: 'require-nofollow-read',
         targetKind: 'contract-test',
         severity: 'P0',
-        category: 'io-safety',
+        category: 'zeta-io-safety',
+        title: 'File reader must enforce O_NOFOLLOW and byte limit',
+        remediation: 'Check lstatSync size limit first, then open with O_NOFOLLOW and re-verify fstatSync.',
+        patternHint: 'readFileSync(',
+        filePath: 'src/reader-a.ts',
+      },
+      {
+        prId: '#201',
+        ruleKey: 'require-nofollow-read',
+        targetKind: 'contract-test',
+        severity: 'P0',
+        category: 'alpha-io-safety',
         title: 'File reader must enforce O_NOFOLLOW and byte limit',
         remediation: 'Check lstatSync size limit first, then open with O_NOFOLLOW and re-verify fstatSync.',
         patternHint: 'readFileSync(',
@@ -141,7 +164,7 @@ test('recurrence threshold: skips single occurrence and noisy same-PR repeats, p
   const report = compileFindingsToRules(bundle, { minCount: 2 });
   expect(report.requiresHumanReview).toBe(true);
   expect(report.summary).toEqual({
-    totalFindings: 7,
+    totalFindings: 8,
     distinctGroups: 3,
     promotedCount: 1,
     skippedCount: 2,
@@ -152,7 +175,9 @@ test('recurrence threshold: skips single occurrence and noisy same-PR repeats, p
   expect(promoted.ruleKey).toBe('require-nofollow-read');
   expect(promoted.targetKind).toBe('contract-test');
   expect(promoted.severity).toBe('P0');
+  expect(promoted.category).toBe('alpha-io-safety');
   expect(promoted.distinctPrCount).toBe(2);
+  expect(promoted.totalOccurrences).toBe(3);
   expect(promoted.distinctPrIds).toEqual(['#201', '#202']);
   expect(promoted.observedPaths).toEqual(['src/reader-a.ts', 'src/reader-b.ts']);
   expect(promoted.suggestedFileName).toBe('require-nofollow-read.contract.test.mjs');
@@ -176,12 +201,39 @@ test('recurrence threshold: skips single occurrence and noisy same-PR repeats, p
     },
   ]);
 
-  // 提高門檻至 --min-count 3 時，2 個 distinct PR 亦不應晉升。
+  // 提高門檻至 --min-count 3 時：
+  // - noisy-single-pr-rule (distinctPrCount=1, totalOccurrences=4 >= 3) 應維持 single_pr_repeat；
+  // - require-nofollow-read (distinctPrCount=2, totalOccurrences=3 >= 3) 跨了 2 個 PR，必須標為 below_min_count 而非誤標為 single_pr_repeat！
   const stricter = compileFindingsToRules(bundle, { minCount: 3 });
   expect(stricter.proposals.length).toBe(0);
-  expect(stricter.skipped.length).toBe(3);
+  expect(stricter.skipped).toEqual([
+    {
+      ruleKey: 'noisy-single-pr-rule',
+      targetKind: 'cli-check',
+      reason: 'single_pr_repeat',
+      distinctPrCount: 1,
+      totalOccurrences: 4,
+      distinctPrIds: ['#105'],
+    },
+    {
+      ruleKey: 'require-nofollow-read',
+      targetKind: 'contract-test',
+      reason: 'below_min_count',
+      distinctPrCount: 2,
+      totalOccurrences: 3,
+      distinctPrIds: ['#201', '#202'],
+    },
+    {
+      ruleKey: 'single-occurrence-check',
+      targetKind: 'eslint-rule',
+      reason: 'below_min_count',
+      distinctPrCount: 1,
+      totalOccurrences: 1,
+      distinctPrIds: ['#101'],
+    },
+  ]);
 
-  // 將輸入陣列完全反轉後重編譯，輸出的 JSON 位元組必須 100% 相同（順序無關確定性）。
+  // 將輸入陣列完全反轉後重編譯（讓 alpha-io-safety 與 zeta-io-safety 順序對調），輸出位元組仍須 100% 相同。
   const reversedBundle = {
     ...bundle,
     findings: [...bundle.findings].reverse(),
@@ -190,7 +242,7 @@ test('recurrence threshold: skips single occurrence and noisy same-PR repeats, p
   expect(JSON.stringify(reversedReport)).toBe(JSON.stringify(report));
 });
 
-test('emits all 3 targetKind stubs with valid ESM syntax and concrete agent remediation guidance', async () => {
+test('emits all 3 targetKind stubs with valid ESM syntax, concrete remediation guidance, and 6-locale cli-check nextStep', async () => {
   const dir = makeTempDir();
   try {
     const findings = TARGET_KINDS.flatMap((targetKind) => [
@@ -225,9 +277,7 @@ test('emits all 3 targetKind stubs with valid ESM syntax and concrete agent reme
       expect(extractedSpec.ruleKey).toBe(proposal.ruleKey);
       expect(extractedSpec.remediation).toBe(proposal.remediation);
 
-      // 對已知安全的合成測試骨架驗證其匯出契約與結構化 remediation 訊息。
       if (proposal.targetKind === 'contract-test') {
-        // 以真實的 node --test 執行生成的契約測試檔，確認 top-level todo 測試與 evaluateContract 匯出皆可於 Node ESM 獨立運作。
         const nodeTestRun = spawnSync('node', ['--test', stubPath], {
           cwd: WORKTREE_ROOT,
           encoding: 'utf8',
@@ -260,15 +310,25 @@ test('emits all 3 targetKind stubs with valid ESM syntax and concrete agent reme
         if (proposal.targetKind === 'eslint-rule') {
           expect(mod.eslintRule.meta.type).toBe('problem');
           expect(mod.eslintRule.meta.messages.violation).toContain('Remediation: Replace implicit fallback');
-          // 確認 {{placeholder}} 已被安全拆開，不會在 ESLint 觸發缺漏 placeholder 錯誤。
           expect(mod.eslintRule.meta.messages.violation).not.toContain('{{placeholder}}');
           expect(mod.eslintRule.meta.messages.violation).toContain('{ {placeholder} }');
           expect(mod.flatConfigPlugin.rules[proposal.ruleKey]).toBe(mod.eslintRule);
         } else if (proposal.targetKind === 'cli-check') {
           expect(mod.PROPOSAL_CONFIGURED).toBe(false);
-          const unconfiguredOut: string[] = [];
-          expect(mod.runCliCheck({}, (line: string) => unconfiguredOut.push(line))).toBe(1);
-          expect(JSON.parse(unconfiguredOut[0]!).status).toBe('unconfigured_proposal');
+          const distinctNextSteps = new Set<string>();
+          for (const locale of SUPPORTED_LOCALES) {
+            const unconfiguredOut: string[] = [];
+            expect(mod.runCliCheck({ locale }, (line: string) => unconfiguredOut.push(line))).toBe(1);
+            const parsedUnconf = JSON.parse(unconfiguredOut[0]!);
+            expect(parsedUnconf.status).toBe('unconfigured_proposal');
+            expect(parsedUnconf.actionRequired).toBe('configure_detector');
+            expect(parsedUnconf.locale).toBe(locale);
+            expect(typeof parsedUnconf.nextStep).toBe('string');
+            expect(parsedUnconf.nextStep.length).toBeGreaterThan(10);
+            distinctNextSteps.add(parsedUnconf.nextStep);
+          }
+          expect(distinctNextSteps.size).toBe(6);
+          expect(() => mod.runCliCheck({ locale: 'fr' }, () => {})).toThrow(RangeError);
 
           const passOut: string[] = [];
           expect(mod.runCliCheck({ configured: true, violations: [] }, (line: string) => passOut.push(line))).toBe(0);
@@ -286,7 +346,6 @@ test('emits all 3 targetKind stubs with valid ESM syntax and concrete agent reme
           expect(parsedFail.remediation).toContain('Replace implicit fallback');
           expect(parsedFail.violations.length).toBe(1);
 
-          // 直接以子行程執行未人工設定的 cli-check 提案檔時，必須 fail-closed 回傳 exit 1。
           const directRun = spawnSync('node', [stubPath], {
             cwd: WORKTREE_ROOT,
             encoding: 'utf8',
@@ -301,7 +360,7 @@ test('emits all 3 targetKind stubs with valid ESM syntax and concrete agent reme
   }
 });
 
-test('injection resistance: safely escapes hostile prose tokens without executing and rejects bidi/control/traversal/__proto__', () => {
+test('injection, Unicode Tag smuggling, JSON depth cap, and repo-omitted prId mixing defenses fail closed', () => {
   const dir = makeTempDir();
   try {
     const hostileTitle = [
@@ -349,7 +408,6 @@ test('injection resistance: safely escapes hostile prose tokens without executin
     expect(report.proposals.length).toBe(3);
 
     for (const proposal of report.proposals) {
-      // 重要：此處僅呼叫 node --check 與 JSON.parse 驗證，絕不 import() 或執行不可信對抗樣本。
       assertValidMjsSyntaxWithoutExecuting(dir, proposal.suggestedFileName, proposal.content);
       const spec = extractRuleSpecWithoutExecuting(proposal.content);
       expect(spec.title).toBe(hostileTitle);
@@ -360,7 +418,7 @@ test('injection resistance: safely escapes hostile prose tokens without executin
     rmSync(dir, { recursive: true, force: true });
   }
 
-  // 驗證重複鍵（含 Unicode \uXXXX 編碼別名）與任意深度的 own __proto__ 一律被 parseStrictJson 拒絕。
+  // 驗證重複鍵（含 Unicode \uXXXX 編碼別名）、own __proto__ 與超過 MAX_JSON_DEPTH 的深層巢狀結構皆拋出 InputError（非 RangeError）。
   expect(() => parseStrictJson('{"schemaVersion":1,"schemaVersion":1,"findings":[]}')).toThrow(InputError);
   expect(() => parseStrictJson('{"schemaVersion":1,"\\u0073chemaVersion":1,"findings":[]}')).toThrow(InputError);
   expect(() => parseStrictJson('{"schemaVersion":1,"__proto__":{},"findings":[]}')).toThrow(InputError);
@@ -368,6 +426,13 @@ test('injection resistance: safely escapes hostile prose tokens without executin
   expect(() =>
     parseStrictJson('{"schemaVersion":1,"findings":[{"__proto__":{},"prId":"#1","ruleKey":"abc","targetKind":"cli-check","title":"t","remediation":"r"}]}'),
   ).toThrow(InputError);
+
+  const exactDepthJson = `${'['.repeat(MAX_JSON_DEPTH)}${']'.repeat(MAX_JSON_DEPTH)}`;
+  expect(Array.isArray(parseStrictJson(exactDepthJson))).toBe(true);
+  const deepArrays = `${'['.repeat(100)}${']'.repeat(100)}`;
+  const deepObjects = `${'{"a":'.repeat(100)}1${'}'.repeat(100)}`;
+  expect(() => parseStrictJson(deepArrays)).toThrow(InputError);
+  expect(() => parseStrictJson(deepObjects)).toThrow(InputError);
 
   const validBase = {
     prId: '#1',
@@ -395,9 +460,18 @@ test('injection resistance: safely escapes hostile prose tokens without executin
     { ...validBase, targetKind: 'shell-command' },
     { ...validBase, targetKind: 'github-workflow' },
     { ...validBase, targetKind: '' },
-    // Bidi 雙向控制碼、零寬隱形字元、行分隔符與裸 CR / C0 控制碼
+    // Bidi、Unicode Tag 區塊 ASCII 走私 (U+E0000..E007F)、Variation Selectors、CGJ、MVS、韓文/高棉文隱形填充字元、私用區、孤立代理對與控制碼
     { ...validBase, title: 'Trojan \u202e source' },
     { ...validBase, title: 'Isolate \u2066 spoofing' },
+    { ...validBase, title: 'Tag smuggling \u{E0049}\u{E0067}\u{E006E}' },
+    { ...validBase, remediation: 'Tag cancel \u{E007F} hidden' },
+    { ...validBase, remediation: 'Variation selector \ufe00 and \u{E0100}' },
+    { ...validBase, remediation: 'Mongolian vowel sep \u180e and CGJ \u034f' },
+    { ...validBase, remediation: 'Hangul filler \u115f \u1160 \u3164 \uffa0' },
+    { ...validBase, remediation: 'Khmer inherent \u17b4 \u17b5' },
+    { ...validBase, remediation: 'Interlinear \ufff9 annotation' },
+    { ...validBase, remediation: 'Private use \ue000 char' },
+    { ...validBase, remediation: 'Lone surrogate \ud800 code unit' },
     { ...validBase, remediation: 'Zero width \u200b hidden' },
     { ...validBase, remediation: 'BOM \ufeff char' },
     { ...validBase, remediation: 'Line sep \u2028 injection' },
@@ -433,6 +507,35 @@ test('injection resistance: safely escapes hostile prose tokens without executin
     }),
   ).toThrow(InputError);
 
+  // 當 bundle 省略 repository 時，嚴禁混用裸編號 (#7) 與帶倉庫編號 (acme-synth/demo-app#7) 或混入不同倉庫，防止同一 PR 被算成 2 次！
+  expect(() =>
+    parseFindingBundle({
+      schemaVersion: 1,
+      findings: [
+        { ...validBase, prId: '#7' },
+        { ...validBase, prId: 'acme-synth/demo-app#7' },
+      ],
+    }),
+  ).toThrow(InputError);
+  expect(() =>
+    parseFindingBundle({
+      schemaVersion: 1,
+      findings: [
+        { ...validBase, prId: 'acme-synth/demo-app#7' },
+        { ...validBase, prId: '#7' },
+      ],
+    }),
+  ).toThrow(InputError);
+  expect(() =>
+    parseFindingBundle({
+      schemaVersion: 1,
+      findings: [
+        { ...validBase, prId: 'acme-synth/demo-app#7' },
+        { ...validBase, prId: 'other-org/other-repo#8' },
+      ],
+    }),
+  ).toThrow(InputError);
+
   // 稀疏陣列與錯誤 schemaVersion 亦須 fail-closed。
   const sparse: unknown[] = [];
   sparse[1] = validBase;
@@ -440,7 +543,102 @@ test('injection resistance: safely escapes hostile prose tokens without executin
   expect(() => parseFindingBundle({ schemaVersion: 2, findings: [] })).toThrow(InputError);
 });
 
-test('CLI dry-run stdout JSON, safe --out-dir file emission, oversized rejection, and symlink rejection', () => {
+test('6-locale CLI parity: en, zh, id, ja, ko, es help, summary messages, error prefixes, and locale detection', () => {
+  expect(detectLocale('zh_TW.UTF-8')).toBe('zh');
+  expect(detectLocale('id-ID')).toBe('id');
+  expect(detectLocale('ja_JP.UTF-8')).toBe('ja');
+  expect(detectLocale('ko_KR.UTF-8')).toBe('ko');
+  expect(detectLocale('es_ES.UTF-8')).toBe('es');
+  expect(detectLocale('en_US.UTF-8')).toBe('en');
+  expect(detectLocale('zhfake')).toBe('en');
+  expect(detectLocale('')).toBe('en');
+
+  const dir = makeTempDir();
+  try {
+    const inputPath = join(dir, 'findings-i18n.json');
+    writeFileSync(
+      inputPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        repository: 'acme-synth/i18n-app',
+        findings: [
+          {
+            prId: '#1',
+            ruleKey: 'check-locale-parity',
+            targetKind: 'cli-check',
+            title: 'Missing localized CLI string',
+            remediation: 'Add en, zh, id, ja, ko, and es translations in the same change.',
+          },
+          {
+            prId: '#2',
+            ruleKey: 'check-locale-parity',
+            targetKind: 'cli-check',
+            title: 'Missing localized CLI string',
+            remediation: 'Add en, zh, id, ja, ko, and es translations in the same change.',
+          },
+        ],
+      }),
+      'utf8',
+    );
+
+    const seenHelps = new Set<string>();
+    const seenDrySummaries = new Set<string>();
+    const seenErrors = new Set<string>();
+
+    for (const locale of SUPPORTED_LOCALES) {
+      const helpOutA: string[] = [];
+      expect(main(['--help', '--locale', locale], { stdout: (l: string) => helpOutA.push(l), stderr: () => {} })).toBe(0);
+      expect(helpOutA[0]).toBe(cliText('help', locale));
+      seenHelps.add(helpOutA[0]!);
+
+      const helpOutB: string[] = [];
+      expect(main(['--locale', locale, '-h'], { stdout: (l: string) => helpOutB.push(l), stderr: () => {} })).toBe(0);
+      expect(helpOutB[0]).toBe(cliText('help', locale));
+
+      const dryOut: string[] = [];
+      expect(
+        main(['--input', inputPath, '--locale', locale], {
+          stdout: (l: string) => dryOut.push(l),
+          stderr: () => {},
+        }),
+      ).toBe(0);
+      const parsedDry = JSON.parse(dryOut[0]!);
+      expect(parsedDry.locale).toBe(locale);
+      expect(parsedDry.message).toBe(cliText('dryRunSummary', locale));
+      seenDrySummaries.add(parsedDry.message);
+
+      const errOut: string[] = [];
+      expect(
+        main(['--input', inputPath, '--locale', locale, '--min-count', '0'], {
+          stdout: () => {},
+          stderr: (l: string) => errOut.push(l),
+        }),
+      ).toBe(2);
+      const parsedErr = JSON.parse(errOut[0]!);
+      expect(parsedErr.locale).toBe(locale);
+      expect(parsedErr.field).toBe('min-count');
+      expect(parsedErr.message).toContain(cliText('invalidInput', locale));
+      seenErrors.add(parsedErr.message);
+    }
+
+    expect(seenHelps.size).toBe(6);
+    expect(seenDrySummaries.size).toBe(6);
+    expect(seenErrors.size).toBe(6);
+    expect(() => cliText('help', 'fr')).toThrow(RangeError);
+    expect(() => cliText('__proto__', 'en')).toThrow(RangeError);
+
+    // 不支援的語系（如 fr）必須回傳 exit 2 並標記 field: 'locale'。
+    const badLocErr: string[] = [];
+    expect(
+      main(['--help', '--locale', 'fr'], { stdout: () => {}, stderr: (l: string) => badLocErr.push(l) }),
+    ).toBe(2);
+    expect(JSON.parse(badLocErr[0]!).field).toBe('locale');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('CLI dry-run, atomic all-or-nothing --out-dir writes, hardlink/symlink/fchmod hardening, and bounded readSync', () => {
   const dir = makeTempDir();
   try {
     const inputPath = join(dir, 'findings.json');
@@ -470,7 +668,7 @@ test('CLI dry-run stdout JSON, safe --out-dir file emission, oversized rejection
     };
     writeFileSync(inputPath, JSON.stringify(payload, null, 2), 'utf8');
 
-    // 1. 以獨立 Node 子行程執行預設 dry-run 模式：輸出純 JSON 至 stdout 且不寫入任何檔案。
+    // 1. 獨立 Node 子行程預設 dry-run 模式。
     const dryRun = spawnSync('node', [SCRIPT_PATH, '--input', inputPath], {
       cwd: WORKTREE_ROOT,
       encoding: 'utf8',
@@ -482,12 +680,22 @@ test('CLI dry-run stdout JSON, safe --out-dir file emission, oversized rejection
     expect(dryParsed.summary.promotedCount).toBe(1);
     expect(dryParsed.proposals[0].suggestedFileName).toBe('no-bot-slash-trigger.cli-check.mjs');
 
-    // 2. 寫入明確的非符號連結輸出目錄：產生提案骨架與 manifest，且檔案權限不含執行位元。
+    // 2. 寫入明確的非符號連結輸出目錄，且預先存在 0o755 一般檔案時覆寫後會以 fchmodSync 收緊回 0o600。
     const outDir = join(dir, 'proposals-out');
+    expect(
+      main(['--input', inputPath, '--format', 'files', '--out-dir', outDir], {
+        stdout: () => {},
+        stderr: () => {},
+      }),
+    ).toBe(0);
+    const emittedStubPath = join(outDir, 'no-bot-slash-trigger.cli-check.mjs');
+    chmodSync(emittedStubPath, 0o755);
+    expect(lstatSync(emittedStubPath).mode & 0o777).toBe(0o755);
+
     const outLines: string[] = [];
     const errLines: string[] = [];
     expect(
-      main(['--input', inputPath, '--format', 'files', '--out-dir', outDir], {
+      main(['--input', inputPath, '--format', 'files', '--out-dir', outDir, '--locale', 'zh'], {
         stdout: (l: string) => outLines.push(l),
         stderr: (l: string) => errLines.push(l),
       }),
@@ -495,30 +703,29 @@ test('CLI dry-run stdout JSON, safe --out-dir file emission, oversized rejection
     expect(errLines).toEqual([]);
     const writtenSummary = JSON.parse(outLines[0]!);
     expect(writtenSummary.dryRun).toBe(false);
+    expect(writtenSummary.locale).toBe('zh');
     expect(writtenSummary.writtenFiles).toEqual([
       'no-bot-slash-trigger.cli-check.mjs',
       'proposals.manifest.json',
     ]);
 
-    const emittedStubPath = join(outDir, 'no-bot-slash-trigger.cli-check.mjs');
     const stubStat = lstatSync(emittedStubPath);
     expect(stubStat.isFile()).toBe(true);
     expect(stubStat.isSymbolicLink()).toBe(false);
-    expect(stubStat.mode & 0o111).toBe(0);
+    expect(stubStat.mode & 0o777).toBe(0o600);
 
-    // 3. 拒絕符號連結 --input 檔案。
+    // 3. 拒絕符號連結 --input 檔案與 --out-dir 目錄。
     const symlinkInput = join(dir, 'findings-link.json');
     symlinkSync(inputPath, symlinkInput);
     expect(main(['--input', symlinkInput], { stdout: () => {}, stderr: () => {} })).toBe(2);
 
-    // 4. 拒絕符號連結 --out-dir 目錄。
     const symlinkOutDir = join(dir, 'out-link');
     symlinkSync(outDir, symlinkOutDir);
     expect(
       main(['--input', inputPath, '--out-dir', symlinkOutDir], { stdout: () => {}, stderr: () => {} }),
     ).toBe(2);
 
-    // 5. 拒絕 --out-dir 內預先存在的同名符號連結目標檔，且不得汙染被連結的外部檔案。
+    // 4. 拒絕 --out-dir 內預先存在的同名符號連結目標檔與硬連結目標檔（nlink > 1），且皆不得汙染外部檔案。
     const cleanOutDir = join(dir, 'clean-out');
     const victimFile = join(dir, 'victim.txt');
     writeFileSync(victimFile, 'DO_NOT_OVERWRITE', 'utf8');
@@ -533,22 +740,104 @@ test('CLI dry-run stdout JSON, safe --out-dir file emission, oversized rejection
     ).toBe(2);
     expect(readFileSync(victimFile, 'utf8')).toBe('DO_NOT_OVERWRITE');
 
-    // 6. 拒絕超過 1 MB 的超大輸入檔。
+    rmSync(plantedTarget);
+    linkSync(victimFile, plantedTarget);
+    expect(lstatSync(plantedTarget).nlink).toBe(2);
+    expect(
+      main(['--input', inputPath, '--out-dir', cleanOutDir], { stdout: () => {}, stderr: () => {} }),
+    ).toBe(2);
+    expect(readFileSync(victimFile, 'utf8')).toBe('DO_NOT_OVERWRITE');
+
+    // 5. 全有或全無預檢：當批次中第 2 個提案超過 MAX_OUTPUT_FILE_BYTES 時，必須拋出 stub.size 且第 1 個檔案亦不得寫入磁碟。
+    const atomicDir = join(dir, 'atomic-empty-dir');
+    const baseReport = compileFindingsToRules(payload, { minCount: 2 });
+    const oversizedReport = {
+      ...baseReport,
+      proposals: [
+        baseReport.proposals[0]!,
+        {
+          ...baseReport.proposals[0]!,
+          ruleKey: 'second-oversized-stub',
+          suggestedFileName: 'second-oversized-stub.cli-check.mjs',
+          content: 'x'.repeat(MAX_OUTPUT_FILE_BYTES + 32),
+        },
+      ],
+    };
+    let caughtField = '';
+    try {
+      writeProposalsToDir(oversizedReport, atomicDir);
+    } catch (err) {
+      if (err instanceof InputError) caughtField = err.field;
+    }
+    expect(caughtField).toBe('stub.size');
+    expect(() => lstatSync(atomicDir)).toThrow();
+
+    // 6. 高基數 distinctPrIds (> 50) 與大量 skipped (> 200) 時，manifest 與 distinctPrIds 皆受安全上限截斷且可完整寫出。
+    const manyFindings = [];
+    for (let p = 1; p <= 60; p++) {
+      manyFindings.push({
+        prId: `#${p}`,
+        ruleKey: 'high-cardinality-rule',
+        targetKind: 'eslint-rule',
+        title: 'Recurring pattern across 60 PRs',
+        remediation: 'Apply canonical boundary validator.',
+      });
+    }
+    for (let s = 1; s <= 215; s++) {
+      manyFindings.push({
+        prId: `#${1000 + s}`,
+        ruleKey: `one-off-rule-${s}`,
+        targetKind: 'cli-check',
+        title: 'Single PR observation',
+        remediation: 'No promotion expected.',
+      });
+    }
+    const boundedReport = compileFindingsToRules({ schemaVersion: 1, findings: manyFindings }, { minCount: 2 });
+    expect(boundedReport.proposals.length).toBe(1);
+    expect(boundedReport.proposals[0]!.distinctPrCount).toBe(60);
+    expect(boundedReport.proposals[0]!.distinctPrIds.length).toBe(MAX_RECORDED_PR_IDS);
+    const boundedDir = join(dir, 'bounded-out');
+    writeProposalsToDir(boundedReport, boundedDir);
+    const writtenManifest = JSON.parse(readFileSync(join(boundedDir, 'proposals.manifest.json'), 'utf8'));
+    expect(writtenManifest.skipped.length).toBe(MAX_MANIFEST_SKIPPED);
+    expect(writtenManifest.skippedOmittedCount).toBe(15);
+    expect(readdirSync(boundedDir).sort()).toEqual([
+      'high-cardinality-rule.eslint-rule.mjs',
+      'proposals.manifest.json',
+    ]);
+
+    // 7. readBoundedRegularFile 嚴格拒絕超過 maxBytes 與非法 UTF-8 位元組序列。
+    const smallCapFile = join(dir, '65bytes.txt');
+    writeFileSync(smallCapFile, 'a'.repeat(65), 'utf8');
+    expect(() => readBoundedRegularFile(smallCapFile, 64, 'input')).toThrow(InputError);
+
+    const badUtf8File = join(dir, 'bad-utf8.json');
+    writeFileSync(badUtf8File, Buffer.from([0x7b, 0xff, 0xfe, 0x7d]));
+    expect(() => readBoundedRegularFile(badUtf8File, 1024, 'input')).toThrow(InputError);
+
     const hugePath = join(dir, 'huge.json');
     writeFileSync(hugePath, ' '.repeat(MAX_INPUT_BYTES + 16), 'utf8');
     expect(statSync(hugePath).size).toBeGreaterThan(MAX_INPUT_BYTES);
     expect(main(['--input', hugePath], { stdout: () => {}, stderr: () => {} })).toBe(2);
 
-    // 7. 拒絕矛盾或未授權的 CLI 參數組合。
+    const deepJsonPath = join(dir, 'deep.json');
+    writeFileSync(deepJsonPath, `${'['.repeat(100)}${']'.repeat(100)}`, 'utf8');
+    const deepErr: string[] = [];
+    expect(main(['--input', deepJsonPath], { stdout: () => {}, stderr: (l: string) => deepErr.push(l) })).toBe(2);
+    expect(JSON.parse(deepErr[0]!).field).toBe('JSON');
+
+    // 8. 拒絕矛盾或未授權的 CLI 參數組合。
     const badArgvs = [
       [],
       ['--help', '--input', inputPath],
+      ['--help', '--locale', 'en', '--locale', 'zh'],
       ['--input', inputPath, '--input', inputPath],
       ['--input', inputPath, '--min-count', '0'],
       ['--input', inputPath, '--min-count', 'abc'],
       ['--input', inputPath, '--format', 'yaml'],
       ['--input', inputPath, '--format', 'json', '--out-dir', outDir],
       ['--input', inputPath, '--format', 'files'],
+      ['--input', inputPath, '--locale', 'fr'],
       ['--input', inputPath, '--execute'],
       ['--input', inputPath, '--auto-commit'],
       ['--input', '-'],
@@ -557,11 +846,6 @@ test('CLI dry-run stdout JSON, safe --out-dir file emission, oversized rejection
       expect(() => parseCliArgs(argv)).toThrow(InputError);
       expect(main(argv, { stdout: () => {}, stderr: () => {} })).toBe(2);
     }
-
-    // --help 單獨呼叫時正常輸出說明並回傳 0。
-    const helpOut: string[] = [];
-    expect(main(['--help'], { stdout: (l: string) => helpOut.push(l), stderr: () => {} })).toBe(0);
-    expect(helpOut[0]).toContain('Usage: node scripts/finding-to-rule.mjs');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

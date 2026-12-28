@@ -39,7 +39,7 @@ flowchart TD
 
 ### 2.1 Strict Input Bundle (`schemaVersion: 1`)
 
-`scripts/finding-to-rule.mjs` consumes a bounded regular JSON file (`<= 1,048,576` bytes) validated with a single-pass duplicate-key and `__proto__` detector (`parseStrictJson`) plus strict own-key allowlists (`assertOwnKeys`):
+`scripts/finding-to-rule.mjs` consumes a bounded regular JSON file (`<= 1,048,576` bytes) validated with a bounded `readSync` loop (`maxBytes + 1`, `O_NOFOLLOW | O_NONBLOCK`, strict UTF-8 decoding), a single-pass duplicate-key / `__proto__` / depth (`<= 64`) detector (`parseStrictJson`), and strict own-key allowlists (`assertOwnKeys`):
 
 ```json
 {
@@ -77,27 +77,27 @@ flowchart TD
 | Field | Required | Validation Rule | Security / Determinism Rationale |
 | --- | --- | --- | --- |
 | `schemaVersion` | Yes | Exact integer `1` | Explicit schema evolution; unknown versions fail closed |
-| `repository` | No | Canonical ASCII `owner/repo` | Enables canonical cross-format `prId` normalization |
+| `repository` | No | Canonical ASCII `owner/repo` | Binds bare `#N` / `PR-N` references to a single canonical repository |
 | `findings` | Yes | Dense array (`<= 10,000` records, no sparse holes) | Blocks sparse-array `map`/`every` bypasses and memory abuse |
-| `finding.prId` | Yes | Positive-integer PR ref (`"101"`, `"#101"`, `"PR-101"`, or `"owner/repo#101"` matching `repository` when set), no leading zeros, no control/invisible chars | Normalized case-insensitively (`101`, `#101`, `pr-101`, and `ACME-SYNTH/DEMO-APP#101` map to one canonical PR key; `0101` and conflicting repos fail closed) |
+| `finding.prId` | Yes | Positive-integer PR ref (`"101"`, `"#101"`, `"PR-101"`, or `"owner/repo#101"`), no leading zeros, no control/ignorable chars | When `repository` is set, all forms fold to `<repo>#<n>` and conflicting repos fail closed; when `repository` is omitted, mixing bare `#N` with `owner/repo#N` or mixing multiple repos fails closed so one PR can never count twice |
 | `finding.ruleKey` | Yes | `/^[a-z0-9]+(?:-[a-z0-9]+)*$/`, length `3..64`, not reserved (`prototype`, `constructor`, `tostring`, `valueof`) | Eliminates `../` path traversal, extension spoofing, uppercase collisions, and prototype keys |
 | `finding.targetKind` | Yes | `'eslint-rule' \| 'contract-test' \| 'cli-check'` | Closed allowlist of deterministic check shapes |
 | `finding.severity` | No | `'P0' \| 'P1' \| 'P2'` (default `'P1'`) | Orders canonical summary selection (`P0` precedes `P1` precedes `P2`) |
 | `finding.category` | No | `/^[a-z0-9]+(?:-[a-z0-9]+)*$/`, length `2..48` (default `'general'`) | Machine-sortable taxonomy tag (`type-safety`, `io-safety`, `trust-boundary`, `bot-hygiene`) |
-| `finding.title` | Yes | Non-blank `1..200` chars; `\n` allowed; bare `\r`, C0/C1 controls, and bidi/invisible chars rejected | Summarizes *what* invariant failed without terminal or Trojan Source spoofing |
-| `finding.remediation` | Yes | Non-blank `1..600` chars; `\n` allowed; bare `\r`, C0/C1 controls, and bidi/invisible chars rejected | Instructs the coding agent *how* to fix the violation and *why* |
-| `finding.patternHint` | No | Non-blank `1..200` chars; same control/bidi rejection | Inert hint for human rule authors; never passed to `eval` or `new RegExp` |
-| `finding.filePath` | No | Relative POSIX path `1..240` chars; no leading `/`, `..` segments, `\`, `\n`, controls, or invisibles | Records historical violation sites without path traversal |
+| `finding.title` | Yes | Non-blank `1..200` chars; `\n` allowed; bare `\r`, C0/C1 controls, and Unicode Default_Ignorable / format / bidi / filler chars rejected | Summarizes *what* invariant failed without terminal, Tag-smuggling, or Trojan Source spoofing |
+| `finding.remediation` | Yes | Non-blank `1..600` chars; `\n` allowed; bare `\r`, C0/C1 controls, and Unicode Default_Ignorable / format / bidi / filler chars rejected | Instructs the coding agent *how* to fix the violation and *why* |
+| `finding.patternHint` | No | Non-blank `1..200` chars; same control/ignorable rejection | Inert hint for human rule authors; never passed to `eval` or `new RegExp` |
+| `finding.filePath` | No | Relative POSIX path `1..240` chars; no leading `/`, `..` segments, `\`, `\n`, controls, or ignorables | Records historical violation sites without path traversal |
 
 ### 2.3 Distinct-PR Recurrence Grouping & Order Independence
 
 1. **Grouping key**: `(ruleKey, targetKind)`. The same `ruleKey` targeting two different check layers remains cleanly separated.
-2. **Same-PR deduplication**: Multiple findings within the same pull request count as **1** distinct PR occurrence. A noisy PR with five inline comments on the same anti-pattern yields `totalOccurrences: 5, distinctPrCount: 1` and is skipped with `reason: "single_pr_repeat"` when `--min-count` is `2`.
-3. **Order-independent canonicalization**: Within each group, member records are sorted by severity rank (`P0` < `P1` < `P2`) and deterministic UTF-16 code-unit tie-breakers (`canonicalPrKey`, `title`, `remediation`, `filePath`, `patternHint`) rather than host-dependent `localeCompare`. Permuting the input `findings` array yields **byte-identical** JSON and file outputs.
+2. **Same-PR deduplication**: Multiple findings within the same pull request count as **1** distinct PR occurrence (`distinctPrIds` records up to `50` sorted PR references while `distinctPrCount` tracks the exact total). When `distinctPrCount < minCount`, `reason` is `"single_pr_repeat"` strictly when `distinctPrCount === 1 && totalOccurrences >= minCount`, and `"below_min_count"` otherwise (for example, `2` distinct PRs under `--min-count 3`).
+3. **Total-order canonicalization**: Within each group, member records are sorted by severity rank (`P0` < `P1` < `P2`) and a complete chain of UTF-16 code-unit tie-breakers (`canonicalPrKey`, `category`, `title`, `remediation`, `filePath`, `patternHint`, `prId`) rather than host-dependent `localeCompare`. Permuting the input `findings` array yields **byte-identical** JSON and file outputs.
 
-## 3. Emitted Rule Targets & Agent Remediation Contract
+## 3. Emitted Rule Targets, 6-Locale Parity, and Agent Remediation Contract
 
-Every promoted check embeds a frozen metadata record `RULE_SPEC` and surfaces **agent-actionable remediation guidance** (`remediation`) directly in its failure output:
+Every promoted check embeds a frozen metadata record `RULE_SPEC` and surfaces **agent-actionable remediation guidance** (`remediation`) directly in its failure output, while all user-facing CLI text supports ReviewLatch's six locales (`en`, `zh`, `id`, `ja`, `ko`, `es`):
 
 1. **`eslint-rule` (`<ruleKey>.eslint-rule.mjs`)**:
    - Zero-dependency flat-config ESLint rule module exporting `RULE_SPEC`, `eslintRule`, `flatConfigPlugin`, and `default`.
@@ -108,8 +108,8 @@ Every promoted check embeds a frozen metadata record `RULE_SPEC` and surfaces **
    - Exports `formatAgentRemediation(locations)` and `evaluateContract(candidates)` so contract failures output exact repair instructions alongside offending file/line locations.
    - Registers its default test case with `{ todo: true }` so an unreviewed stub never claims false green coverage before a human implements the check predicate.
 3. **`cli-check` (`<ruleKey>.cli-check.mjs`)**:
-   - Zero-dependency Node/Bun script exporting `runCliCheck({ configured, violations }, write)`.
-   - **Fail-closed unconfigured default**: `PROPOSAL_CONFIGURED` starts as `false`. Running an unreviewed stub directly exits `1` with `"status": "unconfigured_proposal"` rather than silently exiting `0`.
+   - Zero-dependency Node/Bun script exporting `runCliCheck(options = {}, write = console.log)` where `options` accepts `{ configured, violations, locale }`.
+   - **Fail-closed unconfigured default**: `PROPOSAL_CONFIGURED` starts as `false`. Running an unreviewed stub directly exits `1` with `"status": "unconfigured_proposal"`, `"actionRequired": "configure_detector"`, and a localized `nextStep` message (`en`, `zh`, `id`, `ja`, `ko`, `es` via `options.locale` or `LC_ALL`/`LC_MESSAGES`/`LANG`) rather than silently exiting `0`.
    - Once human-reviewed and configured (`configured: true`), exits `0` (`"status": "pass"`) when `violations` is empty and exits `1` (`"status": "fail"`) with structured JSON remediation guidance when violations are found.
 
 ## 4. Trust Boundary & Architectural Invariants
@@ -123,14 +123,15 @@ Every promoted check embeds a frozen metadata record `RULE_SPEC` and surfaces **
 Because `title`, `remediation`, and `patternHint` originate from untrusted review text, code generation enforces three defense-in-depth layers:
 
 1. **Input rejection (fail closed)**:
-   - `lstatSync` + `O_NOFOLLOW` + `fstatSync` rejects symbolic links, FIFOs/devices, and inputs larger than `1,048,576` bytes.
-   - `parseStrictJson` rejects duplicate JSON keys and own `"__proto__"` keys at every nesting depth before `JSON.parse`.
-   - Bidi overrides/isolates (`U+202A`–`U+202E`, `U+2066`–`U+2069`, `U+061C`), zero-width/format characters (`U+00AD`, `U+200B`–`U+200F`, `U+2060`–`U+206F`, `U+FEFF`), JS line separators (`U+2028`, `U+2029`), bare `\r`, and C0/C1 control codes are rejected with `InputError`.
+   - `lstatSync` + `O_NOFOLLOW | O_NONBLOCK` + `fstatSync` + bounded `readSync` (`maxBytes + 1`) rejects symbolic links, FIFOs/devices, malformed UTF-8, and inputs exceeding `1,048,576` bytes (including files concurrently appended after `fstatSync`).
+   - `parseStrictJson` rejects duplicate JSON keys, own `"__proto__"` keys, and nesting deeper than `64` levels (`MAX_JSON_DEPTH`) with `InputError` before `JSON.parse`.
+   - Unicode `/[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Co}\p{Cs}\p{Zl}\p{Zp}\u115f\u1160\u3164\uffa0\u17b4\u17b5]/u` blocks Tag-block ASCII smuggling (`U+E0000`–`U+E007F`), variation selectors (`U+FE00`–`U+FE0F`, `U+E0100`–`U+E01EF`), bidi overrides/isolates (`U+202A`–`U+202E`, `U+2066`–`U+2069`, `U+061C`), zero-width/filler characters (`U+034F`, `U+180E`, `U+200B`–`U+200F`, Hangul/Khmer fillers), private-use/lone-surrogate code units, and `U+2028`/`U+2029`, alongside bare `\r` and C0/C1 control codes.
 2. **Data-only codegen (`serializeInertJson`)**:
    - Untrusted prose is **never** interpolated into JS comments (`// ...`, `/* ... */`), template literals (`` `...` ``), identifiers, or `RegExp` constructors. File headers interpolate only the validated `/^[a-z0-9]+(?:-[a-z0-9]+)*$/` `ruleKey` and closed-enum `targetKind`.
    - All finding metadata is serialized through `JSON.stringify` and then post-escaped so `` ` `` (`\u0060`), `$` (`\u0024`), `<` (`\u003c`), `>` (`\u003e`), `/*` (`\u002f*`), `*/` (`*\u002f`), `\u2028`, and `\u2029` never appear as raw token sequences in emitted source files while decoding to the exact original strings at runtime.
-3. **Output directory containment (`--out-dir`)**:
-   - Rejects symbolic-link output directories (`lstatSync(outDir).isSymbolicLink()`), validates generated filenames against `/^[a-z0-9]+(?:-[a-z0-9]+)*\.(?:eslint-rule\.mjs|contract\.test\.mjs|cli-check\.mjs)$/` (plus `proposals.manifest.json`), checks `realpathSync(dirname(target)) === realpathSync(outDir)`, and opens each file with `O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW` (`0o600`).
+3. **All-or-nothing pre-flight & output directory containment (`--out-dir`)**:
+   - Pre-renders and byte-checks every stub (`<= 262,144` bytes) and bounded `proposals.manifest.json` (`<= 1,048,576` bytes, capping `skipped` at `200` entries with `skippedOmittedCount`) in memory and pre-checks all target paths before opening the first output file, preventing partial disk writes.
+   - Rejects symbolic-link output directories (`lstatSync(outDir).isSymbolicLink()`), validates generated filenames against `/^[a-z0-9]+(?:-[a-z0-9]+)*\.(?:eslint-rule\.mjs|contract\.test\.mjs|cli-check\.mjs)$/` (plus `proposals.manifest.json`), verifies `realpathSync(dirname(targetPath)) === realOutDir`, opens with `O_WRONLY | O_CREAT | O_NOFOLLOW` (omitting `O_TRUNC` until descriptor validation passes), verifies `fstatSync(fd).isFile() && fstat.nlink === 1` so even a TOCTOU-planted hardlink cannot be truncated, and enforces `fchmodSync(fd, 0o600)` + `ftruncateSync(fd, 0)` on the open descriptor.
 
 ## 6. CLI Usage & Honest Phase 1 Limitations
 
@@ -138,8 +139,9 @@ Because `title`, `remediation`, and `patternHint` originate from untrusted revie
 # Dry-run (default): emit deterministic JSON proposal bundle to stdout, zero disk writes
 node scripts/finding-to-rule.mjs --input examples-or-exported-findings.json
 
-# Custom recurrence threshold (require >= 3 distinct PRs before proposing promotion)
-node scripts/finding-to-rule.mjs --input findings.json --min-count 3 --format json
+# Localized help and summary messages (en | zh | id | ja | ko | es)
+node scripts/finding-to-rule.mjs --help --locale zh
+node scripts/finding-to-rule.mjs --input findings.json --min-count 3 --format json --locale ja
 
 # Write mode 0600 proposal stubs + manifest into an explicit non-symlink directory
 node scripts/finding-to-rule.mjs --input findings.json --format files --out-dir ./tmp-rule-proposals

@@ -11,7 +11,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - name: Run read-only garden drift check
@@ -27,7 +27,14 @@ jobs:
             const reportPath = process.env.REPORT_FILE;
             const exitCode = Number(process.env.CHECK_EXIT || "0");
             const summaryPath = process.env.GITHUB_STEP_SUMMARY;
-            const esc = (v) => String(v ?? "").replace(/\|/g, "\\|").replace(/[\r\n]+/g, " ");
+            // 同時跳脫 HTML 實體、反引號與表格直線，防止檔名或訊息含反引號時破壞 Markdown 表格與 code span。
+            const esc = (v) => String(v ?? "")
+              .replace(/&/g, "&amp;")
+              .replace(/`/g, "&#96;")
+              .replace(/</g, "&lt;")
+              .replace(/>/g, "&gt;")
+              .replace(/\|/g, "\\|")
+              .replace(/[\r\n]+/g, " ");
 
             let md = [];
             if (!fs.existsSync(reportPath) || exitCode === 2) {
@@ -49,7 +56,7 @@ jobs:
                 md.push("| Code | Location | Message | Remediation |");
                 md.push("| --- | --- | --- | --- |");
                 for (const f of report.findings) {
-                  md.push(`| \`${esc(f.code)}\` | \`${esc(f.path)}:${esc(f.line)}\` | ${esc(f.message)} | ${esc(f.remediation)} |`);
+                  md.push(`| <code>${esc(f.code)}</code> | <code>${esc(f.path)}:${esc(f.line)}</code> | ${esc(f.message)} | ${esc(f.remediation)} |`);
                 }
               }
             }

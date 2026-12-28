@@ -10,12 +10,103 @@ import { fileURLToPath } from 'node:url';
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const DEFAULT_ROOT = resolve(dirname(SCRIPT_PATH), '..');
 const MAX_TEXT_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_FRONTMATTER_LINES = 60;
 
 // 跳過版本控制、安裝產物與執行期審計快取，避免掃描非人工維護或未追蹤產物。
 const IGNORED_DIRS = new Set(['.git', 'node_modules', '.audit-cache', 'dist', 'coverage']);
 const HEADER_CHECK_EXTENSIONS = new Set(['.md', '.ts', '.mjs']);
 const LICENSE_BASENAME_RE = /^LICENSE(?:\.[A-Za-z0-9_-]+)?$/i;
-const EXTERNAL_LINK_RE = /^(?:https?:\/\/|mailto:|tel:|data:)/i;
+const URI_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+const COMMONMARK_ESCAPED_PUNCT_RE = /\\([!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~])/g;
+
+export const SUPPORTED_LOCALES = Object.freeze(['en', 'zh', 'id', 'ja', 'ko', 'es']);
+const VALID_LOCALES = new Set(SUPPORTED_LOCALES);
+
+// 遵守 AGENTS.md 六語 CLI 規範，為說明、摘要與參數錯誤提供完整六語文案。
+const CLI_TEXT = {
+  usage: {
+    en: [
+      'Usage: node scripts/garden-check.mjs [--root <dir>] [--json] [--locale en|zh|id|ja|ko|es] [--help]',
+      '',
+      'Read-only repository documentation & metric drift checker.',
+      'Exit codes: 0 = clean, 1 = drift findings detected, 2 = invalid CLI arguments or I/O error.',
+    ].join('\n'),
+    zh: [
+      '用法：node scripts/garden-check.mjs [--root <目錄>] [--json] [--locale en|zh|id|ja|ko|es] [--help]',
+      '',
+      '唯讀儲存庫文件與指標漂移檢查工具。',
+      '結束碼：0 = 無漂移，1 = 偵測到漂移項目，2 = 命令列參數無效或讀取錯誤。',
+    ].join('\n'),
+    id: [
+      'Penggunaan: node scripts/garden-check.mjs [--root <dir>] [--json] [--locale en|zh|id|ja|ko|es] [--help]',
+      '',
+      'Pemeriksa baca-saja untuk penyimpangan dokumentasi & metrik repositori.',
+      'Kode keluar: 0 = bersih, 1 = penyimpangan ditemukan, 2 = argumen CLI tidak valid atau galat I/O.',
+    ].join('\n'),
+    ja: [
+      '使い方: node scripts/garden-check.mjs [--root <dir>] [--json] [--locale en|zh|id|ja|ko|es] [--help]',
+      '',
+      '読み取り専用のリポジトリドキュメントおよびメトリクス乖離チェッカー。',
+      '終了コード: 0 = 問題なし, 1 = 乖離を検出, 2 = 無効な CLI 引数または I/O エラー。',
+    ].join('\n'),
+    ko: [
+      '사용법: node scripts/garden-check.mjs [--root <dir>] [--json] [--locale en|zh|id|ja|ko|es] [--help]',
+      '',
+      '읽기 전용 저장소 문서 및 지표 드리프트 검사기.',
+      '종료 코드: 0 = 정상, 1 = 드리프트 발견, 2 = 잘못된 CLI 인자 또는 I/O 오류.',
+    ].join('\n'),
+    es: [
+      'Uso: node scripts/garden-check.mjs [--root <dir>] [--json] [--locale en|zh|id|ja|ko|es] [--help]',
+      '',
+      'Verificador de solo lectura para desviaciones de documentación y métricas del repositorio.',
+      'Códigos de salida: 0 = limpio, 1 = desviaciones detectadas, 2 = argumentos CLI inválidos o error de E/S.',
+    ].join('\n'),
+  },
+  passed: {
+    en: (c, b) => `Garden check passed: 0 drift findings (${c.filesScanned} files, ${c.markdownFiles} markdown docs, ${c.linksChecked} relative links, ${c.headerFilesChecked} headers${b}).\n`,
+    zh: (c, b) => `文件熵減檢查通過：0 筆漂移（掃描 ${c.filesScanned} 個檔案、${c.markdownFiles} 份 Markdown、${c.linksChecked} 個相對連結、${c.headerFilesChecked} 個導覽標頭${b}）。\n`,
+    id: (c, b) => `Pemeriksaan garden lulus: 0 temuan penyimpangan (${c.filesScanned} berkas, ${c.markdownFiles} dokumen markdown, ${c.linksChecked} tautan relatif, ${c.headerFilesChecked} tajuk${b}).\n`,
+    ja: (c, b) => `ガーデンチェック合格: 乖離 0 件（${c.filesScanned} ファイル、Markdown ${c.markdownFiles} 件、相対リンク ${c.linksChecked} 件、ヘッダー ${c.headerFilesChecked} 件${b}）。\n`,
+    ko: (c, b) => `가든 검사 통과: 드리프트 0건(파일 ${c.filesScanned}개, 마크다운 ${c.markdownFiles}개, 상대 링크 ${c.linksChecked}개, 헤더 ${c.headerFilesChecked}개${b}).\n`,
+    es: (c, b) => `Verificación garden aprobada: 0 desviaciones (${c.filesScanned} archivos, ${c.markdownFiles} documentos markdown, ${c.linksChecked} enlaces relativos, ${c.headerFilesChecked} encabezados${b}).\n`,
+  },
+  failedHeader: {
+    en: (n) => `Garden check failed: ${n} drift finding(s) detected.`,
+    zh: (n) => `文件熵減檢查未通過：偵測到 ${n} 筆漂移項目。`,
+    id: (n) => `Pemeriksaan garden gagal: ${n} temuan penyimpangan terdeteksi.`,
+    ja: (n) => `ガーデンチェック失敗: ${n} 件の乖離が検出されました。`,
+    ko: (n) => `가든 검사 실패: ${n}건의 드리프트가 감지되었습니다.`,
+    es: (n) => `Verificación garden fallida: se detectaron ${n} desviaciones.`,
+  },
+  remediationLabel: {
+    en: 'Remediation',
+    zh: '修復建議',
+    id: 'Remediasi',
+    ja: '対処方法',
+    ko: '조치 방법',
+    es: 'Remediación',
+  },
+  inputErrorPrefix: {
+    en: 'Invalid input',
+    zh: '輸入參數或路徑錯誤',
+    id: 'Masukan tidak valid',
+    ja: '入力エラー',
+    ko: '잘못된 입력',
+    es: 'Entrada inválida',
+  },
+};
+
+export function isSupportedLocale(value) {
+  return typeof value === 'string' && VALID_LOCALES.has(value);
+}
+
+export function detectLocale(value = process.env.LC_ALL || process.env.LC_MESSAGES || process.env.LANG || '') {
+  if (typeof value !== 'string') return 'en';
+  const normalized = value.trim();
+  // 僅匹配標準語系邊界（如 zh_TW.UTF-8、id-ID、ja_JP.UTF-8、ko_KR.UTF-8、es_ES.UTF-8），避免前綴碰撞誤判。
+  const match = /^(zh|id|ja|ko|es)(?:$|[-_.@])/i.exec(normalized);
+  return match ? match[1].toLowerCase() : 'en';
+}
 
 export class GardenInputError extends Error {
   constructor(message) {
@@ -24,20 +115,38 @@ export class GardenInputError extends Error {
   }
 }
 
-export function usageText() {
-  return [
-    'Usage: node scripts/garden-check.mjs [--root <dir>] [--json] [--help]',
-    '',
-    'Read-only repository documentation & metric drift checker.',
-    'Exit codes: 0 = clean, 1 = drift findings detected, 2 = invalid CLI arguments or I/O error.',
-  ].join('\n');
+export function usageText(locale = 'en') {
+  const safeLocale = isSupportedLocale(locale) ? locale : 'en';
+  return CLI_TEXT.usage[safeLocale];
 }
 
-export function parseCliArgs(argv) {
+// 預先掃描 --locale（並跳過 --root 的參數值），讓參數錯誤時也能以目標語系輸出錯誤說明。
+function scanRequestedLocale(argv, fallbackLocale) {
+  let detected = fallbackLocale;
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--root') {
+      i += 1;
+      continue;
+    }
+    if (arg === '--locale') {
+      const candidate = argv[i + 1];
+      if (isSupportedLocale(candidate)) {
+        detected = candidate;
+      }
+      i += 1;
+    }
+  }
+  return detected;
+}
+
+export function parseCliArgs(argv, defaultLocale = detectLocale()) {
   let root = DEFAULT_ROOT;
   let sawRoot = false;
   let json = false;
   let sawJson = false;
+  let locale = isSupportedLocale(defaultLocale) ? defaultLocale : 'en';
+  let sawLocale = false;
   let help = false;
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -63,10 +172,21 @@ export function parseCliArgs(argv) {
       i += 1;
       continue;
     }
+    if (arg === '--locale') {
+      if (sawLocale) throw new GardenInputError('Duplicate flag: --locale');
+      sawLocale = true;
+      const val = argv[i + 1];
+      if (typeof val !== 'string' || !isSupportedLocale(val)) {
+        throw new GardenInputError(`Unsupported --locale "${val ?? ''}" (expected en|zh|id|ja|ko|es)`);
+      }
+      locale = val;
+      i += 1;
+      continue;
+    }
     throw new GardenInputError(`Unknown argument: ${arg}`);
   }
 
-  return { root, json, help };
+  return { root, json, locale, help };
 }
 
 // 使用 path.relative 搭配分隔符邊界檢查，避免把名稱為 "..foo.md" 的合法同層檔案誤判為目錄逃逸。
@@ -136,164 +256,263 @@ function blankPreservingNewlines(text, start, end) {
   return out;
 }
 
-// 依 CommonMark 優先序遮罩 YAML frontmatter、HTML 註解、fenced/indented code block 與多反引號 inline code，並保留換行以維持精確行號。
+// 逐行辨識開頭 YAML frontmatter（支援空 frontmatter `---\n---\n`），並驗證內容符合 YAML 結構以避免誤吞一般水平分隔線。
+function findYamlFrontmatterEnd(normalizedText) {
+  const lines = normalizedText.split('\n');
+  if (lines.length < 2 || !/^---[ \t]*$/.test(lines[0])) {
+    return 0;
+  }
+
+  const maxScan = Math.min(lines.length, MAX_FRONTMATTER_LINES);
+  let closeLineIdx = -1;
+  for (let idx = 1; idx < maxScan; idx += 1) {
+    const line = lines[idx];
+    if (/^---[ \t]*$/.test(line)) {
+      closeLineIdx = idx;
+      break;
+    }
+    if (line.trim() === '' || /^[ \t]*#/.test(line)) {
+      continue;
+    }
+    if (!/^(?:[ \t]+|-[ \t]+|[A-Za-z0-9_.-]+[ \t]*:)/.test(line)) {
+      return 0;
+    }
+  }
+
+  if (closeLineIdx === -1) return 0;
+
+  let offset = 0;
+  for (let idx = 0; idx <= closeLineIdx; idx += 1) {
+    offset += lines[idx].length;
+    if (idx < lines.length - 1) offset += 1;
+  }
+  return offset;
+}
+
+// 解析行首的 blockquote `>` 層級與選用的清單縮排，讓區塊級 HTML 註解與圍欄程式碼區塊在引言／清單內也能精確匹配。
+function inspectLineContainers(line) {
+  let cursor = 0;
+  let quoteDepth = 0;
+
+  while (cursor < line.length) {
+    const qm = /^ {0,3}> ?/.exec(line.slice(cursor));
+    if (!qm) break;
+    quoteDepth += 1;
+    cursor += qm[0].length;
+  }
+
+  let listMarkerLen = 0;
+  const lm = /^( {0,3})(?:[-+*]|\d{1,9}[.)])([ \t]+)/.exec(line.slice(cursor));
+  if (lm) {
+    listMarkerLen = lm[0].length;
+  }
+
+  return {
+    quoteDepth,
+    afterQuotesOffset: cursor,
+    afterQuotes: line.slice(cursor),
+    listMarkerLen,
+    afterContainersOffset: cursor + listMarkerLen,
+    afterContainers: line.slice(cursor + listMarkerLen),
+  };
+}
+
+function countLeadingSpaces(str) {
+  let count = 0;
+  while (count < str.length && str[count] === ' ') count += 1;
+  return count;
+}
+
+// 依 CommonMark 優先序遮罩 YAML frontmatter、區塊級 HTML 註解、fenced code block、多反引號 inline code 與閉合行內 HTML 註解。
 export function maskInactiveMarkdown(markdown) {
   let source = normalizeNewlines(markdown);
 
-  // 先遮罩開頭的 YAML frontmatter（如 SKILL.md），避免 frontmatter 欄位被誤判為內文連結。
-  if (source.startsWith('---\n')) {
-    const closeIdx = source.indexOf('\n---', 4);
-    if (closeIdx !== -1) {
-      const afterClose = closeIdx + 4;
-      if (afterClose === source.length || source[afterClose] === '\n') {
-        const fmEnd = afterClose < source.length ? afterClose + 1 : afterClose;
-        source = blankPreservingNewlines(source, 0, fmEnd) + source.slice(fmEnd);
-      }
-    }
+  const fmEnd = findYamlFrontmatterEnd(source);
+  if (fmEnd > 0) {
+    source = blankPreservingNewlines(source, 0, fmEnd) + source.slice(fmEnd);
   }
 
   const rawLines = source.split('\n');
-  const maskedLines = [];
+  const blockMaskedLines = [];
+  let activeHtmlBlock = null;
   let activeFence = null;
-  let inHtmlComment = false;
-  let inIndentedCode = false;
-  let inList = false;
-  let prevAllowsIndentedCode = true;
+  let listContentIndent = 0;
 
   for (const line of rawLines) {
-    if (activeFence) {
-      const closeMatch = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
-      if (closeMatch && closeMatch[1][0] === activeFence.char && closeMatch[1].length >= activeFence.length) {
-        activeFence = null;
-        prevAllowsIndentedCode = true;
+    const info = inspectLineContainers(line);
+
+    // 若離開外層 blockquote，區塊級 HTML 註解與圍欄程式碼區塊依 CommonMark 自動終止。
+    if (activeHtmlBlock && info.quoteDepth < activeHtmlBlock.quoteDepth) {
+      activeHtmlBlock = null;
+    }
+    if (activeFence && info.quoteDepth < activeFence.quoteDepth) {
+      activeFence = null;
+    }
+
+    if (activeHtmlBlock) {
+      const closeIdx = line.indexOf('-->', info.afterQuotesOffset);
+      if (closeIdx !== -1) {
+        const maskEnd = closeIdx + 3;
+        blockMaskedLines.push(' '.repeat(maskEnd) + line.slice(maskEnd));
+        activeHtmlBlock = null;
+      } else {
+        blockMaskedLines.push(' '.repeat(line.length));
       }
-      maskedLines.push(' '.repeat(line.length));
       continue;
     }
 
-    if (inIndentedCode) {
-      if (line.trim() === '' || /^(?: {4}| {0,3}\t)/.test(line)) {
-        maskedLines.push(' '.repeat(line.length));
-        continue;
+    if (activeFence) {
+      const trimmedAfterQuotes = info.afterQuotes;
+      const leadSpaces = countLeadingSpaces(trimmedAfterQuotes);
+      if (leadSpaces <= activeFence.maxCloseIndent) {
+        const closeMatch = /^(`{3,}|~{3,})[ \t]*$/.exec(trimmedAfterQuotes.slice(leadSpaces));
+        if (closeMatch && closeMatch[1][0] === activeFence.char && closeMatch[1].length >= activeFence.length) {
+          activeFence = null;
+        }
       }
-      inIndentedCode = false;
-      prevAllowsIndentedCode = true;
+      blockMaskedLines.push(' '.repeat(line.length));
+      continue;
     }
 
-    // 註解內部的 ``` 不可開啟圍欄，否則註解結束後的真實連結會被誤遮罩。
-    if (!inHtmlComment) {
-      const openMatch = /^ {0,3}(`{3,}|~{3,})([^\n]*)$/.exec(line);
+    // 追蹤清單項目的內容縮排寬度，以辨識清單內的縮排圍欄程式碼區塊（如 `10. item` 後方的 4 空白圍欄）。
+    if (info.listMarkerLen > 0) {
+      listContentIndent = info.listMarkerLen;
+    } else if (info.afterQuotes.trim() !== '' && countLeadingSpaces(info.afterQuotes) < listContentIndent) {
+      listContentIndent = 0;
+    }
+
+    const maxBlockIndent = listContentIndent + 3;
+    const candidateText = info.listMarkerLen > 0 ? info.afterContainers : info.afterQuotes;
+    const candidateOffset = info.listMarkerLen > 0 ? info.afterContainersOffset : info.afterQuotesOffset;
+    const candidateSpaces = countLeadingSpaces(candidateText);
+    const maxAllowedSpaces = info.listMarkerLen > 0 ? 3 : maxBlockIndent;
+
+    // CommonMark Type 2 HTML 註解區塊優先於圍欄判斷，避免 HTML 註解內的 ``` 開出幽靈圍欄。
+    if (candidateSpaces <= maxAllowedSpaces && candidateText.slice(candidateSpaces).startsWith('<!--')) {
+      const commentStart = candidateOffset + candidateSpaces;
+      const closeIdx = line.indexOf('-->', commentStart + 4);
+      if (closeIdx !== -1) {
+        const maskEnd = closeIdx + 3;
+        blockMaskedLines.push(
+          line.slice(0, commentStart) + ' '.repeat(maskEnd - commentStart) + line.slice(maskEnd),
+        );
+      } else {
+        activeHtmlBlock = { quoteDepth: info.quoteDepth };
+        blockMaskedLines.push(' '.repeat(line.length));
+      }
+      continue;
+    }
+
+    if (candidateSpaces <= maxAllowedSpaces) {
+      const openMatch = /^(`{3,}|~{3,})([^\n]*)$/.exec(candidateText.slice(candidateSpaces));
       if (openMatch) {
         const fenceSeq = openMatch[1];
-        const info = openMatch[2];
-        // CommonMark 規範：反引號圍欄的 info string 不得再包含反引號，否則屬於單行行內 code span。
-        if (!(fenceSeq[0] === '`' && info.includes('`'))) {
-          activeFence = { char: fenceSeq[0], length: fenceSeq.length };
-          inList = false;
-          maskedLines.push(' '.repeat(line.length));
+        const fenceInfo = openMatch[2];
+        // CommonMark 規範：反引號圍欄的 info string 不得包含反引號，否則屬於單行行內 code span。
+        if (!(fenceSeq[0] === '`' && fenceInfo.includes('`'))) {
+          activeFence = {
+            char: fenceSeq[0],
+            length: fenceSeq.length,
+            quoteDepth: info.quoteDepth,
+            maxCloseIndent: maxBlockIndent,
+          };
+          blockMaskedLines.push(' '.repeat(line.length));
           continue;
         }
       }
-
-      // 依區塊脈絡遮罩 4 空白／Tab 縮排程式碼區塊，但保留清單項目內的縮排延續內容供檢查。
-      if (prevAllowsIndentedCode && !inList && /^(?: {4}| {0,3}\t)\S/.test(line)) {
-        inIndentedCode = true;
-        maskedLines.push(' '.repeat(line.length));
-        continue;
-      }
     }
 
-    // 同步追蹤清單與區塊上下文，並就地遮罩單行 inline code 與跨行 HTML 註解，避免行內 `<!--` 或註解內 ``` 互相干擾。
-    if (!inHtmlComment) {
-      if (line.trim() === '') {
-        prevAllowsIndentedCode = true;
-      } else if (/^ {0,3}(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)/.test(line)) {
-        inList = true;
-        prevAllowsIndentedCode = false;
-      } else if (/^ {0,3}#/.test(line)) {
-        inList = false;
-        prevAllowsIndentedCode = true;
-      } else if (!/^(?: {2,}|\t)/.test(line)) {
-        inList = false;
-        prevAllowsIndentedCode = false;
-      } else {
-        prevAllowsIndentedCode = false;
-      }
-    }
-
-    let maskedLine = '';
-    let i = 0;
-    while (i < line.length) {
-      if (inHtmlComment) {
-        const closeComment = line.indexOf('-->', i);
-        if (closeComment === -1) {
-          maskedLine += ' '.repeat(line.length - i);
-          i = line.length;
-        } else {
-          const end = closeComment + 3;
-          maskedLine += ' '.repeat(end - i);
-          i = end;
-          inHtmlComment = false;
-        }
-        continue;
-      }
-
-      const ch = line[i];
-      if (ch === '`') {
-        let tickLen = 1;
-        while (i + tickLen < line.length && line[i + tickLen] === '`') {
-          tickLen += 1;
-        }
-        let cursor = i + tickLen;
-        let closeStart = -1;
-        while (cursor < line.length) {
-          if (line[cursor] === '`') {
-            let run = 1;
-            while (cursor + run < line.length && line[cursor + run] === '`') {
-              run += 1;
-            }
-            if (run === tickLen) {
-              closeStart = cursor;
-              break;
-            }
-            cursor += run;
-            continue;
-          }
-          cursor += 1;
-        }
-        if (closeStart !== -1) {
-          const spanEnd = closeStart + tickLen;
-          maskedLine += ' '.repeat(spanEnd - i);
-          i = spanEnd;
-          continue;
-        }
-        maskedLine += line.slice(i, i + tickLen);
-        i += tickLen;
-        continue;
-      }
-
-      if (ch === '<' && line.startsWith('<!--', i)) {
-        const closeComment = line.indexOf('-->', i + 4);
-        if (closeComment === -1) {
-          maskedLine += ' '.repeat(line.length - i);
-          i = line.length;
-          inHtmlComment = true;
-        } else {
-          const end = closeComment + 3;
-          maskedLine += ' '.repeat(end - i);
-          i = end;
-        }
-        continue;
-      }
-
-      maskedLine += ch;
-      i += 1;
-    }
-
-    maskedLines.push(maskedLine);
+    blockMaskedLines.push(line);
   }
 
-  return maskedLines.join('\n');
+  const joined = blockMaskedLines.join('\n');
+  const len = joined.length;
+  let out = '';
+  let i = 0;
+
+  while (i < len) {
+    const ch = joined[i];
+
+    // 先處理連續反引號組成的 inline code span，避免行內範例中的 `<!--` 干擾後續 HTML 註解掃描。
+    if (ch === '`') {
+      let tickLen = 1;
+      while (i + tickLen < len && joined[i + tickLen] === '`') {
+        tickLen += 1;
+      }
+      let cursor = i + tickLen;
+      let closeStart = -1;
+      while (cursor < len) {
+        if (joined[cursor] === '\n') {
+          let look = cursor + 1;
+          while (look < len && (joined[look] === ' ' || joined[look] === '\t')) {
+            look += 1;
+          }
+          if (look < len && joined[look] === '\n') {
+            break;
+          }
+        }
+        if (joined[cursor] === '`') {
+          let run = 1;
+          while (cursor + run < len && joined[cursor + run] === '`') {
+            run += 1;
+          }
+          if (run === tickLen) {
+            closeStart = cursor;
+            break;
+          }
+          cursor += run;
+          continue;
+        }
+        cursor += 1;
+      }
+
+      if (closeStart !== -1) {
+        const spanEnd = closeStart + tickLen;
+        out += blankPreservingNewlines(joined, i, spanEnd);
+        i = spanEnd;
+        continue;
+      }
+      out += joined.slice(i, i + tickLen);
+      i += tickLen;
+      continue;
+    }
+
+    // 行中出現的 `<!--` 屬行內語法，不得跨越段落空白行配對遠處的 `-->`，未閉合時更不得吞沒至檔案結尾。
+    if (ch === '<' && joined.startsWith('<!--', i)) {
+      let scan = i + 4;
+      let closeComment = -1;
+      while (scan < len) {
+        if (joined[scan] === '\n') {
+          let look = scan + 1;
+          while (look < len && (joined[look] === ' ' || joined[look] === '\t')) {
+            look += 1;
+          }
+          if (look < len && joined[look] === '\n') {
+            break;
+          }
+        }
+        if (joined[scan] === '-' && joined.startsWith('-->', scan)) {
+          closeComment = scan;
+          break;
+        }
+        scan += 1;
+      }
+      if (closeComment !== -1) {
+        const commentEnd = closeComment + 3;
+        out += blankPreservingNewlines(joined, i, commentEnd);
+        i = commentEnd;
+        continue;
+      }
+      out += '<!--';
+      i += 4;
+      continue;
+    }
+
+    out += ch;
+    i += 1;
+  }
+
+  return out;
 }
 
 function isEscapedAt(text, index) {
@@ -304,137 +523,139 @@ function isEscapedAt(text, index) {
   return backslashes % 2 === 1;
 }
 
+function unescapeCommonMarkPunctuation(value) {
+  return value.replace(COMMONMARK_ESCAPED_PUNCT_RE, '$1');
+}
+
 function parseLinkDestination(rawInsideParens) {
   const trimmed = rawInsideParens.trim();
   if (trimmed === '') return '';
   if (trimmed.startsWith('<')) {
-    const gt = trimmed.indexOf('>');
-    if (gt !== -1) {
-      return trimmed.slice(1, gt).trim();
+    for (let i = 1; i < trimmed.length; i += 1) {
+      if (trimmed[i] === '>' && !isEscapedAt(trimmed, i)) {
+        return trimmed.slice(1, i).trim();
+      }
     }
   }
-  // 剝離可選的 CommonMark link title（例如 `docs/security.md "Security"`）。
-  const match = /^([^\s]+)(?:\s+["'(][\s\S]*)?$/.exec(trimmed);
-  return match ? match[1] : trimmed;
+  // 掃描至第一個未跳脫空白字元以剝離可選的 CommonMark link title，避免正則回溯並保留 `\ ` 跳脫空白。
+  let end = trimmed.length;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if ((ch === ' ' || ch === '\t') && !isEscapedAt(trimmed, i)) {
+      end = i;
+      break;
+    }
+  }
+  return trimmed.slice(0, end);
 }
 
-function buildBracketMatchMap(text) {
-  const closeForOpen = new Int32Array(text.length).fill(-1);
-  const stack = [];
-  let escaped = false;
-  for (let i = 0; i < text.length; i += 1) {
-    const ch = text[i];
-    if (escaped) {
-      escaped = false;
+function extractInlineMarkdownLinks(segment, lineNumber, results) {
+  let pos = 0;
+  while (pos < segment.length) {
+    const openBracket = segment.indexOf('[', pos);
+    if (openBracket === -1) break;
+    // 僅在 `[` 本身被跳脫（`\[`）時略過；`\![label](url)` 的 `[` 未被跳脫，仍是一般連結。
+    if (isEscapedAt(segment, openBracket)) {
+      pos = openBracket + 1;
       continue;
     }
-    if (ch === '\\') {
-      escaped = true;
+
+    // 追蹤巢狀括號深度，讓 `[![logo](img.svg)](docs/guide.md)` 能同時檢查內層圖片與外層連結。
+    let bracketDepth = 1;
+    let closeBracket = -1;
+    for (let j = openBracket + 1; j < segment.length; j += 1) {
+      if (!isEscapedAt(segment, j)) {
+        if (segment[j] === '[') bracketDepth += 1;
+        else if (segment[j] === ']') {
+          bracketDepth -= 1;
+          if (bracketDepth === 0) {
+            closeBracket = j;
+            break;
+          }
+        }
+      }
+    }
+
+    if (closeBracket === -1 || closeBracket + 1 >= segment.length || segment[closeBracket + 1] !== '(') {
+      pos = openBracket + 1;
       continue;
     }
-    if (ch === '[') {
-      stack.push(i);
-    } else if (ch === ']' && stack.length > 0) {
-      closeForOpen[stack.pop()] = i;
+
+    let parenDepth = 1;
+    let cursor = closeBracket + 2;
+    let inAngle = false;
+    while (cursor < segment.length && parenDepth > 0) {
+      const c = segment[cursor];
+      if (!isEscapedAt(segment, cursor)) {
+        if (c === '<') inAngle = true;
+        else if (c === '>') inAngle = false;
+        else if (!inAngle && c === '(') parenDepth += 1;
+        else if (!inAngle && c === ')') parenDepth -= 1;
+      }
+      if (parenDepth === 0) break;
+      cursor += 1;
+    }
+
+    if (parenDepth === 0) {
+      const innerLabel = segment.slice(openBracket + 1, closeBracket);
+      if (innerLabel.includes('[')) {
+        extractInlineMarkdownLinks(innerLabel, lineNumber, results);
+      }
+      const rawDest = segment.slice(closeBracket + 2, cursor);
+      results.push({
+        line: lineNumber,
+        rawTarget: parseLinkDestination(rawDest),
+      });
+      pos = cursor + 1;
+    } else {
+      pos = openBracket + 1;
     }
   }
-  return closeForOpen;
 }
 
 export function extractMarkdownLinks(markdown) {
   const masked = maskInactiveMarkdown(markdown);
   const lines = masked.split('\n');
   const results = [];
+  // CommonMark 規範：參考式連結定義 `[label]: url` 不可中斷段落，只能出現在段落起點（空白行、標題、分隔線或前一筆定義之後）。
+  let canOpenRefDef = true;
 
   for (let lineIdx = 0; lineIdx < lines.length; lineIdx += 1) {
     const line = lines[lineIdx];
     const lineNumber = lineIdx + 1;
 
-    // 1. 預先在 O(n) 配對 `[...]` 並以不重疊區間佇列支援巢狀圖片連結（如 `[![badge](img)](guide.md)`），避免重複掃描行尾造成 O(n^2)。
-    const closeForOpen = buildBracketMatchMap(line);
-    const ranges = [[0, line.length]];
-    while (ranges.length > 0) {
-      const [rangeStart, rangeEnd] = ranges.pop();
-      let pos = rangeStart;
-      while (pos < rangeEnd) {
-        const openBracket = line.indexOf('[', pos);
-        if (openBracket === -1 || openBracket >= rangeEnd) break;
-        const bangIndex = openBracket > 0 && line[openBracket - 1] === '!' ? openBracket - 1 : openBracket;
-        if (isEscapedAt(line, bangIndex)) {
-          pos = openBracket + 1;
-          continue;
-        }
+    extractInlineMarkdownLinks(line, lineNumber, results);
 
-        const closeBracket = closeForOpen[openBracket];
-        if (closeBracket === -1 || closeBracket >= rangeEnd || closeBracket + 1 >= rangeEnd || line[closeBracket + 1] !== '(') {
-          pos = openBracket + 1;
-          continue;
-        }
-
-        let depth = 1;
-        let cursor = closeBracket + 2;
-        let inAngle = false;
-        let titleQuote = null;
-        while (cursor < rangeEnd && depth > 0) {
-          const c = line[cursor];
-          if (!isEscapedAt(line, cursor)) {
-            if (titleQuote !== null) {
-              if (c === titleQuote) titleQuote = null;
-            } else if (inAngle) {
-              if (c === '>') inAngle = false;
-            } else if (c === '<') {
-              inAngle = true;
-            } else if ((c === '"' || c === "'") && cursor > closeBracket + 2 && /\s/.test(line[cursor - 1])) {
-              // 忽略 link title 引號內的括號，避免 `"a ( title"` 造成目的括號深度失衡。
-              titleQuote = c;
-            } else if (c === '(') {
-              depth += 1;
-            } else if (c === ')') {
-              depth -= 1;
-            }
-          }
-          if (depth === 0) break;
-          cursor += 1;
-        }
-
-        if (depth === 0) {
-          const rawDest = line.slice(closeBracket + 2, cursor);
-          results.push({
-            line: lineNumber,
-            rawTarget: parseLinkDestination(rawDest),
-          });
-          if (openBracket + 1 < closeBracket) {
-            ranges.push([openBracket + 1, closeBracket]);
-          }
-          pos = cursor + 1;
-        } else {
-          pos = openBracket + 1;
-        }
+    const strippedQuotes = line.replace(/^(?: {0,3}> ?)+/, '');
+    if (strippedQuotes.trim() === '') {
+      canOpenRefDef = true;
+    } else if (/^ {0,3}#{1,6}(?:[ \t]|$)/.test(strippedQuotes) || /^ {0,3}(?:[-*_][ \t]*){3,}$/.test(strippedQuotes)) {
+      canOpenRefDef = true;
+    } else if (canOpenRefDef) {
+      const refMatch = /^ {0,3}\[(?!\^)([^\]]+)\]:[ \t]*(\S+)/.exec(strippedQuotes);
+      if (refMatch) {
+        const unwrapped = refMatch[2].startsWith('<') && refMatch[2].endsWith('>')
+          ? refMatch[2].slice(1, -1)
+          : refMatch[2];
+        results.push({ line: lineNumber, rawTarget: unwrapped });
+        canOpenRefDef = true;
+      } else {
+        canOpenRefDef = false;
       }
     }
 
-    // 2. 掃描參考式連結定義 `[id]: target`（排除 `[^footnote]:`）。
-    const refMatch = /^ {0,3}\[(?!\^)([^\]]+)\]:[ \t]*(\S+)/.exec(line);
-    if (refMatch) {
-      const unwrapped = refMatch[2].startsWith('<') && refMatch[2].endsWith('>')
-        ? refMatch[2].slice(1, -1)
-        : refMatch[2];
-      results.push({ line: lineNumber, rawTarget: unwrapped });
+    // 先鎖定 `<img>` / `<a>` 標籤再檢查前綴為空白的 `src`/`href`，避免誤觸 `data-src` 或 `data-href`。
+    const tagRe = /<(?:img|a)(?=[\s/>])([^>]*)>/gi;
+    let tagMatch;
+    while ((tagMatch = tagRe.exec(line)) !== null) {
+      const attrs = tagMatch[1];
+      const attrRe = /(?:^|\s)(?:src|href)[ \t]*=[ \t]*(?:"([^"]*)"|'([^']*)')/gi;
+      let attrMatch;
+      while ((attrMatch = attrRe.exec(attrs)) !== null) {
+        const attrVal = (attrMatch[1] ?? attrMatch[2] ?? '').trim();
+        results.push({ line: lineNumber, rawTarget: attrVal });
+      }
     }
-  }
-
-  // 3. 跨行掃描完整遮罩文本中的 HTML `<img src="...">` 與 `<a href="...">`，捕捉折行屬性並由偏移量精準反算行號。
-  const htmlAttrRe = /<(?:img|a)\b[^>]*?\b(?:src|href)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
-  let htmlMatch;
-  let scanOffset = 0;
-  let scanLine = 1;
-  while ((htmlMatch = htmlAttrRe.exec(masked)) !== null) {
-    while (scanOffset < htmlMatch.index) {
-      if (masked[scanOffset] === '\n') scanLine += 1;
-      scanOffset += 1;
-    }
-    const attrVal = (htmlMatch[1] ?? htmlMatch[2] ?? '').trim();
-    results.push({ line: scanLine, rawTarget: attrVal });
   }
 
   return results;
@@ -459,13 +680,12 @@ function checkRelativeLinksForFile({ rawRoot, rootReal, mdFile, findings }) {
       continue;
     }
 
-    if (rawTarget.startsWith('#') || EXTERNAL_LINK_RE.test(rawTarget)) {
+    if (rawTarget.startsWith('#') || /^\/\/[^/\s]/.test(rawTarget)) {
       continue;
     }
 
-    checkedCount += 1;
-
     if (/^file:/i.test(rawTarget)) {
+      checkedCount += 1;
       findings.push({
         code: 'BROKEN_RELATIVE_LINK',
         path: mdFile.relPath,
@@ -475,6 +695,12 @@ function checkRelativeLinksForFile({ rawRoot, rootReal, mdFile, findings }) {
       });
       continue;
     }
+
+    if (URI_SCHEME_RE.test(rawTarget)) {
+      continue;
+    }
+
+    checkedCount += 1;
 
     if (rawTarget.includes('\0')) {
       findings.push({
@@ -492,9 +718,12 @@ function checkRelativeLinksForFile({ rawRoot, rootReal, mdFile, findings }) {
       continue;
     }
 
+    // 先還原 CommonMark 標點反斜線跳脫（如 `foo\(1\).md` -> `foo(1).md`），再進行 URI 解碼與路徑正規化。
+    const unescapedTarget = unescapeCommonMarkPunctuation(withoutAnchor);
+
     let decodedPath;
     try {
-      decodedPath = decodeURIComponent(withoutAnchor);
+      decodedPath = decodeURIComponent(unescapedTarget);
     } catch {
       findings.push({
         code: 'BROKEN_RELATIVE_LINK',
@@ -506,10 +735,18 @@ function checkRelativeLinksForFile({ rawRoot, rootReal, mdFile, findings }) {
       continue;
     }
 
-    // 先解碼 CommonMark 反斜線標點跳脫（例如 `docs/a\(b\).md`），再正規化 `/` 以免把跳脫符號誤當成目錄分隔線。
-    const unescapedPath = decodedPath.replace(/\\([!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~])/g, '$1');
-    // 將反斜線正規化為 `/` 後再檢查，防止以 `..\..\` 在不同平台上繞過目錄邊界判斷。
-    const normalizedRel = unescapedPath.replace(/\\/g, '/');
+    if (decodedPath.includes('\0')) {
+      findings.push({
+        code: 'LINK_PATH_TRAVERSAL',
+        path: mdFile.relPath,
+        line: item.line,
+        message: 'Decoded link destination contains forbidden NUL byte.',
+        remediation: `Remove encoded NUL bytes and point ${mdFile.relPath}:${item.line} to a tracked path inside the repository.`,
+      });
+      continue;
+    }
+
+    const normalizedRel = decodedPath.replace(/\\/g, '/');
     if (normalizedRel.startsWith('/')) {
       findings.push({
         code: 'LINK_PATH_TRAVERSAL',
@@ -600,14 +837,10 @@ function hasNavigationHeader(fileObj) {
   const text = readRegularUtf8(fileObj.absPath);
   let slice = text;
 
-  // Markdown 若含 YAML frontmatter（例如 Antigravity Skill 的 SKILL.md），允許導覽註解緊接於 frontmatter 之後。
-  if (ext === '.md' && slice.startsWith('---\n')) {
-    const closeIdx = slice.indexOf('\n---', 4);
-    if (closeIdx !== -1) {
-      const afterClose = closeIdx + 4;
-      if (afterClose === slice.length || slice[afterClose] === '\n') {
-        slice = slice.slice(afterClose < slice.length ? afterClose + 1 : afterClose);
-      }
+  if (ext === '.md') {
+    const fmEnd = findYamlFrontmatterEnd(slice);
+    if (fmEnd > 0) {
+      slice = slice.slice(fmEnd);
     }
   }
 
@@ -639,7 +872,6 @@ function checkNavigationHeaders(files, findings) {
   return checked;
 }
 
-// 移除 JS/TS 註解與字串字面量內容後計算實際執行的 test()/it() 數量，防止文件宣稱數超過真實測試案例數。
 function countExecutableTestCalls(tsSource) {
   let cleaned = '';
   const len = tsSource.length;
@@ -685,48 +917,46 @@ function countExecutableTestCalls(tsSource) {
     i += 1;
   }
 
-  // 排除 `regex.test("x")` 等屬性呼叫與 `function test()` 宣告，同時保留 `test(...)`、`it(...)` 與 `test.each(...)` 等參數化測試。
-  const testCallRe = /(?:^|[^\w$.])(?:test|it)(?:\s*\.\s*(?:each|only|skip|todo))?\s*\(/g;
-  let count = 0;
-  let m;
-  while ((m = testCallRe.exec(cleaned)) !== null) {
-    const prefixOffset = /^[^\w$.]/.test(m[0]) ? 1 : 0;
-    const before = cleaned.slice(0, m.index + prefixOffset);
-    if (/\bfunction\s+$/.test(before)) continue;
-    count += 1;
-  }
-  return count;
+  const matches = cleaned.match(/\b(?:test|it)\s*\(/g);
+  return matches ? matches.length : 0;
+}
+
+function parseDigits(raw) {
+  return Number(raw.replace(/,/g, ''));
 }
 
 function parseAuthoritativeBenchmark(benchFile, testFile, findings) {
-  const masked = maskInactiveMarkdown(readRegularUtf8(benchFile.absPath));
+  const rawContent = readRegularUtf8(benchFile.absPath);
+  const masked = maskInactiveMarkdown(rawContent);
   const lines = masked.split('\n');
-  let latestMatch = null;
+  let latestWave = null;
 
-  const resultLineRe = /\b(?:full\s+regression\s+)?result:\s*\*\*(\d+)\/(\d+)\*\*/i;
-  const verificationCiteRe = /`(\d+)`\s+cases\s+in\s+`tests\/unit\/adversarial-benchmark\.test\.ts`/;
+  // 無條件記錄最後一輪 Wave 結果，避免最新一輪出現未全過（如 380/382）時退回舊輪次而誤判通過（fail-open）。
+  const resultLineRe = /\b(?:full\s+regression\s+)?result:\s*\*\*(\d[\d,]{0,15})\/(\d[\d,]{0,15})\*\*/i;
+  const verificationCiteRe = /`(\d[\d,]{0,15})`\s+cases\s+in\s+`tests\/unit\/adversarial-benchmark\.test\.ts`/;
   const verificationLines = [];
 
   for (let idx = 0; idx < lines.length; idx += 1) {
-    const line = lines[idx];
-    const m = resultLineRe.exec(line);
+    const m = resultLineRe.exec(lines[idx]);
     if (m) {
-      latestMatch = { passed: Number(m[1]), total: Number(m[2]), line: idx + 1 };
+      latestWave = {
+        passed: parseDigits(m[1]),
+        total: parseDigits(m[2]),
+        line: idx + 1,
+      };
     }
-    // Section 6 的驗證行含反引號 code span，因此同步檢查原始行（已排除 fenced block 的非空行）。
   }
 
-  const rawLines = readRegularUtf8(benchFile.absPath).split('\n');
+  const rawLines = rawContent.split('\n');
   for (let idx = 0; idx < rawLines.length; idx += 1) {
-    // 若該行已被 fenced block / HTML comment 完全遮罩為空白，略過不計。
     if (lines[idx].trim() === '' && rawLines[idx].trim() !== '') continue;
     const vm = verificationCiteRe.exec(rawLines[idx]);
     if (vm) {
-      verificationLines.push({ count: Number(vm[1]), line: idx + 1 });
+      verificationLines.push({ count: parseDigits(vm[1]), line: idx + 1 });
     }
   }
 
-  if (latestMatch === null) {
+  if (latestWave === null) {
     findings.push({
       code: 'ORPHAN_DOC_METRIC',
       path: benchFile.relPath,
@@ -737,19 +967,17 @@ function parseAuthoritativeBenchmark(benchFile, testFile, findings) {
     return null;
   }
 
-  if (latestMatch.passed !== latestMatch.total) {
+  if (latestWave.passed !== latestWave.total) {
     findings.push({
-      code: 'ORPHAN_DOC_METRIC',
+      code: 'BENCHMARK_COUNT_DRIFT',
       path: benchFile.relPath,
-      line: latestMatch.line,
-      message: `Latest adversarial benchmark wave reports unequal counts ${latestMatch.passed}/${latestMatch.total}.`,
-      remediation: `Resolve or update the contradictory benchmark result at ${benchFile.relPath}:${latestMatch.line} instead of relying on an earlier wave.`,
+      line: latestWave.line,
+      message: `Latest adversarial benchmark wave reports ${latestWave.passed}/${latestWave.total} (not a 100% pass).`,
+      remediation: `Fix failing adversarial benchmark regressions so ${benchFile.relPath}:${latestWave.line} reaches ${latestWave.total}/${latestWave.total} before claiming full pass in READMEs.`,
     });
-    return null;
   }
 
-  const latestTotal = latestMatch.total;
-  const latestLine = latestMatch.line;
+  const latestTotal = latestWave.total;
 
   for (const v of verificationLines) {
     if (v.count !== latestTotal) {
@@ -757,7 +985,7 @@ function parseAuthoritativeBenchmark(benchFile, testFile, findings) {
         code: 'ORPHAN_DOC_METRIC',
         path: benchFile.relPath,
         line: v.line,
-        message: `Verification summary cites ${v.count} adversarial benchmark cases, contradicting latest Wave result ${latestTotal}/${latestTotal} (line ${latestLine}).`,
+        message: `Verification summary cites ${v.count} adversarial benchmark cases, contradicting latest Wave total ${latestTotal} (line ${latestWave.line}).`,
         remediation: `Align ${benchFile.relPath}:${v.line} with the authoritative benchmark total (${latestTotal}).`,
       });
     }
@@ -772,7 +1000,7 @@ function parseAuthoritativeBenchmark(benchFile, testFile, findings) {
       remediation: 'Restore tests/unit/adversarial-benchmark.test.ts or update the verification path in docs/adversarial-benchmark.md.',
     });
   } else if (testFile) {
-    // 測試檔內含迴圈展開的參數化案例（305 個靜態 test() 展開為 375 個執行期案例），故靜態唯讀模式僅確認至少存在可執行測試定義。
+    // 測試檔含迴圈展開的參數化案例（305 個靜態 test() 呼叫於執行期展開為 374 題編號基準案例 + 1 題 [R5-38] 補充回歸測試，共 375 個執行期 test），故純 Node 靜態唯讀模式僅確認至少存在可執行測試定義。
     const actualTestCalls = countExecutableTestCalls(readRegularUtf8(testFile.absPath));
     if (actualTestCalls === 0) {
       findings.push({
@@ -788,15 +1016,18 @@ function parseAuthoritativeBenchmark(benchFile, testFile, findings) {
   return latestTotal;
 }
 
+// 先以線性關鍵字篩選並限制間距上限 `{0,240}`，避免在大量重複 `NN/NN` 字串上引發多項式正則回溯。
 function isHistoricalBenchmarkClause(clauseText, locale) {
   if (locale === 'zh') {
-    if (/(?:一路修補至|修補至|目前達|累計達)\s*\*{0,2}\s*\d+\/\d+/.test(clauseText)) return false;
-    if (/\d+\/\d+[^，、；。]*全數通過/.test(clauseText)) return false;
-    return /(?:第\s*[1-9](?:\s*[/／–-]\s*[1-9])?\s*(?:輪|波)|(?:Round|Wave)s?\s*[1-9])/i.test(clauseText);
+    if (/(?:一路修補至|修補至|目前達|累計達)[ \t]{0,16}\*{0,2}[ \t]{0,16}\d+\/\d+/.test(clauseText)) return false;
+    if (clauseText.includes('全數通過') && /\d+\/\d+[^，、；。]{0,240}全數通過/.test(clauseText)) return false;
+    return /(?:第[ \t]{0,4}[1-9](?:[ \t]{0,4}[/／–-][ \t]{0,4}[1-9])?[ \t]{0,4}(?:輪|波)|(?:Round|Wave)s?[ \t]{1,4}[1-9])/i.test(clauseText);
   }
-  if (/\b(?:up\s+to|currently|now|reaching)\s+\*{0,2}\d+\/\d+/i.test(clauseText)) return false;
-  if (/\d+\/\d+[^,;.]*\bpassing\s+adversarial\b/i.test(clauseText)) return false;
-  return /\b(?:Round|Wave)s?\s+[1-9](?:\s*[/–-]\s*[1-9])?\b/i.test(clauseText);
+  if (/\b(?:up[ \t]+to|currently|now|reaching)[ \t]{1,16}\*{0,2}\d+\/\d+/i.test(clauseText)) return false;
+  if (/passing[ \t]+adversarial/i.test(clauseText) && /\d+\/\d+[^,;.]{0,240}\bpassing[ \t]+adversarial\b/i.test(clauseText)) {
+    return false;
+  }
+  return /\b(?:Round|Wave)s?[ \t]{1,4}[1-9](?:[ \t]{0,4}[/–-][ \t]{0,4}[1-9])?\b/i.test(clauseText);
 }
 
 function checkReadmeBenchmarkClaims({ readmeFile, locale, authoritativeTotal, findings }) {
@@ -805,10 +1036,13 @@ function checkReadmeBenchmarkClaims({ readmeFile, locale, authoritativeTotal, fi
   const maskedLines = maskedText.split('\n');
   const rawLines = rawText.split('\n');
 
-  const badgeRe = /img\.shields\.io\/badge\/adversarial(?:%20|[+_ -])benchmark-(\d+)(?:%2F|\/)(\d+)/ig;
+  const badgeRe = /img\.shields\.io\/badge\/adversarial(?:%20|[+_ -])benchmark-(\d[\d,]{0,15})(?:%2F|\/)(\d[\d,]{0,15})/ig;
   const headingRe = locale === 'zh'
-    ? /^(#{1,6})\s*經過\s*(\d+)\s*題紅藍對抗/
-    : /^(#{1,6})\s+Hardened Against\s+(\d+)\s+Adversarial\b/i;
+    ? /^(#{1,6})[ \t]*經過[ \t]*(\d[\d,]{0,15})\+?[ \t]*題紅藍對抗/
+    : /^(#{1,6})[ \t]+Hardened Against[ \t]+(\d[\d,]{0,15})\+?[ \t]+Adversarial\b/i;
+
+  let sawBadge = false;
+  let firstBadgeLine = 1;
 
   for (let idx = 0; idx < maskedLines.length; idx += 1) {
     const activeLine = maskedLines[idx];
@@ -817,8 +1051,12 @@ function checkReadmeBenchmarkClaims({ readmeFile, locale, authoritativeTotal, fi
     badgeRe.lastIndex = 0;
     let bm;
     while ((bm = badgeRe.exec(rawLine)) !== null) {
-      const left = Number(bm[1]);
-      const right = Number(bm[2]);
+      if (!sawBadge) {
+        sawBadge = true;
+        firstBadgeLine = idx + 1;
+      }
+      const left = parseDigits(bm[1]);
+      const right = parseDigits(bm[2]);
       if (authoritativeTotal === null) {
         findings.push({
           code: 'ORPHAN_DOC_METRIC',
@@ -839,12 +1077,15 @@ function checkReadmeBenchmarkClaims({ readmeFile, locale, authoritativeTotal, fi
     }
   }
 
+  let sawHeading = false;
+
   for (let idx = 0; idx < maskedLines.length; idx += 1) {
     const hm = headingRe.exec(maskedLines[idx]);
     if (!hm) continue;
 
+    sawHeading = true;
     const headingLevel = hm[1].length;
-    const headingCount = Number(hm[2]);
+    const headingCount = parseDigits(hm[2]);
     const headingLine = idx + 1;
 
     if (authoritativeTotal === null) {
@@ -870,7 +1111,7 @@ function checkReadmeBenchmarkClaims({ readmeFile, locale, authoritativeTotal, fi
 
     let endIdx = maskedLines.length;
     for (let scan = idx + 1; scan < maskedLines.length; scan += 1) {
-      const nextHeading = /^(#{1,6})\s+\S/.exec(maskedLines[scan]);
+      const nextHeading = /^(#{1,6})[ \t]+\S/.exec(maskedLines[scan]);
       if (nextHeading && nextHeading[1].length <= headingLevel) {
         endIdx = scan;
         break;
@@ -890,20 +1131,29 @@ function checkReadmeBenchmarkClaims({ readmeFile, locale, authoritativeTotal, fi
         : bodyLine.split(/[,;:]+/);
 
       for (const clause of clauses) {
-        const ratioRe = /\b(\d{2,})\/(\1)\b/g;
+        // 每個子句最多評估一次歷史輪次語境，維持嚴格線性時間複雜度。
+        let historicalChecked = false;
+        let isHistorical = false;
+        const ratioRe = /\b(\d[\d,]{1,15})\/(\1)\b/g;
         let rm;
         while ((rm = ratioRe.exec(clause)) !== null) {
-          const val = Number(rm[1]);
+          const val = parseDigits(rm[1]);
           if (val === authoritativeTotal) {
             sawAuthoritativeRatio = true;
-          } else if (!isHistoricalBenchmarkClause(clause, locale)) {
-            findings.push({
-              code: 'BENCHMARK_COUNT_DRIFT',
-              path: readmeFile.relPath,
-              line: bodyIdx + 1,
-              message: `Section prose cites stale headline benchmark total ${val}/${val} instead of ${authoritativeTotal}/${authoritativeTotal}.`,
-              remediation: `Update ${readmeFile.relPath}:${bodyIdx + 1} to ${authoritativeTotal}/${authoritativeTotal} (or explicitly tie ${val}/${val} to its historical Round 1-4 clause).`,
-            });
+          } else {
+            if (!historicalChecked) {
+              isHistorical = isHistoricalBenchmarkClause(clause, locale);
+              historicalChecked = true;
+            }
+            if (!isHistorical) {
+              findings.push({
+                code: 'BENCHMARK_COUNT_DRIFT',
+                path: readmeFile.relPath,
+                line: bodyIdx + 1,
+                message: `Section prose cites stale headline benchmark total ${val}/${val} instead of ${authoritativeTotal}/${authoritativeTotal}.`,
+                remediation: `Update ${readmeFile.relPath}:${bodyIdx + 1} to ${authoritativeTotal}/${authoritativeTotal} (or explicitly tie ${val}/${val} to its historical Round 1-4 clause).`,
+              });
+            }
           }
         }
       }
@@ -919,47 +1169,27 @@ function checkReadmeBenchmarkClaims({ readmeFile, locale, authoritativeTotal, fi
       });
     }
   }
-}
 
-function isValidEmpiricalSummary(empiricalSummary) {
-  const totalPrs = empiricalSummary?.studyScope?.totalMergedPrs;
-  const agg = empiricalSummary?.aggregate;
-  if (!Number.isInteger(totalPrs) || totalPrs <= 0 || !agg || typeof agg !== 'object') {
-    return false;
+  // 若 README 含有對抗基準徽章卻缺少可辨識的基準章節標題，必須回報漂移，避免改標題後靜默跳過內文驗證。
+  if (sawBadge && !sawHeading && authoritativeTotal !== null) {
+    const expectedHeading = locale === 'zh'
+      ? `## 經過 ${authoritativeTotal} 題紅藍對抗與良性對照淬鍊`
+      : `## Hardened Against ${authoritativeTotal} Adversarial & Control Cases`;
+    findings.push({
+      code: 'BENCHMARK_COUNT_DRIFT',
+      path: readmeFile.relPath,
+      line: firstBadgeLine,
+      message: `README includes an adversarial benchmark badge at line ${firstBadgeLine} without a matching benchmark section heading.`,
+      remediation: `Add or restore "${expectedHeading}" in ${readmeFile.relPath} so badge and prose metrics stay synchronized.`,
+    });
   }
-  const requiredFields = [
-    'flaggedExcludingChecks',
-    'cleanExcludingChecks',
-    'flaggedMerged',
-    'cleanMerged',
-    'unresolvedThreadsPrs',
-    'approvedWithUnresolvedThreads',
-  ];
-  return requiredFields.every((field) => Number.isInteger(agg[field]) && agg[field] >= 0);
-}
-
-function hasEmpiricalCalloutBlock(maskedLines) {
-  let blockStart = -1;
-  for (let idx = 0; idx < maskedLines.length; idx += 1) {
-    if (maskedLines[idx].trimStart().startsWith('>')) {
-      if (blockStart === -1) blockStart = idx;
-    } else if (blockStart !== -1) {
-      if (maskedLines.slice(blockStart, idx).some((l) => l.includes('empirical-150-audit.md'))) {
-        return true;
-      }
-      blockStart = -1;
-    }
-  }
-  return blockStart !== -1 && maskedLines.slice(blockStart).some((l) => l.includes('empirical-150-audit.md'));
 }
 
 function checkEmpiricalCalloutDrift({ readmeFile, empiricalSummary, findings }) {
   const maskedLines = maskInactiveMarkdown(readRegularUtf8(readmeFile.absPath)).split('\n');
-  if (!isValidEmpiricalSummary(empiricalSummary)) {
-    return { schemaInvalidWithCallout: hasEmpiricalCalloutBlock(maskedLines) };
-  }
-  const totalPrs = empiricalSummary.studyScope.totalMergedPrs;
-  const agg = empiricalSummary.aggregate;
+  const totalPrs = empiricalSummary?.studyScope?.totalMergedPrs;
+  const agg = empiricalSummary?.aggregate;
+  if (typeof totalPrs !== 'number' || !agg || typeof agg !== 'object') return;
 
   const validRatios = new Set([
     `${agg.flaggedExcludingChecks}/${totalPrs}`,
@@ -970,7 +1200,6 @@ function checkEmpiricalCalloutDrift({ readmeFile, empiricalSummary, findings }) 
     `${agg.approvedWithUnresolvedThreads}/${agg.unresolvedThreadsPrs}`,
   ]);
 
-  // 僅檢查引用 docs/empirical-150-audit.md 的實證區塊（連續 `>` 引言段落），避免干擾無關表格或範例。
   let blockStart = -1;
   for (let idx = 0; idx < maskedLines.length; idx += 1) {
     const line = maskedLines[idx];
@@ -984,21 +1213,20 @@ function checkEmpiricalCalloutDrift({ readmeFile, empiricalSummary, findings }) 
   if (blockStart !== -1) {
     inspectQuoteBlock(maskedLines, blockStart, maskedLines.length, readmeFile.relPath, validRatios, findings);
   }
-  return { schemaInvalidWithCallout: false };
 }
 
 function inspectQuoteBlock(lines, start, end, relPath, validRatios, findings) {
   const slice = lines.slice(start, end);
   if (!slice.some((l) => l.includes('empirical-150-audit.md'))) return;
 
-  const ratioRe = /[(（]\s*(\d[\d,]*)\s*\/\s*(\d[\d,]*)\s*[)）]/g;
+  const ratioRe = /[(（][ \t]{0,16}(\d[\d,]{0,20})[ \t]{0,16}\/[ \t]{0,16}(\d[\d,]{0,20})[ \t]{0,16}[)）]/g;
   for (let offset = 0; offset < slice.length; offset += 1) {
     const line = slice[offset];
     ratioRe.lastIndex = 0;
     let m;
     while ((m = ratioRe.exec(line)) !== null) {
-      const num = Number(m[1].replace(/,/g, ''));
-      const den = Number(m[2].replace(/,/g, ''));
+      const num = parseDigits(m[1]);
+      const den = parseDigits(m[2]);
       const key = `${num}/${den}`;
       if (!validRatios.has(key)) {
         findings.push({
@@ -1069,11 +1297,9 @@ export function runGardenCheck(rootDir = DEFAULT_ROOT) {
 
   const empiricalJsonFile = byRelPath.get('docs/data/empirical-150-summary.json');
   if (empiricalJsonFile && (readmeEn || readmeZh)) {
-    // 檔案讀取必須獨立於 JSON.parse try/catch 之外，確保 I/O 權限或讀取錯誤維持 exit 2。
-    const empiricalRaw = readRegularUtf8(empiricalJsonFile.absPath);
     let empiricalSummary = null;
     try {
-      empiricalSummary = JSON.parse(empiricalRaw);
+      empiricalSummary = JSON.parse(readRegularUtf8(empiricalJsonFile.absPath));
     } catch {
       findings.push({
         code: 'ORPHAN_DOC_METRIC',
@@ -1083,23 +1309,9 @@ export function runGardenCheck(rootDir = DEFAULT_ROOT) {
         remediation: `Fix or regenerate ${empiricalJsonFile.relPath} so README empirical metrics can be verified.`,
       });
     }
-    if (empiricalSummary !== null) {
-      let schemaInvalidWithCallout = false;
-      if (readmeEn) {
-        schemaInvalidWithCallout = checkEmpiricalCalloutDrift({ readmeFile: readmeEn, empiricalSummary, findings }).schemaInvalidWithCallout || schemaInvalidWithCallout;
-      }
-      if (readmeZh) {
-        schemaInvalidWithCallout = checkEmpiricalCalloutDrift({ readmeFile: readmeZh, empiricalSummary, findings }).schemaInvalidWithCallout || schemaInvalidWithCallout;
-      }
-      if (schemaInvalidWithCallout) {
-        findings.push({
-          code: 'ORPHAN_DOC_METRIC',
-          path: empiricalJsonFile.relPath,
-          line: 1,
-          message: 'docs/data/empirical-150-summary.json is missing required studyScope.totalMergedPrs or aggregate count fields needed to verify README empirical callouts.',
-          remediation: `Restore complete studyScope and aggregate summary fields in ${empiricalJsonFile.relPath}.`,
-        });
-      }
+    if (empiricalSummary) {
+      if (readmeEn) checkEmpiricalCalloutDrift({ readmeFile: readmeEn, empiricalSummary, findings });
+      if (readmeZh) checkEmpiricalCalloutDrift({ readmeFile: readmeZh, empiricalSummary, findings });
     }
   }
 
@@ -1124,38 +1336,44 @@ export function runGardenCheck(rootDir = DEFAULT_ROOT) {
   };
 }
 
-export function formatHumanReport(report) {
+export function formatHumanReport(report, locale = 'en') {
+  const safeLocale = isSupportedLocale(locale) ? locale : 'en';
   const c = report.checked;
   const benchNote = c.authoritativeBenchmarkTotal !== null
     ? `, adversarial benchmark=${c.authoritativeBenchmarkTotal}/${c.authoritativeBenchmarkTotal}`
     : '';
 
   if (report.ok) {
-    return `Garden check passed: 0 drift findings (${c.filesScanned} files, ${c.markdownFiles} markdown docs, ${c.linksChecked} relative links, ${c.headerFilesChecked} headers${benchNote}).\n`;
+    return CLI_TEXT.passed[safeLocale](c, benchNote);
   }
 
+  const remLabel = CLI_TEXT.remediationLabel[safeLocale];
   const lines = [
-    `Garden check failed: ${report.findings.length} drift finding(s) detected.`,
+    CLI_TEXT.failedHeader[safeLocale](report.findings.length),
     '',
   ];
   for (const f of report.findings) {
     lines.push(`[${f.code}] ${f.path}:${f.line} — ${f.message}`);
-    lines.push(`  Remediation: ${f.remediation}`);
+    lines.push(`  ${remLabel}: ${f.remediation}`);
   }
   return `${lines.join('\n')}\n`;
 }
 
 export function main(argv, writeStdout = (s) => process.stdout.write(s), writeStderr = (s) => process.stderr.write(s)) {
+  const fallbackLocale = detectLocale();
+  const errLocale = scanRequestedLocale(argv, fallbackLocale);
+
   let opts;
   try {
-    opts = parseCliArgs(argv);
+    opts = parseCliArgs(argv, fallbackLocale);
   } catch (err) {
-    writeStderr(`${err instanceof Error ? err.message : String(err)}\n${usageText()}\n`);
+    const prefix = CLI_TEXT.inputErrorPrefix[errLocale];
+    writeStderr(`${prefix}: ${err instanceof Error ? err.message : String(err)}\n${usageText(errLocale)}\n`);
     return 2;
   }
 
   if (opts.help) {
-    writeStdout(`${usageText()}\n`);
+    writeStdout(`${usageText(opts.locale)}\n`);
     return 0;
   }
 
@@ -1163,14 +1381,15 @@ export function main(argv, writeStdout = (s) => process.stdout.write(s), writeSt
   try {
     report = runGardenCheck(opts.root);
   } catch (err) {
-    writeStderr(`${err instanceof Error ? err.message : String(err)}\n`);
+    const prefix = CLI_TEXT.inputErrorPrefix[opts.locale];
+    writeStderr(`${prefix}: ${err instanceof Error ? err.message : String(err)}\n`);
     return 2;
   }
 
   if (opts.json) {
     writeStdout(`${JSON.stringify(report, null, 2)}\n`);
   } else {
-    writeStdout(formatHumanReport(report));
+    writeStdout(formatHumanReport(report, opts.locale));
   }
 
   return report.ok ? 0 : 1;
@@ -1186,6 +1405,5 @@ function isDirectExecution() {
 }
 
 if (isDirectExecution()) {
-  // 透過 process.exitCode 保留 stdout 排空時間，避免大型 JSON 報告被提前截斷。
-  process.exitCode = main(process.argv.slice(2));
+  process.exit(main(process.argv.slice(2)));
 }

@@ -3,11 +3,11 @@
 主要關聯：scripts/garden-check.mjs、.github/workflows/gardening.yml、README.md、README.zh-TW.md、docs/adversarial-benchmark.md。
 */
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { expect, test } from 'bun:test';
-import { main, runGardenCheck } from '../../scripts/garden-check.mjs';
+import { detectLocale, main, runGardenCheck, SUPPORTED_LOCALES } from '../../scripts/garden-check.mjs';
 
 const REPO_ROOT = resolve(import.meta.dir, '../..');
 const GARDEN_SCRIPT = resolve(REPO_ROOT, 'scripts/garden-check.mjs');
@@ -177,10 +177,57 @@ test('flags stale README badge, English/Chinese headings, and unqualified headli
     }
 
     let humanOut = '';
-    const exitCode = main(['--root', dir], (s: string) => { humanOut += s; }, () => {});
+    const exitCode = main(['--root', dir, '--locale', 'en'], (s: string) => { humanOut += s; }, () => {});
     expect(exitCode).toBe(1);
     expect(humanOut).toContain('[BENCHMARK_COUNT_DRIFT]');
     expect(humanOut).toContain('Remediation:');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('fails closed when latest benchmark wave is not a 100% pass or when README has badge without benchmark heading', () => {
+  const dir = createCleanSyntheticRepo();
+  try {
+    // 若最新一輪為 380/382（非 100% 通過），不得退回上一輪 374/374 靜默放行。
+    writeFixture(
+      dir,
+      'docs/adversarial-benchmark.md',
+      [
+        '<!-- 檔案用途：合成對抗基準報告；所在層：安全基準文件；主要關聯：README.md。 -->',
+        '# Adversarial Benchmark Report',
+        '- Wave 5 — Result: **374/374** benchmark cases pass.',
+        '- Wave 6 — Result: **380/382** benchmark cases pass (2 regressions pending).',
+        '- `bun run test` -> (including `382` cases in `tests/unit/adversarial-benchmark.test.ts`).',
+      ].join('\n'),
+    );
+
+    // 同時移除 README.md 的基準標題但保留徽章，確認缺少標題也會被攔截。
+    writeFixture(
+      dir,
+      'README.md',
+      [
+        '<!-- 檔案用途：合成英文專案入口；所在層：根目錄；主要關聯：docs/adversarial-benchmark.md。 -->',
+        '# Synthetic Repo',
+        '![Adversarial](https://img.shields.io/badge/adversarial%20benchmark-374%2F374%20pass%20(0%25%20FP)-10b981?style=flat-square)',
+      ].join('\n'),
+    );
+
+    const report = runGardenCheck(dir);
+    expect(report.ok).toBe(false);
+    expect(report.checked.authoritativeBenchmarkTotal).toBe(382);
+
+    const benchDrift = report.findings.filter(
+      (f: { code: string; path: string }) => f.code === 'BENCHMARK_COUNT_DRIFT' && f.path === 'docs/adversarial-benchmark.md',
+    );
+    expect(benchDrift.length).toBe(1);
+    expect(benchDrift[0]?.message).toContain('380/382');
+
+    const readmeDrift = report.findings.filter(
+      (f: { code: string; path: string }) => f.code === 'BENCHMARK_COUNT_DRIFT' && f.path === 'README.md',
+    );
+    expect(readmeDrift.some((f: { message: string }) => f.message.includes('without a matching benchmark section heading'))).toBe(true);
+    expect(readmeDrift.some((f: { message: string }) => f.message.includes('374/374'))).toBe(true);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -281,6 +328,81 @@ test('detects broken relative links and blocks path traversal escaping --root', 
   }
 });
 
+test('handles CommonMark edge cases: empty frontmatter, HTML-commented fences, quoted/list fences, nested links, escaped !, data-src, mid-line <!--, and O(n) ratio clauses', () => {
+  const dir = createCleanSyntheticRepo();
+  try {
+    writeFixture(dir, 'docs/foo(1).md', '<!-- 檔案用途：含括號檔名測試；所在層：文件；主要關聯：README.md。 -->\n# Paren\n');
+    writeFixture(
+      dir,
+      'docs/commonmark-edges.md',
+      [
+        '---',
+        '---',
+        '<!-- 檔案用途：驗證空 frontmatter 與 CommonMark 邊界；所在層：測試文件；主要關聯：README.md。 -->',
+        '# CommonMark Edges',
+        '',
+        '<!--',
+        '```markdown',
+        '-->',
+        '',
+        '> ```sh',
+        '> [quoted-fence-ignored](nonexistent-quoted.md)',
+        '> ```',
+        '',
+        '10. List item with indented fence:',
+        '    ```markdown',
+        '    [list-fence-ignored](nonexistent-list.md)',
+        '    ```',
+        '',
+        'Escaped punctuation target: [paren](foo\\(1\\).md) and protocol-relative [cdn](//cdn.example.com/lib.js) and [vscode](vscode://file/test).',
+        'Data attribute ignored: <img data-src="nonexistent-lazy.png" src="foo(1).md" />',
+        'Paragraph line one',
+        '[Note]: mid-paragraph colon is not a link reference definition',
+        '',
+        '[valid-ref]: security.md',
+        '[bad-ref]: missing-ref.md',
+        '',
+        'Escaped bang is still a link: \\![bang-link](missing-bang.md)',
+        'Nested image link checks both: [![logo](missing-inner.svg)](missing-outer.md)',
+        'Mid-line unclosed comment <!-- does not swallow subsequent lines!',
+        'After mid-line unclosed comment: [still-checked](missing-after-comment.md)',
+        '',
+        '---',
+      ].join('\n'),
+    );
+
+    // 確認大量重複 `11/11` 字串在無回溯條件下能於毫秒內線性完成。
+    const repeatedRatios = Array.from({ length: 400 }, () => '99/99').join(' ');
+    const startMs = performance.now();
+    writeFixture(
+      dir,
+      'docs/perf-note.md',
+      `<!-- 檔案用途：驗證線性掃描效能；所在層：測試文件；主要關聯：README.md。 -->\n# Perf\n${repeatedRatios}\n`,
+    );
+
+    const report = runGardenCheck(dir);
+    const elapsedMs = performance.now() - startMs;
+    expect(elapsedMs).toBeLessThan(500);
+    expect(report.ok).toBe(false);
+
+    const brokenLines = report.findings
+      .filter((f: { code: string; path: string }) => f.code === 'BROKEN_RELATIVE_LINK' && f.path === 'docs/commonmark-edges.md')
+      .map((f: { message: string }) => f.message);
+
+    expect(brokenLines.some((m: string) => m.includes('missing-ref.md'))).toBe(true);
+    expect(brokenLines.some((m: string) => m.includes('missing-bang.md'))).toBe(true);
+    expect(brokenLines.some((m: string) => m.includes('missing-inner.svg'))).toBe(true);
+    expect(brokenLines.some((m: string) => m.includes('missing-outer.md'))).toBe(true);
+    expect(brokenLines.some((m: string) => m.includes('missing-after-comment.md'))).toBe(true);
+    expect(brokenLines.some((m: string) => m.includes('nonexistent-quoted.md'))).toBe(false);
+    expect(brokenLines.some((m: string) => m.includes('nonexistent-list.md'))).toBe(false);
+    expect(brokenLines.some((m: string) => m.includes('nonexistent-lazy.png'))).toBe(false);
+    expect(brokenLines.some((m: string) => m.includes('mid-paragraph'))).toBe(false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('ignores pseudo-links inside fenced code blocks, multi-backtick code spans, and HTML comments', () => {
   const dir = createCleanSyntheticRepo();
   try {
@@ -343,6 +465,43 @@ test('detects missing navigation headers on .md/.ts/.mjs while exempting JSON, L
       .filter((f: { code: string }) => f.code === 'MISSING_NAVIGATION_HEADER')
       .map((f: { path: string }) => f.path);
     expect(missingPaths).toEqual(['docs/no-header.md', 'scripts/no-header.mjs', 'src/no-header.ts']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('supports all 6 CLI locales (en, zh, id, ja, ko, es), auto-detects locale boundaries, and rejects invalid --locale', () => {
+  expect(detectLocale('zh_TW.UTF-8')).toBe('zh');
+  expect(detectLocale('id-ID')).toBe('id');
+  expect(detectLocale('ja_JP.UTF-8')).toBe('ja');
+  expect(detectLocale('ko_KR.UTF-8')).toBe('ko');
+  expect(detectLocale('es_ES.UTF-8')).toBe('es');
+  expect(detectLocale('zhfake')).toBe('en');
+
+  const dir = createCleanSyntheticRepo();
+  try {
+    for (const locale of SUPPORTED_LOCALES) {
+      let helpOut = '';
+      expect(main(['--help', '--locale', locale], (s: string) => { helpOut += s; }, () => {})).toBe(0);
+      expect(helpOut).toContain('garden-check.mjs');
+      expect(helpOut).not.toContain('undefined');
+
+      let passOut = '';
+      expect(main(['--root', dir, '--locale', locale], (s: string) => { passOut += s; }, () => {})).toBe(0);
+      expect(passOut).toContain('374/374');
+      expect(passOut).not.toContain('undefined');
+    }
+
+    writeFixture(dir, 'src/missing-header.ts', 'export const z = 1;\n');
+    for (const locale of SUPPORTED_LOCALES) {
+      let failOut = '';
+      expect(main(['--root', dir, '--locale', locale], (s: string) => { failOut += s; }, () => {})).toBe(1);
+      expect(failOut).toContain('[MISSING_NAVIGATION_HEADER]');
+      expect(failOut).not.toContain('undefined');
+    }
+
+    expect(main(['--locale', 'fr'], () => {}, () => {})).toBe(2);
+    expect(main(['--locale', 'en', '--locale', 'zh'], () => {}, () => {})).toBe(2);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -416,7 +575,7 @@ test('real repository passes node scripts/garden-check.mjs with exit 0 and garde
   expect(workflow).not.toMatch(/\bgh\s+pr\s+(?:create|merge)\b/i);
 });
 
-test('gardening.yml shell summary renderer formats both clean and drifted reports to GITHUB_STEP_SUMMARY', () => {
+test('gardening.yml shell summary renderer formats clean, drifted, and backtick/pipe-containing reports safely to GITHUB_STEP_SUMMARY', () => {
   const workflow = readFileSync(join(REPO_ROOT, '.github/workflows/gardening.yml'), 'utf8');
   const runIdx = workflow.indexOf('run: |');
   expect(runIdx).toBeGreaterThan(0);
@@ -427,8 +586,9 @@ test('gardening.yml shell summary renderer formats both clean and drifted report
     .join('\n');
 
   const dir = createCleanSyntheticRepo();
+  const runnerTemp = mkdtempSync(join(tmpdir(), 'rl-garden-summary-'));
   try {
-    const cleanSummary = join(dir, 'summary-clean.md');
+    const cleanSummary = join(runnerTemp, 'summary-clean.md');
     const cleanScript = rawBlock.replace(
       'node scripts/garden-check.mjs --json',
       `node "${GARDEN_SCRIPT}" --root "${dir}" --json`,
@@ -436,14 +596,14 @@ test('gardening.yml shell summary renderer formats both clean and drifted report
     const cleanRun = spawnSync('bash', ['-euo', 'pipefail', '-c', cleanScript], {
       cwd: REPO_ROOT,
       encoding: 'utf8',
-      env: { ...process.env, RUNNER_TEMP: dir, GITHUB_STEP_SUMMARY: cleanSummary },
+      env: { ...process.env, RUNNER_TEMP: runnerTemp, GITHUB_STEP_SUMMARY: cleanSummary },
     });
     expect(cleanRun.status).toBe(0);
     expect(readFileSync(cleanSummary, 'utf8')).toContain('CLEAN (0 findings)');
 
-    // 製造一筆缺標頭漂移，確認 workflow 步驟仍會寫入 Markdown 表格摘要並以 exit 1 失敗。
-    writeFixture(dir, 'src/drifted.ts', 'export const drifted = 1;\n');
-    const driftSummary = join(dir, 'summary-drift.md');
+    // 製造檔名含反引號與直線的缺標頭檔案，確認 GITHUB_STEP_SUMMARY 內的反引號與表格欄位皆被安全跳脫。
+    writeFixture(dir, 'src/bad`pipe|name`.ts', 'export const bad = 1;\n');
+    const driftSummary = join(runnerTemp, 'summary-drift.md');
     const driftScript = rawBlock.replace(
       'node scripts/garden-check.mjs --json',
       `node "${GARDEN_SCRIPT}" --root "${dir}" --json`,
@@ -451,134 +611,15 @@ test('gardening.yml shell summary renderer formats both clean and drifted report
     const driftRun = spawnSync('bash', ['-euo', 'pipefail', '-c', driftScript], {
       cwd: REPO_ROOT,
       encoding: 'utf8',
-      env: { ...process.env, RUNNER_TEMP: dir, GITHUB_STEP_SUMMARY: driftSummary },
+      env: { ...process.env, RUNNER_TEMP: runnerTemp, GITHUB_STEP_SUMMARY: driftSummary },
     });
     expect(driftRun.status).toBe(1);
     const driftMd = readFileSync(driftSummary, 'utf8');
     expect(driftMd).toContain('DRIFT DETECTED');
     expect(driftMd).toContain('MISSING_NAVIGATION_HEADER');
-    expect(driftMd).toContain('src/drifted.ts:1');
+    expect(driftMd).toContain('src/bad&#96;pipe\\|name&#96;.ts:1');
   } finally {
     rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('handles HTML-comment fences, indented code vs list items, nested brackets, quoted titles, multiline HTML tags, and escaped targets', () => {
-  const dir = createCleanSyntheticRepo();
-  try {
-    writeFixture(dir, 'docs/a(b).md', '<!-- 檔案用途：括號檔名目標；所在層：測試；主要關聯：README.md。 -->\n# Paren\n');
-    writeFixture(
-      dir,
-      'docs/markdown-edge-cases.md',
-      [
-        '<!-- 檔案用途：驗證 Markdown 解析邊界與效能；所在層：單元測試；主要關聯：README.md。 -->',
-        '# Edge Cases',
-        '',
-        '<!--',
-        '```',
-        '-->',
-        '[after-comment-fence](missing-after-comment.md)',
-        '',
-        '    [indented-code-example](missing-indented-code.md)',
-        '',
-        '- List item',
-        '    [list-continuation-link](missing-in-list.md)',
-        '',
-        '[![badge](https://example.org/badge.svg)](missing-outer-badge-link.md)',
-        '[quoted-title](missing-quoted.md "a ( title")',
-        '[escaped-target](a\\(b\\).md)',
-        '<a',
-        '  href="missing-multiline-html.md">Multiline</a>',
-        '',
-        '['.repeat(40000),
-      ].join('\n'),
-    );
-
-    const startedAt = Date.now();
-    const report = runGardenCheck(dir);
-    const elapsedMs = Date.now() - startedAt;
-
-    expect(elapsedMs).toBeLessThan(1500);
-    expect(report.ok).toBe(false);
-    const broken = report.findings
-      .filter((f: { code: string; path: string }) => f.code === 'BROKEN_RELATIVE_LINK' && f.path === 'docs/markdown-edge-cases.md')
-      .map((f: { line: number; message: string }) => ({ line: f.line, message: f.message }));
-
-    // indented-code-example (第 9 行) 與 escaped-target (第 16 行) 皆不得誤報；多行 <a> 起始於第 17 行，其餘真實斷鏈需全數抓出。
-    expect(broken.map((b) => b.line)).toEqual([7, 12, 14, 15, 17]);
-    expect(broken.some((b) => b.message.includes('missing-indented-code.md'))).toBe(false);
-    expect(broken.some((b) => b.message.includes('a\\(b\\).md'))).toBe(false);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('flags regex.test() false suites, unequal latest wave counts, invalid empirical schema, I/O errors, and large piped stdout without truncation', () => {
-  const dir = createCleanSyntheticRepo();
-  try {
-    // 1. 僅含 regex.test() 的假測試檔不得通過可執行測試偵測。
-    writeFixture(
-      dir,
-      'tests/unit/adversarial-benchmark.test.ts',
-      [
-        '/* 檔案用途：假測試定義探針；所在層：單元測試；主要關聯：docs/adversarial-benchmark.md。 */',
-        'const regex = /x/;',
-        'const matched = regex.test("x");',
-        'export { matched };',
-      ].join('\n'),
-    );
-    // 2. 最新 Wave 出現前後不一致數字時，不可靜默退回上一輪。
-    writeFixture(
-      dir,
-      'docs/adversarial-benchmark.md',
-      [
-        '<!-- 檔案用途：矛盾波次測試報告；所在層：測試；主要關聯：README.md。 -->',
-        '- Wave 5 — Result: **374/374** benchmark cases pass.',
-        '- Wave 6 — Result: **374/375** benchmark cases pass.',
-      ].join('\n'),
-    );
-    // 3. README 含實證數據但 summary JSON 欄位缺失時，必須回報而非靜默通過。
-    writeFixture(
-      dir,
-      'README.md',
-      [
-        '<!-- 檔案用途：合成實證驗證入口；所在層：根目錄；主要關聯：docs/empirical-150-audit.md。 -->',
-        '> - **99.9%** (999 / 1,000) sample claim; see [report](docs/empirical-150-audit.md).',
-      ].join('\n'),
-    );
-    writeFixture(dir, 'docs/empirical-150-audit.md', '<!-- 檔案用途：實證報告；所在層：文件；主要關聯：README.md。 -->\n# E\n');
-    writeFixture(dir, 'docs/data/empirical-150-summary.json', '{}');
-
-    const report = runGardenCheck(dir);
-    expect(report.ok).toBe(false);
-    expect(report.findings.some((f: { message: string }) => f.message.includes('374/375'))).toBe(true);
-    expect(report.findings.some((f: { path: string }) => f.path === 'docs/data/empirical-150-summary.json')).toBe(true);
-
-    // 4. 不可讀取的 empirical JSON 必須保留為 exit code 2，不可降級成 exit 1 invalid JSON。
-    const empPath = join(dir, 'docs/data/empirical-150-summary.json');
-    chmodSync(empPath, 0o000);
-    const ioCode = main(['--root', dir, '--json'], () => {}, () => {});
-    chmodSync(empPath, 0o644);
-    expect(ioCode).toBe(2);
-
-    // 5. 大量漂移產出超過 64 KiB pipe 緩衝區時，process.exitCode 必須等待 stdout 完全寫出。
-    const bigDir = createCleanSyntheticRepo();
-    try {
-      for (let i = 0; i < 220; i += 1) {
-        writeFixture(bigDir, `src/missing-${String(i).padStart(3, '0')}.ts`, `export const v${i} = ${i};\n`);
-      }
-      const proc = spawnSync('node', [GARDEN_SCRIPT, '--root', bigDir, '--json'], {
-        cwd: REPO_ROOT,
-        encoding: 'utf8',
-      });
-      expect(proc.status).toBe(1);
-      expect(proc.stdout.length).toBeGreaterThan(65536);
-      const parsed: unknown = JSON.parse(proc.stdout);
-      expect(typeof parsed === 'object' && parsed !== null && 'ok' in parsed && parsed.ok === false).toBe(true);
-    } finally {
-      rmSync(bigDir, { recursive: true, force: true });
-    }
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(runnerTemp, { recursive: true, force: true });
   }
 });

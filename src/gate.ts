@@ -51,6 +51,13 @@ const ATX_HEADING_RE = /^ {0,3}#{1,6}(?:[ \t]|$)/;
 const THEMATIC_BREAK_RE = /^ {0,3}(?:\*(?:[ \t]*\*){2,}|-(?:[ \t]*-){2,}|_(?:[ \t]*_){2,})[ \t]*$/;
 // 依 CommonMark 0.31.2 §5.2，僅非空無序清單項或起始編號為 1（含前導零、總長不超過 9 位）的非空有序清單項可中斷段落。
 const LIST_ITEM_RE = /^ {0,3}(?:[-+*]|0{0,8}1[.)])[ \t]+\S/;
+// 涵蓋 CommonMark 0.31.2 §4.6 第 1 類原始 HTML 區塊（pre/script/style/textarea）的開頭與閉合條件。
+// GFM §6.11 會轉義禁用標籤（script/style/textarea），故正向乾淨證據排除全部四者，負向阻擋／重複檢查額外涵蓋禁用標籤內文字。
+const HTML_TYPE1_OPEN_RE = /^ {0,3}<(?:pre|script|style|textarea)(?:[ \t>]|$)/i;
+const HTML_PRE_OPEN_RE = /^ {0,3}<pre(?:[ \t>]|$)/i;
+const HTML_TYPE1_CLOSE_RE = /<\/(?:pre|script|style|textarea)>/i;
+const HTML_PRE_CLOSE_RE = /<\/pre>/i;
+const HTML_DISALLOWED_TYPE1_RE = /<(?:script|style|textarea)(?:[ \t>]|$)/im;
 // 涵蓋 CommonMark 0.31.2 §4.6 第 1–6 類可中斷段落的 HTML 區塊開頭；第 1 類（pre/script/style/textarea）僅接受開頭標籤，不含閉合或自閉合標籤。
 const HTML_BLOCK_OPENER_RE = /^ {0,3}<(?:!--|\?|![A-Z]|!\[CDATA\[|(?:pre|script|style|textarea)(?:[ \t>]|$)|\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?:[\s/>]|$))/i;
 
@@ -146,13 +153,16 @@ function createBacktickMatcher(para: string): (openStart: number, tickLen: numbe
 
 // 依 CommonMark 順序先追蹤程式碼圍欄、引用（含 §5.1 lazy continuation）與縮排區塊，再於有效段落內左至右同步解析 inline code span 與 HTML 註解：
 // 既避免圍欄或行內反引號中的字面 `<!--` 吞掉後續合法標記，也擋下註解、引用與程式碼區段內的假標記。
-function activeMarkdownLines(body: string, options: { stripQuotesAndIndent?: boolean; stripInlineCode?: boolean } = {}): string[] {
+function activeMarkdownLines(body: string, options: { stripQuotesAndIndent?: boolean; stripInlineCode?: boolean; onlyPreHtmlBlock?: boolean } = {}): string[] {
   const workLines = body.split('\n');
   const active: string[] = [];
   const stripQuotes = Boolean(options.stripQuotesAndIndent);
+  const openHtmlRe = options.onlyPreHtmlBlock ? HTML_PRE_OPEN_RE : HTML_TYPE1_OPEN_RE;
+  const closeHtmlRe = options.onlyPreHtmlBlock ? HTML_PRE_CLOSE_RE : HTML_TYPE1_CLOSE_RE;
   let fenceChar: '`' | '~' | null = null;
   let fenceLen = 0;
   let inHtmlComment = false;
+  let inHtmlCodeBlock = false;
   let inBlockquoteParagraph = false;
   let blockquoteDepth = 0;
 
@@ -160,7 +170,7 @@ function activeMarkdownLines(body: string, options: { stripQuotesAndIndent?: boo
     stripQuotes && (isIndentedCodeLine(line) || isBlockquoteLine(line));
 
   const isBlockBoundary = (line: string) =>
-    IS_BLANK_LINE(line) || isOpeningFence(line) !== null || isQuoteOrIndent(line) || /^ {0,3}<!--/.test(line);
+    IS_BLANK_LINE(line) || isOpeningFence(line) !== null || openHtmlRe.test(line) || isQuoteOrIndent(line) || /^ {0,3}<!--/.test(line);
 
   let idx = 0;
   while (idx < workLines.length) {
@@ -169,6 +179,15 @@ function activeMarkdownLines(body: string, options: { stripQuotesAndIndent?: boo
       if (isClosingFence(rawLine, fenceChar, fenceLen)) {
         fenceChar = null;
         fenceLen = 0;
+      }
+      active.push('');
+      idx++;
+      continue;
+    }
+    if (inHtmlCodeBlock) {
+      // CommonMark §4.6 第 1 類區塊在包含對應閉合標籤的那一整列結束；該列本身仍屬字面 HTML 不可放行。
+      if (closeHtmlRe.test(rawLine)) {
+        inHtmlCodeBlock = false;
       }
       active.push('');
       idx++;
@@ -202,6 +221,15 @@ function activeMarkdownLines(body: string, options: { stripQuotesAndIndent?: boo
         blockquoteDepth = 0;
         fenceChar = openFence.ch;
         fenceLen = openFence.len;
+        active.push('');
+        idx++;
+        continue;
+      }
+      if (openHtmlRe.test(line)) {
+        // 依 CommonMark §4.6 第 1 類排除 pre/script/style/textarea 字面內容，避免範例程式碼滿足乾淨審查證據。
+        inBlockquoteParagraph = false;
+        blockquoteDepth = 0;
+        if (!closeHtmlRe.test(line)) inHtmlCodeBlock = true;
         active.push('');
         idx++;
         continue;
@@ -309,22 +337,25 @@ function activeMarkdownLines(body: string, options: { stripQuotesAndIndent?: boo
 }
 
 // 依 CommonMark 順序擷取有效段落內完整閉合的 HTML 註解標記，略過圍欄、引用（含 lazy continuation）、縮排區塊與 inline code span 內的範例。
-function activeHtmlCommentMarkers(body: string): string[] | null {
+function activeHtmlCommentMarkers(body: string, options: { onlyPreHtmlBlock?: boolean } = {}): string[] | null {
   if (typeof body !== 'string') return null;
   const normalized = body.replace(/\r\n/g, '\n');
   if (normalized.includes('\r')) return null;
   const workLines = normalized.split('\n');
+  const openHtmlRe = options.onlyPreHtmlBlock ? HTML_PRE_OPEN_RE : HTML_TYPE1_OPEN_RE;
+  const closeHtmlRe = options.onlyPreHtmlBlock ? HTML_PRE_CLOSE_RE : HTML_TYPE1_CLOSE_RE;
   const comments: string[] = [];
   let fenceChar: '`' | '~' | null = null;
   let fenceLen = 0;
   let inHtmlComment = false;
+  let inHtmlCodeBlock = false;
   let inBlockquoteParagraph = false;
   let blockquoteDepth = 0;
   let currentComment = '';
 
   const isQuoteOrIndent = (line: string) => isIndentedCodeLine(line) || isBlockquoteLine(line);
   const isBlockBoundary = (line: string) =>
-    IS_BLANK_LINE(line) || isOpeningFence(line) !== null || isQuoteOrIndent(line);
+    IS_BLANK_LINE(line) || isOpeningFence(line) !== null || openHtmlRe.test(line) || isQuoteOrIndent(line);
 
   let idx = 0;
   while (idx < workLines.length) {
@@ -333,6 +364,13 @@ function activeHtmlCommentMarkers(body: string): string[] | null {
       if (isClosingFence(rawLine, fenceChar, fenceLen)) {
         fenceChar = null;
         fenceLen = 0;
+      }
+      idx++;
+      continue;
+    }
+    if (inHtmlCodeBlock) {
+      if (closeHtmlRe.test(rawLine)) {
+        inHtmlCodeBlock = false;
       }
       idx++;
       continue;
@@ -365,6 +403,14 @@ function activeHtmlCommentMarkers(body: string): string[] | null {
         blockquoteDepth = 0;
         fenceChar = openFence.ch;
         fenceLen = openFence.len;
+        idx++;
+        continue;
+      }
+      if (openHtmlRe.test(line)) {
+        // 與 activeMarkdownLines 同步：第 1 類原始 HTML 區塊內的字面註解標記不得視為有效收據或概述標記。
+        inBlockquoteParagraph = false;
+        blockquoteDepth = 0;
+        if (!closeHtmlRe.test(line)) inHtmlCodeBlock = true;
         idx++;
         continue;
       }
@@ -646,8 +692,13 @@ export function parseCodeRabbitReview(body: string): CodeRabbitReviewSummary | n
   if (actionableMatches.length !== 1) return null;
   if (NEGATION_BEFORE_MARKER_RE.test(stripInvisible(actionableMatches[0]!.prefix))) return null;
 
-  // 正向乾淨標記維持嚴格比對；負向計數與衝突 SHA 檢查先剝除隱形字元以防 \u200b 拆分繞過。
-  const activeNegativeText = stripInvisible(activeLines.join('\n'));
+  // 正向乾淨標記維持嚴格比對；負向計數與衝突 SHA 檢查先剝除隱形字元並額外涵蓋 GFM §6.11 禁用標籤內文字，以防 \u200b 拆分或未閉合 <textarea> 繞過。
+  const hasDisallowedHtml = HTML_DISALLOWED_TYPE1_RE.test(normalized);
+  const activeNegativeText = stripInvisible(
+    hasDisallowedHtml
+      ? activeMarkdownLines(normalized, { stripQuotesAndIndent: true, stripInlineCode: true, onlyPreHtmlBlock: true }).join('\n')
+      : activeLines.join('\n'),
+  );
   let outsideDiffCount = 0;
   CODERABBIT_OUTSIDE_DIFF_RE.lastIndex = 0;
   let outMatch: RegExpExecArray | null;
@@ -670,9 +721,16 @@ export function parseCodeRabbitReview(body: string): CodeRabbitReviewSummary | n
   const statedCommit = foundCommits.size === 1 ? [...foundCommits][0]! : null;
 
   let batchIncomplete = false;
-  for (const comment of activeComments) {
-    if (CODERABBIT_PUBLICATION_OPEN_RE.test(comment) && isCodeRabbitPublicationIncomplete(comment)) {
-      batchIncomplete = true;
+  const negativeComments = hasDisallowedHtml
+    ? activeHtmlCommentMarkers(normalized, { onlyPreHtmlBlock: true })
+    : activeComments;
+  if (negativeComments === null) {
+    batchIncomplete = true;
+  } else {
+    for (const comment of negativeComments) {
+      if (CODERABBIT_PUBLICATION_OPEN_RE.test(comment) && isCodeRabbitPublicationIncomplete(comment)) {
+        batchIncomplete = true;
+      }
     }
   }
 
@@ -796,8 +854,13 @@ export function parseClaudeReview(body: string): ClaudeReviewSummary | null {
   const activeNegativeText = stripInvisible(activeText);
   const hasAdditionalFindings = /\*\*Additional findings\*\*/i.test(activeNegativeText);
   const alertNegativeText = stripInvisible(extractGfmAlertText(normalized));
+  // GFM §6.11 禁用標籤（script/style/textarea）會被 GitHub 轉義為可見文字，故阻擋訊號須額外掃描其內文以維持 fail-closed。
+  const disallowedNegativeText = HTML_DISALLOWED_TYPE1_RE.test(normalized)
+    ? stripInvisible(activeMarkdownLines(normalized, { stripQuotesAndIndent: true, stripInlineCode: true, onlyPreHtmlBlock: true }).join('\n'))
+    : '';
   const hasBlockingSignal = hasClaudeBlockingText(activeNegativeText, nothingBlockingDeclared)
-    || (alertNegativeText.length > 0 && hasClaudeBlockingText(alertNegativeText, nothingBlockingDeclared));
+    || (alertNegativeText.length > 0 && hasClaudeBlockingText(alertNegativeText, nothingBlockingDeclared))
+    || (disallowedNegativeText.length > 0 && hasClaudeBlockingText(disallowedNegativeText, nothingBlockingDeclared));
 
   return {
     format,
@@ -861,6 +924,11 @@ export function parseCopilotReview(body: string): CopilotReviewSummary | null {
 
   const v2Markers = activeComments.filter((c) => COPILOT_V2_MARKER_RE.test(c));
   if (v2Markers.length === 1) {
+    // 若存在 GFM §6.11 禁用標籤（如未閉合 <textarea>），仍須檢查其後方是否出現重複的 ccr-overview-v2 標記。
+    if (HTML_DISALLOWED_TYPE1_RE.test(normalized)) {
+      const negComments = activeHtmlCommentMarkers(normalized, { onlyPreHtmlBlock: true });
+      if (negComments === null || negComments.filter((c) => COPILOT_V2_MARKER_RE.test(c)).length > 1) return null;
+    }
     const hasApprovalRecommended = activeLines.some((l) => /^###\s*🟢\s*Approval recommended\s*$/.test(l.trim()));
     const hasNoOpenIssues = activeLines.some((l) => /^\*\*No open issues\*\*(?:\s*🎉)?\s*$/.test(l.trim()));
     const hasChangesRecommended = activeLines.some((l) => /^###\s*(?:🟡|🔴)\s*Changes recommended/i.test(stripInvisible(l).trim()));

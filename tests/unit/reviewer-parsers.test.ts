@@ -1392,4 +1392,88 @@ describe('parser security regression tests (PR #27 review fixes)', () => {
     expect(parseCodeRabbitReview(`${distinctTicks}\n\n**Actionable comments posted: 0**`)?.actionableCount).toBe(0);
     expect(performance.now() - t1).toBeLessThan(100);
   });
+
+  test('CommonMark type 1 HTML blocks (<pre>/<script>/<style>/<textarea>) are excluded from clean review evidence', () => {
+    const assertBlocked = (
+      kind: 'claude' | 'copilot' | 'coderabbit',
+      login: string,
+      body: string,
+    ) => {
+      const s = snapshot();
+      s.reviews = [{ login, state: 'COMMENTED', commit: HEAD, body, at: AT_CLEAN, inlineCommentCount: 0 }];
+      expect(evaluate(s, botPolicy(kind, login)).ready).toBe(false);
+    };
+
+    const htmlWrappers: Array<[string, string]> = [
+      ['<pre>', '</pre>'],
+      ['<PRE class="code">', '</PRE>'],
+      ['<script>', '</script>'],
+      ['<style>', '</style>'],
+      ['<textarea>', '</textarea>'],
+      ['Note\n<pre>', '</pre>'],
+    ];
+
+    for (const [open, close] of htmlWrappers) {
+      // CodeRabbit：多行與單行 HTML 程式碼區塊不可滿足乾淨審查證據
+      const crBody = `${open}\n**Actionable comments posted: 0**\n${close}`;
+      expect(parseCodeRabbitReview(crBody)).toBeNull();
+      assertBlocked('coderabbit', 'coderabbitai[bot]', crBody);
+
+      // Copilot v2：HTML 區塊內的 marker 與核准文字皆不可通過
+      const cpV2Body = `${open}\n${copilotV2CleanBody()}\n${close}`;
+      expect(parseCopilotReview(cpV2Body)).toBeNull();
+      assertBlocked('copilot', 'copilot-pull-request-reviewer[bot]', cpV2Body);
+
+      // Copilot v1：標題外的 review 計數包在 HTML 區塊內不可通過
+      const cpV1Body = [
+        '## Pull request overview',
+        '',
+        open,
+        'Copilot reviewed 2 out of 2 changed files in this pull request and generated no comments.',
+        close,
+      ].join('\n');
+      expect(parseCopilotReview(cpV1Body)).toBeNull();
+      assertBlocked('copilot', 'copilot-pull-request-reviewer[bot]', cpV1Body);
+
+      // Claude：app-markers 收據包在 HTML 區塊內不可通過
+      const claudeBody = [
+        open,
+        'LGTM',
+        `<!-- bhfs:${'1'.repeat(48)} -->`,
+        `<!-- bhrv:${'2'.repeat(16)} -->`,
+        close,
+      ].join('\n');
+      expect(parseClaudeReview(claudeBody)).toBeNull();
+      assertBlocked('claude', 'claude[bot]', claudeBody);
+
+      // reviewedCommit：HTML 區塊內的 commit 宣告不可採信
+      expect(reviewedCommit(`${open}\n**Reviewed commit:** \`${HEAD}\`\n${close}`)).toBeNull();
+    }
+
+    // 單行與未閉合 <pre> 皆須 fail closed
+    expect(parseCodeRabbitReview('<pre>**Actionable comments posted: 0**</pre>')).toBeNull();
+    expect(parseCodeRabbitReview('<pre>\n**Actionable comments posted: 0**')).toBeNull();
+    assertBlocked('coderabbit', 'coderabbitai[bot]', '<pre>**Actionable comments posted: 0**</pre>');
+    assertBlocked('coderabbit', 'coderabbitai[bot]', '<pre>\n**Actionable comments posted: 0**');
+
+    // 對照：合法審查內含 <pre> 範例後，區塊閉合後的真實阻擋訊號與有效標記仍須正常生效
+    const claudeWithPreThenBlocking = [
+      '## Claude Code Review',
+      '',
+      'Summary.',
+      '',
+      '<pre>',
+      'example code',
+      '</pre>',
+      '**Blocking issues:** 1',
+    ].join('\n');
+    expect(parseClaudeReview(claudeWithPreThenBlocking)?.hasBlockingSignal).toBe(true);
+    assertBlocked('claude', 'claude[bot]', claudeWithPreThenBlocking);
+
+    const crCleanWithPreExample = `${coderabbitCleanBody()}\n\n<pre>\nconst ok = true;\n</pre>`;
+    expect(parseCodeRabbitReview(crCleanWithPreExample)?.actionableCount).toBe(0);
+    const crSameLinePreThenOutside = `${coderabbitCleanBody()}\n\n<pre>const x = 1;</pre>\nOutside diff range comments (1)`;
+    expect(parseCodeRabbitReview(crSameLinePreThenOutside)?.outsideDiffCount).toBe(1);
+    assertBlocked('coderabbit', 'coderabbitai[bot]', crSameLinePreThenOutside);
+  });
 });

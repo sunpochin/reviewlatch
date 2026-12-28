@@ -32,6 +32,11 @@ bun src/cli.ts audit-history --repo OWNER/REPO --limit 20
 
 Baseline mode (no `--config`) flags unreviewed heads, stale approvals, unresolved threads, and any non-`SUCCESS` check (including `SKIPPED`, `NEUTRAL`, and `PENDING`), while reporting classic commit statuses without a pinned GitHub App ID (`unpinned-checks`).
 
+> **Why this matters — anonymized read-only audit of 149 distinct OSS orgs (2,980 merged PRs):**
+> - **57.7%** (1,720 / 2,980) still had human review or discussion gaps **even excluding CI checks**.
+> - **10.0%** (298 / 2,980) merged with unresolved review threads — and **42.3%** (126 / 298) of those already carried a fresh formal `APPROVED` review on the exact merged `head`.
+> - GitHub `APPROVED` alone does not stop unresolved conversations or stale reviews. *(Strict baseline without `--config` cannot distinguish intentional maintainer direct merges from bypassed reviews; see the [full report](docs/empirical-150-audit.md) and [interactive chart](docs/empirical-150-chart.html).)*
+
 ## Where ReviewLatch Fits
 
 ReviewLatch is **not** a replacement for GitHub Branch Protection or another AI reviewer. It is the **fail-closed deterministic latch** that locks cross-model AI coding output to the exact reviewed commit before merge:

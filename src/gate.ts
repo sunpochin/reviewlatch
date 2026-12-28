@@ -2,9 +2,9 @@
 檔案用途：依審查版本、討論與 CI 決定是否放行；所在層：不做 I/O 的核心。
 主要關聯：model.ts、policy.ts、tests/unit/gate.test.ts；來源脈絡見 NOTICE.md。
 */
-import { ASCII_LOGIN_RE, hasInvisibleChars, isPlainObject, parseIsoInstant, parseStrictJson } from './model.ts';
+import { ASCII_LOGIN_RE, hasInvisibleChars, isPlainObject, parseIsoInstant, parseStrictJson, UNKNOWN_COMMIT_SHA } from './model.ts';
 import type { Review, Snapshot } from './model.ts';
-import type { Policy } from './policy.ts';
+import type { Policy, ReviewKind } from './policy.ts';
 import { inspectPrState, inspectThreads } from './readiness.ts';
 
 export type ReasonCode = 'closed' | 'draft' | 'base' | 'release' | 'mergeable' | 'mergeState' |
@@ -13,11 +13,13 @@ export type Reason = { code: ReasonCode; detail?: string };
 export type Decision = { ready: boolean; reasons: Reason[]; reviewers: string[] };
 
 const INVISIBLE_RE = /[\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g;
+const BIDI_CONTROL_RE = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/;
 function stripInvisible(value: string): string {
   return value.replace(INVISIBLE_RE, '');
 }
 
 const IS_BLANK_LINE = (line: string) => /^[ \t]*$/.test(line);
+const INLINE_BOT_MARKER_RE = /\*\*Reviewed commit:\*\*|\*\*Actionable comments posted:\s*\d+\*\*|Copilot reviewed \d+ out of \d+ changed files|Approval recommended|\*\*No open issues\*\*|<!--\s*(?:ccr-overview-v2|bhfs:|bhrv:|coderabbit-review-publication)|##\s*(?:Claude Code Review|Pull request overview|Code Review)/i;
 
 function isOpeningFence(rawLine: string): { ch: '`' | '~'; len: number } | null {
   const m = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(rawLine);
@@ -128,7 +130,7 @@ function activeMarkdownLines(body: string, options: { stripQuotesAndIndent?: boo
         }
         const spanContent = para.slice(runEnd, closeStart);
         const shouldReplaceSpan = spanContent.includes('\n')
-          || (Boolean(options.stripInlineCode) && /\*\*Reviewed commit:\*\*/i.test(spanContent))
+          || (Boolean(options.stripInlineCode) && INLINE_BOT_MARKER_RE.test(spanContent))
           || /\*\*Code Review\*\*/i.test(spanContent);
         if (shouldReplaceSpan) {
           // 以置換字元保留非空白佔位與原換行數，防止剝除後把前後殘留文字與獨立 SHA 反引號拼接成假標記。
@@ -159,6 +161,100 @@ function activeMarkdownLines(body: string, options: { stripQuotesAndIndent?: boo
     idx = end;
   }
   return active;
+}
+
+// 依 CommonMark 順序擷取有效段落內完整閉合的 HTML 註解標記，略過圍欄、引用、縮排區塊與 inline code span 內的範例。
+function activeHtmlCommentMarkers(body: string): string[] | null {
+  if (typeof body !== 'string') return null;
+  const normalized = body.replace(/\r\n/g, '\n');
+  if (normalized.includes('\r')) return null;
+  const workLines = normalized.split('\n');
+  const comments: string[] = [];
+  let fenceChar: '`' | '~' | null = null;
+  let fenceLen = 0;
+  let inHtmlComment = false;
+  let currentComment = '';
+
+  const isQuoteOrIndent = (line: string) => /^(?: {4}|\t)/.test(line) || line.trimStart().startsWith('>');
+  const isBlockBoundary = (line: string) =>
+    IS_BLANK_LINE(line) || isOpeningFence(line) !== null || isQuoteOrIndent(line);
+
+  let idx = 0;
+  while (idx < workLines.length) {
+    const rawLine = workLines[idx]!;
+    if (fenceChar !== null) {
+      if (isClosingFence(rawLine, fenceChar, fenceLen)) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+      idx++;
+      continue;
+    }
+    if (inHtmlComment) {
+      const closeIdx = rawLine.indexOf('-->');
+      if (closeIdx === -1) {
+        currentComment += `\n${rawLine}`;
+        idx++;
+        continue;
+      }
+      comments.push(`${currentComment}\n${rawLine.slice(0, closeIdx + 3)}`);
+      currentComment = '';
+      inHtmlComment = false;
+      workLines[idx] = rawLine.slice(closeIdx + 3);
+      continue;
+    }
+    const openFence = isOpeningFence(rawLine);
+    if (openFence) {
+      fenceChar = openFence.ch;
+      fenceLen = openFence.len;
+      idx++;
+      continue;
+    }
+    if (isQuoteOrIndent(rawLine) || IS_BLANK_LINE(rawLine)) {
+      idx++;
+      continue;
+    }
+    let end = idx + 1;
+    while (end < workLines.length && !isBlockBoundary(workLines[end]!)) end++;
+    const para = workLines.slice(idx, end).join('\n');
+    let p = 0;
+    while (p < para.length) {
+      if (para[p] === '`') {
+        let runEnd = p;
+        while (runEnd < para.length && para[runEnd] === '`') runEnd++;
+        const tickLen = runEnd - p;
+        let search = runEnd;
+        let closeStart = -1;
+        while (search < para.length) {
+          if (para[search] !== '`') { search++; continue; }
+          let closeEnd = search;
+          while (closeEnd < para.length && para[closeEnd] === '`') closeEnd++;
+          if (closeEnd - search === tickLen) { closeStart = search; break; }
+          search = closeEnd;
+        }
+        if (closeStart === -1) {
+          p = runEnd;
+        } else {
+          p = closeStart + tickLen;
+        }
+        continue;
+      }
+      if (para.startsWith('<!--', p)) {
+        const closeComment = para.indexOf('-->', p + 4);
+        if (closeComment !== -1) {
+          comments.push(para.slice(p, closeComment + 3));
+          p = closeComment + 3;
+          continue;
+        }
+        inHtmlComment = true;
+        currentComment = para.slice(p);
+        break;
+      }
+      p++;
+    }
+    idx = end;
+  }
+  return comments;
 }
 
 const REVIEWED_COMMIT_RE = /\*\*Reviewed commit:\*\*[ \t]*(?:\n[ \t]*)?`([0-9a-f]{7,40})`/gi;
@@ -271,12 +367,12 @@ export function codexReviewedCommit(body: string): string | null {
 
 // 錨定 Gemini Code Assist 失敗／配額耗盡訊息，避免把 PR 摘要中正常的 "quota" 或 "Security Review did not run" 註記誤判為失敗。
 const GEMINI_FAILURE_PATTERN =
-  /(?:daily|review|api)\s+(?:quota|rate\s+limit)\s+(?:has\s+been\s+)?(?:exceeded|reached)|you have reached your (?:daily )?(?:quota|limit)|unable to (?:complete|perform|generate) (?:the |this )?(?:code )?review|could not (?:complete|perform|generate) (?:the |this )?(?:code )?review|failed to (?:complete|perform|generate) (?:the |this )?(?:code )?review|code review (?:was )?(?:skipped|aborted|cancelled|canceled|incomplete)|an error occurred while (?:generating|performing) (?:the |this )?(?:code )?review/i;
+  /(?:daily|review|api)\s+(?:quota|rate\s+limit)\s+(?:has\s+been\s+)?(?:exceeded|reached)|you have reached your (?:daily )?(?:quota|limit)|unable to (?:complete|perform|generate) (?:the |this )?(?:code )?review|could not (?:complete|perform|generate) (?:the |this )?(?:code )?review|failed to (?:complete|perform|generate) (?:the |this )?(?:code )?review|code review (?:was )?(?:skipped|aborted|cancelled|canceled|incomplete)|an error occurred while (?:generating|performing) (?:the |this )?(?:code )?review|too large to review|exceeds the (?:maximum|size) limit|gemini code assist is (?:currently )?unable/i;
 
 export function isGeminiReview(body: string): boolean {
   if (typeof body !== 'string') return false;
-  const normalized = stripInvisible(body).replace(/\r\n/g, '\n').trimStart();
-  return /^## Code Review(?:\n|$)/.test(normalized);
+  const normalized = stripInvisible(body).replace(/\r\n/g, '\n').replace(/^(?:[ \t]*\n)+/, '');
+  return /^ {0,3}## Code Review(?:\n|$)/.test(normalized);
 }
 
 // 檢查 Gemini 留言是否包含配額耗盡或審查失敗訊息；不論是否帶有 ## Code Review 標題皆須納入訊號以作廢舊證據。
@@ -288,9 +384,346 @@ export function isGeminiFailure(body: string): boolean {
 // 嚴格 fail closed：Gemini 審查必須是當前 HEAD 上帶有 0 則行內留言的 ## Code Review，且不含配額／失敗訊息；未記錄 inlineCommentCount 一律視為未驗證。
 export function isCleanGeminiReview(review: Review): boolean {
   if (review.state !== 'COMMENTED' && review.state !== 'APPROVED') return false;
-  if (!isGeminiReview(review.body)) return false;
+  if (review.commit === UNKNOWN_COMMIT_SHA) return false;
+  if (typeof review.body !== 'string') return false;
+  const normalized = review.body.replace(/\r\n/g, '\n');
+  if (normalized.includes('\r') || BIDI_CONTROL_RE.test(normalized)) return false;
+  // 拒絕標題字元內含隱形字元之偽造標題（如 `#\u200b# Code Review`）。
+  if (!/^ {0,3}## Code Review(?:\n|$)/.test(normalized.replace(/^(?:[ \t]*\n)+/, ''))) return false;
   if (isGeminiFailure(review.body)) return false;
   return review.inlineCommentCount === 0;
+}
+
+export type CodeRabbitReviewSummary = {
+  actionableCount: number;
+  statedCommit: string | null;
+  outsideDiffCount: number;
+  batchIncomplete: boolean;
+};
+
+const CODERABBIT_FAILURE_RE =
+  /<!--\s*This is an auto-generated comment:\s*(?:rate limited|skip review|review in progress) by coderabbit\.ai\s*-->|^ {0,3}#{1,3}\s*Review limit reached\b|Review skipped\b|Automatic review is disabled|review paused|incremental review skipped|(?:rate|review)\s+limit\s+(?:exceeded|reached)|(?:unable|could not|failed) to (?:complete|perform|generate) (?:the |this )?(?:code )?review/im;
+const CODERABBIT_BATCH_COMMENT_RE = /^<!--\s*coderabbit-review-publication\s+v1\b[^>]*\bbatch=(\d+)\/(\d+)\s*-->$/i;
+const CODERABBIT_BATCH_BODY_RE = /<!--\s*coderabbit-review-publication\s+v1\b[^>]*\bbatch=(\d+)\/(\d+)\s*-->/gi;
+const CODERABBIT_ACTIONABLE_RE = /\*\*Actionable comments posted:\s*(\d+)\*\*/gi;
+const CODERABBIT_OUTSIDE_DIFF_RE = /Outside diff range comments\s*\((\d+)\)/gi;
+const CODERABBIT_BETWEEN_RE = /\bbetween\s+([0-9a-f]{40})\s+and\s+([0-9a-f]{40})\b/gi;
+const CODERABBIT_COMMIT_LINE_RE = /(?:^|\n)[ \t]*(?:-\s*)?\*\*(?:Reviewed\s+)?Commit:?\*\*:?[ \t]*`?([0-9a-f]{40})`?(?=[ \t]*(?:\n|$))/gi;
+
+export function isCodeRabbitFailure(body: string): boolean {
+  if (typeof body !== 'string') return false;
+  const stripped = stripInvisible(body).replace(/\r\n/g, '\n');
+  if (CODERABBIT_FAILURE_RE.test(stripped)) return true;
+  CODERABBIT_BATCH_BODY_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = CODERABBIT_BATCH_BODY_RE.exec(stripped)) !== null) {
+    const cur = Number(m[1]);
+    const total = Number(m[2]);
+    if (total < 1 || cur !== total) return true;
+  }
+  return false;
+}
+
+export function parseCodeRabbitReview(body: string): CodeRabbitReviewSummary | null {
+  if (typeof body !== 'string') return null;
+  const normalized = body.replace(/\r\n/g, '\n');
+  if (normalized.includes('\r') || BIDI_CONTROL_RE.test(normalized)) return null;
+  const activeLines = activeMarkdownLines(normalized, { stripQuotesAndIndent: true, stripInlineCode: true });
+  const activeComments = activeHtmlCommentMarkers(normalized);
+  if (activeComments === null) return null;
+
+  const actionableMatches: Array<{ count: number; prefix: string }> = [];
+  for (const line of activeLines) {
+    CODERABBIT_ACTIONABLE_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = CODERABBIT_ACTIONABLE_RE.exec(line)) !== null) {
+      actionableMatches.push({ count: Number(m[1]), prefix: line.slice(0, m.index) });
+    }
+  }
+  if (actionableMatches.length !== 1) return null;
+  if (NEGATION_BEFORE_MARKER_RE.test(stripInvisible(actionableMatches[0]!.prefix))) return null;
+
+  const activeText = activeLines.join('\n');
+  let outsideDiffCount = 0;
+  CODERABBIT_OUTSIDE_DIFF_RE.lastIndex = 0;
+  let outMatch: RegExpExecArray | null;
+  while ((outMatch = CODERABBIT_OUTSIDE_DIFF_RE.exec(activeText)) !== null) {
+    outsideDiffCount += Number(outMatch[1]);
+  }
+
+  const foundCommits = new Set<string>();
+  CODERABBIT_BETWEEN_RE.lastIndex = 0;
+  let bm: RegExpExecArray | null;
+  while ((bm = CODERABBIT_BETWEEN_RE.exec(activeText)) !== null) {
+    foundCommits.add(bm[2]!.toLowerCase());
+  }
+  CODERABBIT_COMMIT_LINE_RE.lastIndex = 0;
+  let cm: RegExpExecArray | null;
+  while ((cm = CODERABBIT_COMMIT_LINE_RE.exec(activeText)) !== null) {
+    foundCommits.add(cm[1]!.toLowerCase());
+  }
+  if (foundCommits.size > 1) return null;
+  const statedCommit = foundCommits.size === 1 ? [...foundCommits][0]! : null;
+
+  let batchIncomplete = false;
+  for (const comment of activeComments) {
+    const batchMatch = CODERABBIT_BATCH_COMMENT_RE.exec(comment);
+    if (batchMatch) {
+      const cur = Number(batchMatch[1]);
+      const total = Number(batchMatch[2]);
+      if (total < 1 || cur !== total) batchIncomplete = true;
+    }
+  }
+
+  return {
+    actionableCount: actionableMatches[0]!.count,
+    statedCommit,
+    outsideDiffCount,
+    batchIncomplete,
+  };
+}
+
+export function isCodeRabbitReview(body: string): boolean {
+  if (typeof body !== 'string') return false;
+  if (parseCodeRabbitReview(body) !== null) return true;
+  const lowered = stripInvisible(body).toLowerCase();
+  return lowered.includes('actionable comments posted:')
+    || lowered.includes('auto-generated comment by coderabbit for review status')
+    || lowered.includes('coderabbit-ai-generated:')
+    || lowered.includes('coderabbit-review-publication');
+}
+
+export function isCleanCodeRabbitReview(review: Review): boolean {
+  if (review.state !== 'COMMENTED' && review.state !== 'APPROVED') return false;
+  if (review.commit === UNKNOWN_COMMIT_SHA) return false;
+  if (isCodeRabbitFailure(review.body)) return false;
+  const parsed = parseCodeRabbitReview(review.body);
+  if (!parsed) return false;
+  if (parsed.actionableCount !== 0 || parsed.outsideDiffCount !== 0 || parsed.batchIncomplete) return false;
+  if (parsed.statedCommit !== null && parsed.statedCommit !== review.commit.toLowerCase()) return false;
+  return review.inlineCommentCount === 0;
+}
+
+export type ClaudeReviewSummary = {
+  format: 'app-markers' | 'heading';
+  statedCommit: string | null;
+  hasBlockingSignal: boolean;
+  hasAdditionalFindings: boolean;
+  nothingBlockingDeclared: boolean;
+};
+
+const CLAUDE_FAILURE_RE =
+  /<!--\s*code-review-skipped-automatic\s*-->|Code review skipped|no extra usage available|automated review is disabled|No review was started|(?:unable|could not|failed) to (?:complete|perform|generate) (?:the |this )?(?:code )?review|(?:usage|spend|rate)\s+limit\s+(?:was\s+)?(?:reached|exceeded)|review (?:was )?(?:skipped|aborted|cancelled|canceled|timed out|incomplete)|an error occurred while (?:generating|performing) (?:the |this )?(?:code )?review/i;
+const CLAUDE_BHFS_RE = /^<!--\s*bhfs:[0-9a-f]{16,64}\s*-->$/i;
+const CLAUDE_BHRV_RE = /^<!--\s*bhrv:[0-9a-f]{8,64}\s*-->$/i;
+const CLAUDE_HEADING_RE = /^ {0,3}#{2,3} Claude Code Review(?:\n|$)/;
+
+export function isClaudeFailure(body: string): boolean {
+  if (typeof body !== 'string') return false;
+  return CLAUDE_FAILURE_RE.test(stripInvisible(body).replace(/\r\n/g, '\n'));
+}
+
+export function parseClaudeReview(body: string): ClaudeReviewSummary | null {
+  if (typeof body !== 'string') return null;
+  const normalized = body.replace(/\r\n/g, '\n');
+  if (normalized.includes('\r') || BIDI_CONTROL_RE.test(normalized)) return null;
+  const activeLines = activeMarkdownLines(normalized, { stripQuotesAndIndent: true, stripInlineCode: true });
+  const activeComments = activeHtmlCommentMarkers(normalized);
+  if (activeComments === null) return null;
+  const activeText = activeLines.join('\n');
+
+  const bhfsCount = activeComments.filter((c) => CLAUDE_BHFS_RE.test(c)).length;
+  const bhrvCount = activeComments.filter((c) => CLAUDE_BHRV_RE.test(c)).length;
+  const trimmedLeading = normalized.replace(/^(?:[ \t]*\n)+/, '');
+  const hasHeading = CLAUDE_HEADING_RE.test(trimmedLeading);
+
+  let format: 'app-markers' | 'heading' | null = null;
+  if (bhfsCount === 1 && bhrvCount === 1 && activeText.trim().length > 0) {
+    format = 'app-markers';
+  } else if (hasHeading) {
+    // 僅接受標題列之後仍有實際審查內文的回應，防止只有標題或前置空行的空殼評論通過。
+    const headingIdx = activeLines.findIndex((line) => CLAUDE_HEADING_RE.test(line));
+    const afterHeading = headingIdx === -1 ? '' : activeLines.slice(headingIdx + 1).join('\n').trim();
+    if (afterHeading.length > 0 && !trimmedLeading.startsWith('## Claude Code Review\n\nNo review was started')) {
+      format = 'heading';
+    }
+  }
+  if (format === null) return null;
+
+  let statedCommit: string | null = null;
+  if (/\*\*Reviewed commit:\*\*/i.test(activeText)) {
+    const parsedCommit = reviewedCommit(normalized);
+    if (parsedCommit === null) return null;
+    statedCommit = parsedCommit;
+  }
+
+  const nothingBlockingDeclared = /(?:^|\n)[ \t]*\*\*Nothing blocking\.\*\*/i.test(activeText);
+  const hasAdditionalFindings = /\*\*Additional findings\*\*/i.test(activeText);
+  const hasBlockingSignal = activeText.includes('🔴')
+    || /(?:\*\*)?(?:blocking|critical)\s+(?:issue|bug|finding)s?(?:\*\*)?\s*:\s*[1-9]\d*/i.test(activeText)
+    || /(?:actionable|unresolved)\s+(?:findings|issues|comments)\s*:\s*[1-9]\d*/i.test(activeText)
+    || /(?:^|\n)[ \t]*(?:#{1,3}\s*)?(?:❌|🔴)\s*(?:changes requested|blocking)/i.test(activeText)
+    || (/Findings marked 🟡 are optional suggestions/i.test(activeText) && !nothingBlockingDeclared);
+
+  return {
+    format,
+    statedCommit,
+    hasBlockingSignal,
+    hasAdditionalFindings,
+    nothingBlockingDeclared,
+  };
+}
+
+export function isClaudeReview(body: string): boolean {
+  if (typeof body !== 'string') return false;
+  if (parseClaudeReview(body) !== null) return true;
+  const stripped = stripInvisible(body).replace(/\r\n/g, '\n');
+  const lowered = stripped.toLowerCase();
+  return lowered.includes('<!-- bhfs:')
+    || lowered.includes('<!-- bhrv:')
+    || /^ {0,3}#{2,3} claude code review(?:\n|$)/i.test(stripped.replace(/^(?:[ \t]*\n)+/, ''));
+}
+
+export function isCleanClaudeReview(review: Review): boolean {
+  if (review.state !== 'COMMENTED' && review.state !== 'APPROVED') return false;
+  if (review.commit === UNKNOWN_COMMIT_SHA) return false;
+  if (isClaudeFailure(review.body)) return false;
+  const parsed = parseClaudeReview(review.body);
+  if (!parsed) return false;
+  if (parsed.hasBlockingSignal) return false;
+  if (parsed.hasAdditionalFindings && !parsed.nothingBlockingDeclared) return false;
+  if (parsed.statedCommit !== null && !review.commit.toLowerCase().startsWith(parsed.statedCommit)) return false;
+  return review.inlineCommentCount === 0;
+}
+
+export type CopilotReviewSummary = {
+  format: 'v2' | 'v1';
+  cleanSignal: boolean;
+  openIssueCount: number;
+  reviewedFiles: number | null;
+  totalFiles: number | null;
+};
+
+const COPILOT_FAILURE_RE =
+  /Copilot (?:was )?unable to (?:complete |perform |generate )?review|Copilot (?:could not|failed to) (?:complete|perform|generate) (?:the |this )?(?:code )?review|(?:unable|could not|failed) to (?:complete|perform|generate) (?:the |this )?(?:code )?review|reached (?:their|your|its) (?:monthly |daily )?(?:quota|usage|rate) limit|Copilot reviewed 0 out of \d+ changed files|review (?:was )?(?:skipped|aborted|cancelled|canceled|incomplete)|no reviewable files/i;
+const COPILOT_V2_MARKER_RE = /^<!--\s*ccr-overview-v2\s*-->$/i;
+const COPILOT_V2_OPEN_ISSUES_RE = /(?:<strong>|\*\*)(\d+)\s+open\s+issues?(?:<\/strong>|\*\*)/gi;
+const COPILOT_V1_HEADING_RE = /^ {0,3}## Pull request overview(?:\n|$)/;
+const COPILOT_V1_REVIEWED_RE = /Copilot reviewed (\d+) out of (\d+) changed files in this pull request and generated (no comments|(\d+) comments?)\./gi;
+
+export function isCopilotFailure(body: string): boolean {
+  if (typeof body !== 'string') return false;
+  return COPILOT_FAILURE_RE.test(stripInvisible(body).replace(/\r\n/g, '\n'));
+}
+
+export function parseCopilotReview(body: string): CopilotReviewSummary | null {
+  if (typeof body !== 'string') return null;
+  const normalized = body.replace(/\r\n/g, '\n');
+  if (normalized.includes('\r') || BIDI_CONTROL_RE.test(normalized)) return null;
+  const activeLines = activeMarkdownLines(normalized, { stripQuotesAndIndent: true, stripInlineCode: true });
+  const activeComments = activeHtmlCommentMarkers(normalized);
+  if (activeComments === null) return null;
+  const activeText = activeLines.join('\n');
+
+  const v2Markers = activeComments.filter((c) => COPILOT_V2_MARKER_RE.test(c));
+  if (v2Markers.length === 1) {
+    const hasApprovalRecommended = activeLines.some((l) => /^###\s*🟢\s*Approval recommended\s*$/.test(l.trim()));
+    const hasNoOpenIssues = activeLines.some((l) => /^\*\*No open issues\*\*(?:\s*🎉)?\s*$/.test(l.trim()));
+    const hasChangesRecommended = activeLines.some((l) => /^###\s*(?:🟡|🔴)\s*Changes recommended/i.test(l.trim()));
+    let openIssueCount = 0;
+    COPILOT_V2_OPEN_ISSUES_RE.lastIndex = 0;
+    let om: RegExpExecArray | null;
+    while ((om = COPILOT_V2_OPEN_ISSUES_RE.exec(activeText)) !== null) {
+      openIssueCount += Number(om[1]);
+    }
+    const cleanSignal = hasApprovalRecommended && hasNoOpenIssues && !hasChangesRecommended && openIssueCount === 0;
+    return {
+      format: 'v2',
+      cleanSignal,
+      openIssueCount,
+      reviewedFiles: null,
+      totalFiles: null,
+    };
+  }
+  if (v2Markers.length > 1) return null;
+
+  if (COPILOT_V1_HEADING_RE.test(normalized.replace(/^(?:[ \t]*\n)+/, ''))) {
+    const matches: Array<{ reviewed: number; total: number; comments: number; prefix: string }> = [];
+    for (const line of activeLines) {
+      COPILOT_V1_REVIEWED_RE.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = COPILOT_V1_REVIEWED_RE.exec(line)) !== null) {
+        const comments = m[3]!.toLowerCase() === 'no comments' ? 0 : Number(m[4]);
+        matches.push({
+          reviewed: Number(m[1]),
+          total: Number(m[2]),
+          comments,
+          prefix: line.slice(0, m.index),
+        });
+      }
+    }
+    if (matches.length !== 1) return null;
+    const only = matches[0]!;
+    if (NEGATION_BEFORE_MARKER_RE.test(stripInvisible(only.prefix))) return null;
+    // Copilot v1 若僅涵蓋部分檔案（reviewed < total）代表覆蓋不全，必須 fail closed。
+    const cleanSignal = only.comments === 0 && only.total >= 1 && only.reviewed === only.total;
+    return {
+      format: 'v1',
+      cleanSignal,
+      openIssueCount: only.comments,
+      reviewedFiles: only.reviewed,
+      totalFiles: only.total,
+    };
+  }
+
+  return null;
+}
+
+export function isCopilotReview(body: string): boolean {
+  if (typeof body !== 'string') return false;
+  if (parseCopilotReview(body) !== null) return true;
+  const stripped = stripInvisible(body).replace(/\r\n/g, '\n');
+  const lowered = stripped.toLowerCase();
+  return lowered.includes('ccr-overview-v2')
+    || /^ {0,3}## pull request overview(?:\n|$)/i.test(stripped.replace(/^(?:[ \t]*\n)+/, ''))
+    || /copilot reviewed \d+ out of \d+ changed files/i.test(stripped);
+}
+
+export function isCleanCopilotReview(review: Review): boolean {
+  if (review.state !== 'COMMENTED' && review.state !== 'APPROVED') return false;
+  if (review.commit === UNKNOWN_COMMIT_SHA) return false;
+  if (isCopilotFailure(review.body)) return false;
+  const parsed = parseCopilotReview(review.body);
+  if (!parsed || !parsed.cleanSignal) return false;
+  return review.inlineCommentCount === 0;
+}
+
+export function isInlineCountReviewKind(kind: ReviewKind): boolean {
+  return kind === 'gemini' || kind === 'coderabbit' || kind === 'claude' || kind === 'copilot';
+}
+
+export function isBotFailureForKind(kind: ReviewKind, body: string): boolean {
+  if (kind === 'gemini') return isGeminiFailure(body);
+  if (kind === 'coderabbit') return isCodeRabbitFailure(body);
+  if (kind === 'claude') return isClaudeFailure(body);
+  if (kind === 'copilot') return isCopilotFailure(body);
+  return false;
+}
+
+export function isCleanBotReviewForKind(kind: ReviewKind, review: Review): boolean {
+  if (kind === 'gemini') return isCleanGeminiReview(review);
+  if (kind === 'coderabbit') return isCleanCodeRabbitReview(review);
+  if (kind === 'claude') return isCleanClaudeReview(review);
+  if (kind === 'copilot') return isCleanCopilotReview(review);
+  return false;
+}
+
+function isBotReviewMarkerForKind(kind: ReviewKind, body: string): boolean {
+  if (kind === 'gemini') return isGeminiReview(body);
+  if (kind === 'coderabbit') return isCodeRabbitReview(body);
+  if (kind === 'claude') return isClaudeReview(body);
+  if (kind === 'copilot') return isCopilotReview(body);
+  return false;
 }
 
 export function reviewTimeInstant(value: string): number {
@@ -328,21 +761,23 @@ export function latestTrustedReviews(snapshot: Snapshot, policy: Policy): Map<st
     if (!Number.isFinite(instant)) continue;
     const isCodexSum = policy.review.kind === 'codex' && isCodexSummary(r.body);
     const isInvalidCodex = isCodexSum && !completedCodexSummary(r.body);
-    const isGeminiSignal =
-      policy.review.kind === 'gemini' &&
-      (isGeminiReview(r.body) ||
-        isGeminiFailure(r.body) ||
+    const isInlineBotKind = isInlineCountReviewKind(policy.review.kind);
+    const isBotSignal =
+      isInlineBotKind &&
+      (isBotReviewMarkerForKind(policy.review.kind, r.body) ||
+        isBotFailureForKind(policy.review.kind, r.body) ||
         (typeof r.inlineCommentCount === 'number' && r.inlineCommentCount > 0));
-    const isInvalidGemini = isGeminiSignal && !isCleanGeminiReview(r);
-    // 一般 COMMENTED 不撤銷人工 approval；在 codex／gemini 模式下，未攜帶對應 bot 審查訊號的單純回覆留言不覆寫既有審查紀錄，但無效／含行內意見／無標題的失敗或配額錯誤 bot 審查必須覆寫。
+    const isInvalidBot = isBotSignal && !isCleanBotReviewForKind(policy.review.kind, r);
+    const isInvalidGemini = policy.review.kind === 'gemini' && isInvalidBot;
+    // 一般 COMMENTED 不撤銷人工 approval；在 codex 與行內意見型 AI 審查模式下，未攜帶對應 bot 審查訊號的單純回覆留言不覆寫既有審查紀錄，但無效／含行內意見／無標題的失敗或配額錯誤 bot 審查必須覆寫。
     if (
       r.state === 'COMMENTED' &&
       (policy.review.kind === 'approval' ||
         (policy.review.kind === 'codex' && !isInvalidCodex && !codexReviewedCommit(r.body)) ||
-        (policy.review.kind === 'gemini' && !isGeminiSignal))
+        (isInlineBotKind && !isBotSignal))
     ) continue;
     if (!['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED', 'COMMENTED'].includes(r.state)) continue;
-    const priority = reviewTiePriority(r.state, isInvalidCodex || isInvalidGemini);
+    const priority = reviewTiePriority(r.state, isInvalidCodex || isInvalidBot);
     const prev = latest.get(login);
     if (!prev || instant > prev.instant || (instant === prev.instant && priority >= prev.priority)) {
       latest.set(login, { review: r, instant, priority, isInvalidCodex, isInvalidGemini });
@@ -358,7 +793,7 @@ export function currentReviewers(snapshot: Snapshot, policy: Policy): string[] {
     if (r.commit !== snapshot.head) return false;
     if (baseChangeInstant !== null && (!Number.isFinite(baseChangeInstant) || entry.instant <= baseChangeInstant)) return false;
     if (policy.review.kind === 'approval') return r.state === 'APPROVED';
-    if (policy.review.kind === 'gemini') return isCleanGeminiReview(r);
+    if (isInlineCountReviewKind(policy.review.kind)) return isCleanBotReviewForKind(policy.review.kind, r);
     const stated = codexReviewedCommit(r.body);
     return ['APPROVED', 'COMMENTED'].includes(r.state) && Boolean(stated && snapshot.head.startsWith(stated));
   }).map(([login]) => login).sort();

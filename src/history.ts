@@ -19,7 +19,8 @@ import { parsePolicy, type Policy } from './policy.ts';
 import {
   codexReviewedCommit,
   currentReviewers,
-  isCleanGeminiReview,
+  isCleanBotReviewForKind,
+  isInlineCountReviewKind,
   latestTrustedReviews,
   reviewTiePriority,
   reviewTimeInstant,
@@ -114,9 +115,9 @@ function evaluateReviewCoverage(
       const r = entry.review;
       if (policy.review.kind === 'approval') {
         if (r.state === 'APPROVED') { hasStalePositive = true; break; }
-      } else if (policy.review.kind === 'gemini') {
-        // 歷史上曾通過的 Gemini 乾淨審查若因後續推新 commit 或 base retarget 而失效，應歸類為 staleReview 而非 unreviewedHead。
-        if (isCleanGeminiReview(r)) {
+      } else if (isInlineCountReviewKind(policy.review.kind)) {
+        // 歷史上曾通過的 AI 機器人乾淨審查若因後續推新 commit 或 base retarget 而失效，應歸類為 staleReview 而非 unreviewedHead。
+        if (isCleanBotReviewForKind(policy.review.kind, r)) {
           hasStalePositive = true;
           break;
         }

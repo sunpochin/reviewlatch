@@ -2,9 +2,39 @@
 export { parseSnapshot, InputError } from './model.ts';
 export type { Snapshot, Review, Check, Thread } from './model.ts';
 export { parsePolicy } from './policy.ts';
-export type { Policy } from './policy.ts';
-export { evaluate, currentReviewers, reviewedCommit, sameRevision, isGeminiReview, isGeminiFailure, isCleanGeminiReview } from './gate.ts';
-export type { Decision, Reason, ReasonCode } from './gate.ts';
+export type { Policy, ReviewKind } from './policy.ts';
+export {
+  evaluate,
+  currentReviewers,
+  reviewedCommit,
+  sameRevision,
+  isGeminiReview,
+  isGeminiFailure,
+  isCleanGeminiReview,
+  isCodeRabbitReview,
+  isCodeRabbitFailure,
+  parseCodeRabbitReview,
+  isCleanCodeRabbitReview,
+  isClaudeReview,
+  isClaudeFailure,
+  parseClaudeReview,
+  isCleanClaudeReview,
+  isCopilotReview,
+  isCopilotFailure,
+  parseCopilotReview,
+  isCleanCopilotReview,
+  isInlineCountReviewKind,
+  isBotFailureForKind,
+  isCleanBotReviewForKind,
+} from './gate.ts';
+export type {
+  Decision,
+  Reason,
+  ReasonCode,
+  CodeRabbitReviewSummary,
+  ClaudeReviewSummary,
+  CopilotReviewSummary,
+} from './gate.ts';
 export { inspectPrState, inspectThreads } from './readiness.ts';
 export type { PrState, StatePolicy, StateReason, StateRule } from './readiness.ts';
 export { checkOutcome, latestChecksByName } from './checks.ts';

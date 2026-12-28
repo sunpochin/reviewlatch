@@ -4,7 +4,7 @@
 */
 import { spawnSync } from 'node:child_process';
 import { array, boolean, InputError, integer, isPlainObject, nonBlankString, object, parseIsoInstant, parseSnapshot, repository, sha, UNKNOWN_COMMIT_SHA, type Snapshot } from './model.ts';
-import { completedCodexSummary, isCodexSummary, isGeminiFailure, reviewedCommit, sameRevision } from './gate.ts';
+import { completedCodexSummary, isBotFailureForKind, isCodexSummary, isInlineCountReviewKind, reviewedCommit, sameRevision } from './gate.ts';
 import { DEFAULT_HISTORY_LIMIT, MAX_HISTORY_LIMIT } from './history.ts';
 import { parsePolicy, type Policy } from './policy.ts';
 import { parseReviewIssueComments, type ReviewIssueComment } from './review-loop.ts';
@@ -335,8 +335,9 @@ function collectSnapshotInternal(
       return submittedInstant <= asOfInstant;
     });
   let commentCounts: Map<number, number> | null = null;
-  if (policy !== null && policy.review.kind === 'gemini') {
-    // 僅在 gemini 模式抓行內審查留言並依 pull_request_review_id 計數，確保必須 0 則行內意見才算通過。
+  const inlineBotMode = policy !== null && isInlineCountReviewKind(policy.review.kind);
+  if (inlineBotMode) {
+    // 僅在行內意見型 AI 審查模式抓行內審查留言並依 pull_request_review_id 計數，確保必須 0 則行內意見才算通過。
     commentCounts = new Map<number, number>();
     for (const c of restPages(run, `${endpoint}/pulls/${number}/comments?per_page=100`)) {
       if (asOfInstant !== undefined) {
@@ -371,7 +372,7 @@ function collectSnapshotInternal(
       body: r.body ?? '',
       at: r.submitted_at,
     };
-    if (policy !== null && policy.review.kind === 'gemini') {
+    if (inlineBotMode) {
       if (typeof r.id === 'number' && Number.isSafeInteger(r.id) && r.id >= 1) {
         return { ...baseReview, inlineCommentCount: commentCounts!.get(r.id) ?? 0 };
       }
@@ -440,8 +441,8 @@ function collectSnapshotInternal(
       if (!resolved.has(short)) resolved.set(short, sha(object(run([`${endpoint}/commits/${short}`]), 'commit').sha, 'commit.sha'));
       if (resolved.get(short) === head) reviews.push({ login, state: 'COMMENTED', commit: head, body: comment.body, at: comment.created_at });
     }
-  } else if (policy !== null && policy.review.kind === 'gemini') {
-    // Gemini 配額耗盡或失敗通知可能發在 PR issue comments；須採計成最新失效紀錄以覆寫先前乾淨審查（fail closed）。
+  } else if (inlineBotMode) {
+    // Gemini / CodeRabbit / Claude / Copilot 的配額耗盡、略過審查或失敗通知可能發在 PR issue comments；須採計成最新失效紀錄以覆寫先前乾淨審查（fail closed）。
     for (const comment of restPages(run, `${endpoint}/issues/${number}/comments?per_page=100`)) {
       const login = object(comment.user, 'comment.user').login;
       if (
@@ -455,7 +456,7 @@ function collectSnapshotInternal(
       if (asOfInstant !== undefined) {
         if (createdInstant === null) throw new OperationError('github');
         if (createdInstant > asOfInstant) continue;
-        // 合併前建立但於 mergedAt 之後被編輯過的信任 Gemini bot 留言，無法還原合併當下內容與編輯順序，
+        // 合併前建立但於 mergedAt 之後被編輯過的信任 bot 留言，無法還原合併當下內容與編輯順序，
         // 不可回溯成 created_at（否則會被較新的乾淨審查蓋過）；必須壓在 asOfInstant 並 fail closed。
         if (updatedInstant !== null && updatedInstant > asOfInstant) {
           reviews.push({
@@ -469,7 +470,7 @@ function collectSnapshotInternal(
           continue;
         }
       }
-      if (!isGeminiFailure(comment.body)) continue;
+      if (!isBotFailureForKind(policy.review.kind, comment.body)) continue;
       const refInstant = updatedInstant ?? createdInstant;
       if (refInstant === null) throw new OperationError('github');
       reviews.push({

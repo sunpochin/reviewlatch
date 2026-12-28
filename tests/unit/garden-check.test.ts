@@ -1125,6 +1125,120 @@ test('gardening workflow summary formats literal filenames with underscores and 
     expect(rendered.status).toBe(0);
     expect(rendered.stdout).toContain('| `BROKEN_RELATIVE_LINK` | <code>docs/&#95;&#95;missing&#95;&#95;.md:12</code> |');
     expect(rendered.stdout).not.toContain('__missing__');
+
+    // 驗證含反斜線跳脫底線的路徑（docs/a\_b.md）會先跳脫反斜線成 &#92;，不渲染為 \&#95;。
+    writeFileSync(
+      reportFile,
+      JSON.stringify({
+        ok: false,
+        checked: { filesScanned: 1, markdownFiles: 1, headerFilesChecked: 1, linksChecked: 0, authoritativeBenchmarkTotal: null },
+        findings: [{ code: 'BROKEN_RELATIVE_LINK', path: 'docs/a\\_b.md', line: 3, message: 'Missing', remediation: 'Fix' }],
+      }),
+    );
+    const escapedRender = spawnSync('node', ['-e', scriptMatch![1]], {
+      env: { ...process.env, REPORT_FILE: reportFile, CHECK_EXIT: '1', GITHUB_STEP_SUMMARY: '' },
+      encoding: 'utf8',
+    });
+    expect(escapedRender.status).toBe(0);
+    expect(escapedRender.stdout).toContain('<code>docs/a&#92;&#95;b.md:3</code>');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('handles quoted attr href false positives, multiline YAML scalars, command substitution, chained CLI, multiline code spans, O(n) backticks, and script names with extensions', () => {
+  const dir = createCleanSyntheticRepo();
+  try {
+    writeFixture(
+      dir,
+      'package.json',
+      JSON.stringify({
+        name: 'synthetic',
+        scripts: { test: 'bun test', 'test.unit': 'bun test', 'check.js': 'echo ok' },
+      }),
+    );
+    writeFixture(
+      dir,
+      'src/cli.ts',
+      [
+        '/* 檔案用途：合成 CLI 入口；所在層：CLI；主要關聯：package.json。 */',
+        'const VALUE_FLAGS = new Set(["--repo", "--config", "--reply"]);',
+        'export function parse(argv: string[]) {',
+        '  const result = { command: argv[0] ?? "" };',
+        '  if (!["threads", "status"].includes(result.command)) throw new Error("cmd");',
+        '  const jsonFlag = argv.includes("--json");',
+        '  return { result, jsonFlag };',
+        '}',
+      ].join('\n'),
+    );
+    writeFixture(
+      dir,
+      'action.yml',
+      [
+        '# 檔案用途：合成 Action 定義；所在層：根目錄；主要關聯：.github/workflows/ci.yml。',
+        'inputs:',
+        '  config:',
+        '    required: true',
+      ].join('\n'),
+    );
+    writeFixture(
+      dir,
+      '.github/workflows/ci.yml',
+      [
+        '# 檔案用途：合成工作流程；所在層：CI；主要關聯：action.yml。',
+        'jobs:',
+        '  check:',
+        '    steps:',
+        '      - name: Check',
+        '        uses: sunpochin/reviewlatch@v1',
+        '        with:',
+        '          config: |',
+        '            nested: true',
+      ].join('\n'),
+    );
+    const stressTicks = Array.from({ length: 800 }, (_, i) => '`'.repeat(i + 1)).join(' ');
+    writeFixture(
+      dir,
+      'docs/edge-cases.md',
+      [
+        '<!-- 檔案用途：驗證連結、指令分隔與線性掃描邊界；所在層：文件；主要關聯：README.md。 -->',
+        '# Edge Cases',
+        '',
+        '<a title="example href=missing.md">No link</a>',
+        '',
+        '```sh',
+        'result=$(reviewlatch status 1 --repo acme/api --config config.json --json)',
+        'reviewlatch status 1 --reply "a)b && c" && reviewlatch ghost --bad',
+        '```',
+        '',
+        'Run `reviewlatch threads 1',
+        '--ghost` now.',
+        '',
+        'Declared script with .js suffix: `bun run check.js`.',
+        '',
+        `x ${stressTicks}`,
+      ].join('\n'),
+    );
+
+    const startMs = performance.now();
+    const report = runGardenCheck(dir);
+    const elapsedMs = performance.now() - startMs;
+
+    expect(elapsedMs).toBeLessThan(800);
+    // title 內的 href=missing.md 不可誤報為斷連。
+    expect(report.findings.some((f: { code: string }) => f.code === 'BROKEN_RELATIVE_LINK')).toBe(false);
+    // config: | 底下縮排的 nested: true 不可誤報為 Action input。
+    expect(report.findings.some((f: { code: string }) => f.code === 'DOC_ACTION_INPUT_DRIFT')).toBe(false);
+    // package.json 已宣告 check.js 時，bun run check.js 不可誤報為缺檔。
+    expect(report.findings.some((f: { code: string }) => f.code === 'DOC_SCRIPT_DRIFT')).toBe(false);
+
+    const cliDrifts = report.findings
+      .filter((f: { code: string }) => f.code === 'DOC_CLI_DRIFT')
+      .map((f: { message: string }) => f.message);
+    // --json) 不可誤報、&& 後的 ghost 必須報錯、跨行 inline code span 的 --ghost 必須報錯。
+    expect(cliDrifts.some((m: string) => m.includes('--json)'))).toBe(false);
+    expect(cliDrifts.some((m: string) => m.includes('ghost'))).toBe(true);
+    expect(cliDrifts.some((m: string) => m.includes('--ghost'))).toBe(true);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

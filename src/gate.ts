@@ -265,9 +265,9 @@ const NEGATION_BEFORE_MARKER_RE = /\b(?:not(?:\s+(?:a|an|yet|actually|fully|vali
 // 從原閘門抽出：只認明確且不在註解、引用、程式碼區塊、否定語句或多重衝突聲明中的 commit 證據。
 export function reviewedCommit(body: string): string | null {
   if (typeof body !== 'string') return null;
-  // GitHub 網頁表單與部分 API 回應會保留配對 CRLF，先正規化為 LF；仍拒絕任何孤立裸 CR（\r）以防行邊界混淆。
+  // GitHub 網頁表單與部分 API 回應會保留配對 CRLF，先正規化為 LF；仍拒絕任何孤立裸 CR（\r）與雙向控制字元以防行邊界或文字偽裝混淆。
   const normalized = body.replace(/\r\n/g, '\n');
-  if (normalized.includes('\r')) return null;
+  if (normalized.includes('\r') || BIDI_CONTROL_RE.test(normalized)) return null;
   const lines = activeMarkdownLines(normalized, { stripQuotesAndIndent: true, stripInlineCode: true });
   const matches: Array<{ sha: string; prefix: string }> = [];
   let start = 0;
@@ -289,7 +289,7 @@ export function reviewedCommit(body: string): string | null {
     start = end;
   }
   if (matches.length !== 1) return null;
-  if (NEGATION_BEFORE_MARKER_RE.test(matches[0]!.prefix)) return null;
+  if (NEGATION_BEFORE_MARKER_RE.test(stripInvisible(matches[0]!.prefix))) return null;
   return matches[0]!.sha;
 }
 

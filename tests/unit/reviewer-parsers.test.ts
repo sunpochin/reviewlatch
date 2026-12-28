@@ -948,6 +948,93 @@ describe('parser security regression tests (PR #27 review fixes)', () => {
     expect(reviewedCommit(`    > not a blockquote\n**Reviewed commit:** \`${HEAD}\``)).toBe(HEAD);
   });
 
+  test('paragraph-interrupting blocks and non-paragraph blockquotes do not swallow subsequent blocking signals or markers', () => {
+    const assertBlocked = (
+      kind: 'claude' | 'copilot' | 'coderabbit',
+      login: string,
+      body: string,
+    ) => {
+      const s = snapshot();
+      s.reviews = [{ login, state: 'COMMENTED', commit: HEAD, body, at: AT_CLEAN, inlineCommentCount: 0 }];
+      expect(evaluate(s, botPolicy(kind, login)).ready).toBe(false);
+    };
+
+    // 1–5. Claude：`> Previous note` 後接 CommonMark 可中斷段落的區塊，不可誤吞後續阻擋計數
+    const claudeInterruptions = [
+      ['heading', '### Prior heading'],
+      ['bullet list', '- prior item'],
+      ['thematic break', '---'],
+      ['HTML comment', '<!-- prior comment -->'],
+      ['ordered list', '1. prior item'],
+    ] as const;
+    for (const [, interruptLine] of claudeInterruptions) {
+      const body = [
+        '## Claude Code Review',
+        '',
+        'Summary.',
+        '',
+        '> Previous note',
+        interruptLine,
+        '**Blocking issues**: 1',
+      ].join('\n');
+      expect(parseClaudeReview(body)?.hasBlockingSignal).toBe(true);
+      assertBlocked('claude', 'claude[bot]', body);
+    }
+
+    // 6–9. Claude：引用內為非段落區塊時不得開啟引用段落狀態，否則會誤吞緊隨的阻擋計數
+    const claudeQuotedBlocks = [
+      ['quoted heading', '> # Prior heading'],
+      ['quoted hr', '> ---'],
+      ['quoted fence', '> ```'],
+      ['quoted comment', '> <!-- prior comment -->'],
+    ] as const;
+    for (const [, quotedLine] of claudeQuotedBlocks) {
+      const body = [
+        '## Claude Code Review',
+        '',
+        'Summary.',
+        '',
+        quotedLine,
+        '**Blocking issues**: 1',
+      ].join('\n');
+      expect(parseClaudeReview(body)?.hasBlockingSignal).toBe(true);
+      assertBlocked('claude', 'claude[bot]', body);
+    }
+
+    // 10–11. Copilot v2：`> Previous note` 後的重複標記與變更建議標題仍須被偵測並 fail closed
+    const cpDup = `${copilotV2CleanBody()}\n\n> Previous note\n<!-- ccr-overview-v2 -->`;
+    expect(parseCopilotReview(cpDup)).toBeNull();
+    assertBlocked('copilot', 'copilot-pull-request-reviewer[bot]', cpDup);
+
+    const cpChanges = `${copilotV2CleanBody()}\n\n> Previous note\n### 🔴 Changes recommended`;
+    expect(parseCopilotReview(cpChanges)?.cleanSignal).toBe(false);
+    assertBlocked('copilot', 'copilot-pull-request-reviewer[bot]', cpChanges);
+
+    // 12–13. CodeRabbit：`> Previous note\n### Details` 後的 diff 外意見數與衝突 SHA 仍須攔下
+    const crHeader = [
+      '<!-- coderabbit-ai-generated:v1 -->',
+      '',
+      '**Actionable comments posted: 0**',
+      '',
+      `Files that changed from the base of the PR and between ${BASE} and ${HEAD}.`,
+      '',
+      '> Previous note',
+      '### Details',
+    ];
+    const crOutside = [...crHeader, 'Outside diff range comments (2)'].join('\n');
+    expect(parseCodeRabbitReview(crOutside)?.outsideDiffCount).toBe(2);
+    assertBlocked('coderabbit', 'coderabbitai[bot]', crOutside);
+
+    const crConflict = [...crHeader, `**Reviewed Commit:** \`${OTHER_HEAD}\``].join('\n');
+    expect(parseCodeRabbitReview(crConflict)).toBeNull();
+    assertBlocked('coderabbit', 'coderabbitai[bot]', crConflict);
+
+    // 對照驗證：真正的 lazy blockquote continuation 仍須 fail closed
+    const lazyCr = '> Quoted:\n**Actionable comments posted: 0**';
+    expect(parseCodeRabbitReview(lazyCr)).toBeNull();
+    assertBlocked('coderabbit', 'coderabbitai[bot]', lazyCr);
+  });
+
   test('activeHtmlCommentMarkers keeps trailing markers after --> on blank-line closed HTML comments', () => {
     for (const sep of ['    ', '\t', '> ']) {
       // Copilot v2：不得藉 `-->    <!-- ccr-overview-v2 -->` 吞掉第二個衝突標記

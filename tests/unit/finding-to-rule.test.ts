@@ -4,6 +4,7 @@ import {
   chmodSync,
   linkSync,
   lstatSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -18,9 +19,12 @@ import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { expect, test } from 'bun:test';
 import {
+  BUILTIN_RULE_KEYS,
   cliText,
   compileFindingsToRules,
+  detectBuiltinRuleViolations,
   detectLocale,
+  ingestGitHubReviewsToBundle,
   InputError,
   main,
   MAX_INPUT_BYTES,
@@ -846,6 +850,149 @@ test('CLI dry-run, atomic all-or-nothing --out-dir writes, hardlink/symlink/fchm
       expect(() => parseCliArgs(argv)).toThrow(InputError);
       expect(main(argv, { stdout: () => {}, stderr: () => {} })).toBe(2);
     }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Phase 2 --from-gh-reviews ingestion, built-in working detectors, EMU/dot repos, numeric PR sort, and configured-stub overwrite guard', async () => {
+  const dir = makeTempDir();
+  try {
+    expect(BUILTIN_RULE_KEYS).toEqual([
+      'no-ts-type-assertion',
+      'no-bot-mention',
+      'require-navigation-header',
+    ]);
+
+    // 1. 匯入含 CRLF 的 GitHub PR review / inline comment / audit-history JSON（支援 EMU owner 與 .github repo，並以數值序排列 PR #2 < #9 < #10）。
+    const ghExportPath = join(dir, 'gh-reviews.json');
+    const ghReviews = [
+      {
+        pull_request_url: 'https://api.github.com/repos/octo_acme/.github/pulls/10',
+        path: 'src/bad.ts',
+        body: ['- [P1] src/bad.ts — Avoid `', 'as', ' Foo` type assertion in parser\r\n  Fix: Narrow input at boundary instead of casting.'].join(''),
+      },
+      {
+        prNumber: 2,
+        path: 'src/other.ts',
+        body: ['Please remove this `', 'as', ' User` type assertion and narrow via discriminant.'].join(''),
+      },
+      {
+        number: 9,
+        body: 'Do not include raw @codex or @coderabbitai bot trigger in automated comments.\r\nAlso missing 檔案用途： navigation header.',
+      },
+      {
+        number: 12,
+        body: 'Automated reply still contains /gemini slash bot trigger and missing 檔案用途： header.',
+        anomalies: ['staleReview', 'unreviewedHead'],
+      },
+      {
+        number: 15,
+        anomalies: ['staleReview'],
+      },
+    ];
+    writeFileSync(ghExportPath, JSON.stringify(ghReviews, null, 2), 'utf8');
+
+    // 裸 CR (\r) 仍必須在 --from-gh-reviews 模式 fail closed 拒絕。
+    expect(() =>
+      ingestGitHubReviewsToBundle([{ prNumber: 1, body: 'Spoofed bare \r carriage return' }], {
+        repository: 'octo_acme/.github',
+      }),
+    ).toThrow(InputError);
+
+    const outDir = join(dir, 'phase2-proposals');
+    const cliOut: string[] = [];
+    expect(
+      main(
+        ['--input', ghExportPath, '--from-gh-reviews', '--repo', 'octo_acme/.github', '--out-dir', outDir],
+        { stdout: (l: string) => cliOut.push(l), stderr: () => {} },
+      ),
+    ).toBe(0);
+    const summary = JSON.parse(cliOut[0]!);
+    expect(summary.writtenFiles).toContain('no-ts-type-assertion.cli-check.mjs');
+    expect(summary.writtenFiles).toContain('no-bot-mention.cli-check.mjs');
+    expect(summary.writtenFiles).toContain('require-navigation-header.cli-check.mjs');
+    expect(summary.writtenFiles).toContain('audit-stale-review.cli-check.mjs');
+
+    const manifest = JSON.parse(readFileSync(join(outDir, 'proposals.manifest.json'), 'utf8'));
+    const tsProposal = manifest.proposals.find((p: { ruleKey: string }) => p.ruleKey === 'no-ts-type-assertion');
+    expect(tsProposal.distinctPrIds).toEqual(['#2', '#10']);
+
+    // 2. 驗證三組內建真實掃描器（直接呼叫 API 與載入產出之 .cli-check.mjs 模組）能抓出真實違規並放行安全寫法。
+    const sampleDir = join(dir, 'sample-src');
+    mkdirSync(sampleDir, { recursive: true });
+    writeFileSync(
+      join(sampleDir, 'clean.ts'),
+      '// 檔案用途：乾淨範例；所在層：測試；主要關聯：無。\nexport const ROLES = ["a", "b"] as const;\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(sampleDir, 'dirty.ts'),
+      ['const user = raw ', 'as', ' User;\n// mention @codex in comment\n'].join(''),
+      'utf8',
+    );
+
+    expect(detectBuiltinRuleViolations('no-ts-type-assertion', [sampleDir]).length).toBe(1);
+    expect(detectBuiltinRuleViolations('no-bot-mention', [sampleDir]).length).toBe(1);
+    expect(detectBuiltinRuleViolations('require-navigation-header', [sampleDir]).length).toBe(1);
+
+    const tsStubMod = await import(pathToFileURL(join(outDir, 'no-ts-type-assertion.cli-check.mjs')).href);
+    expect(tsStubMod.HAS_BUILTIN_DETECTOR).toBe(true);
+    expect(tsStubMod.PROPOSAL_CONFIGURED).toBe(false);
+    const detected = tsStubMod.detectViolations([sampleDir]);
+    expect(detected.length).toBe(1);
+    expect(detected[0].file).toContain('dirty.ts');
+
+    const checkFailOut: string[] = [];
+    expect(
+      tsStubMod.runCliCheck({ configured: true, violations: detected }, (l: string) => checkFailOut.push(l)),
+    ).toBe(1);
+    expect(JSON.parse(checkFailOut[0]!).status).toBe('fail');
+
+    // 3. 人工啟用（PROPOSAL_CONFIGURED = true）後，預設拒絕被重跑覆寫；加上 --overwrite-configured 才允許覆寫。
+    const tsStubFile = join(outDir, 'no-ts-type-assertion.cli-check.mjs');
+    const configuredSrc = readFileSync(tsStubFile, 'utf8').replace(
+      'export const PROPOSAL_CONFIGURED = false;',
+      'export const PROPOSAL_CONFIGURED = true;',
+    );
+    writeFileSync(tsStubFile, configuredSrc, 'utf8');
+
+    const overwriteErr: string[] = [];
+    expect(
+      main(
+        ['--input', ghExportPath, '--from-gh-reviews', '--repo', 'octo_acme/.github', '--out-dir', outDir],
+        { stdout: () => {}, stderr: (l: string) => overwriteErr.push(l) },
+      ),
+    ).toBe(2);
+    expect(JSON.parse(overwriteErr[0]!).field).toBe('overwrite-configured');
+    expect(readFileSync(tsStubFile, 'utf8')).toContain('export const PROPOSAL_CONFIGURED = true;');
+
+    expect(
+      main(
+        [
+          '--input',
+          ghExportPath,
+          '--from-gh-reviews',
+          '--repo',
+          'octo_acme/.github',
+          '--out-dir',
+          outDir,
+          '--overwrite-configured',
+        ],
+        { stdout: () => {}, stderr: () => {} },
+      ),
+    ).toBe(0);
+
+    // 4. 拒絕開啟群組／其他人寫入權限（0o777）的不安全輸出目錄。
+    const worldWritableDir = join(dir, 'world-writable');
+    mkdirSync(worldWritableDir);
+    chmodSync(worldWritableDir, 0o777);
+    expect(
+      main(
+        ['--input', ghExportPath, '--from-gh-reviews', '--repo', 'octo_acme/.github', '--out-dir', worldWritableDir],
+        { stdout: () => {}, stderr: () => {} },
+      ),
+    ).toBe(2);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

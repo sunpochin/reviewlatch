@@ -6,16 +6,19 @@ import {
   constants,
   fchmodSync,
   fstatSync,
-  ftruncateSync,
   lstatSync,
   mkdirSync,
   openSync,
+  readdirSync,
+  readFileSync,
   readSync,
   realpathSync,
+  renameSync,
   statSync,
+  unlinkSync,
   writeSync,
 } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const MAX_INPUT_BYTES = 1_048_576;
@@ -31,62 +34,70 @@ export const MAX_MANIFEST_SKIPPED = 200;
 export const TARGET_KINDS = Object.freeze(['eslint-rule', 'contract-test', 'cli-check']);
 export const SEVERITIES = Object.freeze(['P0', 'P1', 'P2']);
 export const SUPPORTED_LOCALES = Object.freeze(['en', 'zh', 'id', 'ja', 'ko', 'es']);
+export const BUILTIN_RULE_KEYS = Object.freeze([
+  'no-ts-type-assertion',
+  'no-bot-mention',
+  'require-navigation-header',
+]);
 
 const VALID_LOCALE_SET = new Set(SUPPORTED_LOCALES);
+const BUILTIN_RULE_KEY_SET = new Set(BUILTIN_RULE_KEYS);
 const SEVERITY_RANK = Object.freeze({ P0: 0, P1: 1, P2: 2 });
 const RESERVED_RULE_KEYS = new Set(['__proto__', 'prototype', 'constructor', 'tostring', 'valueof']);
 const RULE_KEY_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
-const REPOSITORY_RE = /^[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?\/[a-zA-Z0-9](?:[a-zA-Z0-9_.-]*[a-zA-Z0-9_-])?$/;
-const REPO_QUALIFIED_PR_ID_RE = /^([a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?\/[a-zA-Z0-9](?:[a-zA-Z0-9_.-]*[a-zA-Z0-9_-])?)#([1-9]\d*)$/;
+// 支援 GitHub EMU 含底線 owner（如 octo_acme）與前導點號／底線 repo（如 .github、_infra），並額外攔截 . / .. / .git。
+const REPO_OWNER_PART_RE = /^[a-zA-Z0-9](?:[a-zA-Z0-9_-]*[a-zA-Z0-9])?$/;
+const REPO_NAME_PART_RE = /^[a-zA-Z0-9_.][a-zA-Z0-9_.-]*$/;
 const SAFE_OUTPUT_FILENAME_RE = /^(?:proposals\.manifest\.json|[a-z0-9]+(?:-[a-z0-9]+)*\.(?:eslint-rule\.mjs|contract\.test\.mjs|cli-check\.mjs))$/;
 
 // 以 Unicode 屬性類別全面攔截 Default_Ignorable_Code_Point（含 U+E0000..E007F Tag ASCII 走私、Variation Selectors、CGJ）、
 // 格式控制碼 Cf（含雙向覆寫/隔離 Trojan Source）、私用區 Co、孤立代理對 Cs、行段分隔符 Zl/Zp，以及韓文/高棉文隱形填充字元。
 const INVISIBLE_OR_BIDI_RE = /[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Co}\p{Cs}\p{Zl}\p{Zp}\u115f\u1160\u3164\uffa0\u17b4\u17b5]/u;
-// 多行說明僅允許 LF (\n)，拒絕裸 CR (\r)、TAB 及所有其他 C0/C1 控制字元。
+// 多行說明僅允許 LF (\n)，拒絕任何 CR (\r，含 CRLF) 及所有其他 C0/C1 控制字元。
 const DISALLOWED_PROSE_CONTROL_RE = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/;
 const ANY_CONTROL_RE = /[\u0000-\u001f\u007f-\u009f]/;
 
-const VALUE_FLAGS = new Set(['--input', '--min-count', '--format', '--out-dir', '--locale']);
+const VALUE_FLAGS = new Set(['--input', '--repo', '--min-count', '--format', '--out-dir', '--locale']);
+const BOOLEAN_FLAGS = new Set(['--from-gh-reviews', '--overwrite-configured']);
 const STRICT_UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
 
 // 依 AGENTS.md 規範同時維護六語（en / zh / id / ja / ko / es）使用者可見 CLI 文案。
 export const CLI_MESSAGES = Object.freeze({
   help: Object.freeze({
     en: [
-      'Usage: node scripts/finding-to-rule.mjs --input <findings.json> [--min-count 2] [--format json|files] [--out-dir <dir>] [--locale en|zh|id|ja|ko|es]',
+      'Usage: node scripts/finding-to-rule.mjs --input <findings.json> [--from-gh-reviews] [--repo <owner/repo>] [--min-count 2] [--format json|files] [--out-dir <dir>] [--overwrite-configured] [--locale en|zh|id|ja|ko|es]',
       '',
-      'Compiles recurring PR review findings into human-reviewable deterministic rule proposals.',
+      'Compiles recurring PR review findings (or exported GitHub PR review JSON via --from-gh-reviews) into human-reviewable deterministic rule proposals.',
       'Default mode (--format json) is pure dry-run to stdout and writes no files.',
     ].join('\n'),
     zh: [
-      '用法：node scripts/finding-to-rule.mjs --input <findings.json> [--min-count 2] [--format json|files] [--out-dir <dir>] [--locale en|zh|id|ja|ko|es]',
+      '用法：node scripts/finding-to-rule.mjs --input <findings.json> [--from-gh-reviews] [--repo <owner/repo>] [--min-count 2] [--format json|files] [--out-dir <dir>] [--overwrite-configured] [--locale en|zh|id|ja|ko|es]',
       '',
-      '將跨 PR 重複出現的審查糾正編譯為需經人工審閱的確定性規則提案。',
+      '將跨 PR 重複出現的審查糾正（或透過 --from-gh-reviews 匯入的 GitHub PR 審查 JSON）編譯為需經人工審閱的確定性規則提案。',
       '預設模式（--format json）僅將預覽結果輸出至 stdout，不會寫入任何檔案。',
     ].join('\n'),
     id: [
-      'Penggunaan: node scripts/finding-to-rule.mjs --input <findings.json> [--min-count 2] [--format json|files] [--out-dir <dir>] [--locale en|zh|id|ja|ko|es]',
+      'Penggunaan: node scripts/finding-to-rule.mjs --input <findings.json> [--from-gh-reviews] [--repo <owner/repo>] [--min-count 2] [--format json|files] [--out-dir <dir>] [--overwrite-configured] [--locale en|zh|id|ja|ko|es]',
       '',
-      'Mengompilasi temuan tinjauan PR berulang menjadi proposal aturan deterministik untuk ditinjau manusia.',
+      'Mengompilasi temuan tinjauan PR berulang (atau JSON tinjauan PR GitHub via --from-gh-reviews) menjadi proposal aturan deterministik untuk ditinjau manusia.',
       'Mode bawaan (--format json) adalah simulasi murni ke stdout tanpa menulis berkas apa pun.',
     ].join('\n'),
     ja: [
-      '使い方: node scripts/finding-to-rule.mjs --input <findings.json> [--min-count 2] [--format json|files] [--out-dir <dir>] [--locale en|zh|id|ja|ko|es]',
+      '使い方: node scripts/finding-to-rule.mjs --input <findings.json> [--from-gh-reviews] [--repo <owner/repo>] [--min-count 2] [--format json|files] [--out-dir <dir>] [--overwrite-configured] [--locale en|zh|id|ja|ko|es]',
       '',
-      '複数 PR で繰り返されるレビュー指摘を、人間がレビュー可能な決定論的ルール提案へコンパイルします。',
+      '複数 PR で繰り返されるレビュー指摘（または --from-gh-reviews による GitHub PR レビュー JSON）を、人間がレビュー可能な決定論的ルール提案へコンパイルします。',
       'デフォルトモード（--format json）は stdout へのドライラン出力のみで、ファイルは書き込みません。',
     ].join('\n'),
     ko: [
-      '사용법: node scripts/finding-to-rule.mjs --input <findings.json> [--min-count 2] [--format json|files] [--out-dir <dir>] [--locale en|zh|id|ja|ko|es]',
+      '사용법: node scripts/finding-to-rule.mjs --input <findings.json> [--from-gh-reviews] [--repo <owner/repo>] [--min-count 2] [--format json|files] [--out-dir <dir>] [--overwrite-configured] [--locale en|zh|id|ja|ko|es]',
       '',
-      '반복되는 PR 리뷰 지적 사항을 사람이 검토할 수 있는 결정론적 규칙 제안으로 컴파일합니다.',
+      '반복되는 PR 리뷰 지적 사항(또는 --from-gh-reviews 로 가져온 GitHub PR 리뷰 JSON)을 사람이 검토할 수 있는 결정論적 규칙 제안으로 컴파일합니다.',
       '기본 모드(--format json)는 파일을 쓰지 않고 stdout으로만 드라이런 결과를 출력합니다.',
     ].join('\n'),
     es: [
-      'Uso: node scripts/finding-to-rule.mjs --input <findings.json> [--min-count 2] [--format json|files] [--out-dir <dir>] [--locale en|zh|id|ja|ko|es]',
+      'Uso: node scripts/finding-to-rule.mjs --input <findings.json> [--from-gh-reviews] [--repo <owner/repo>] [--min-count 2] [--format json|files] [--out-dir <dir>] [--overwrite-configured] [--locale en|zh|id|ja|ko|es]',
       '',
-      'Compila hallazgos recurrentes de revisión de PR en propuestas de reglas deterministas sujetas a revisión humana.',
+      'Compila hallazgos recurrentes de revisión de PR (o JSON de revisiones de GitHub vía --from-gh-reviews) en propuestas de reglas deterministas sujetas a revisión humana.',
       'El modo predeterminado (--format json) es una simulación pura en stdout y no escribe archivos.',
     ].join('\n'),
   }),
@@ -101,7 +112,7 @@ export const CLI_MESSAGES = Object.freeze({
   writtenSummary: Object.freeze({
     en: 'Proposal stubs written with mode 0600. Human review is required before enabling any check.',
     zh: '已以 0600 權限寫入規則提案骨架。啟用任何檢查前必須先經人工審閱。',
-    id: ' Kerangka proposal ditulis dengan mode 0600. Tinjauan manusia wajib dilakukan sebelum mengaktifkan pemeriksaan.'.trim(),
+    id: 'Kerangka proposal ditulis dengan mode 0600. Tinjauan manusia wajib dilakukan sebelum mengaktifkan pemeriksaan.',
     ja: 'ルール提案スタブをモード 0600 で書き込みました。チェックを有効化する前に人間のレビューが必要です。',
     ko: '규칙 제안 스텁을 0600 권한으로 기록했습니다. 검사를 활성화하기 전에 사람의 검토가 필요합니다.',
     es: 'Plantillas de propuesta escritas con modo 0600. Se requiere revisión humana antes de habilitar cualquier verificación.',
@@ -328,6 +339,20 @@ export function validateRuleKey(raw) {
   return s;
 }
 
+function isValidRepositorySlug(slug) {
+  if (typeof slug !== 'string') return false;
+  const slashIdx = slug.indexOf('/');
+  if (slashIdx <= 0 || slug.indexOf('/', slashIdx + 1) !== -1) return false;
+  const owner = slug.slice(0, slashIdx);
+  const repo = slug.slice(slashIdx + 1);
+  if (!owner || !repo || owner.length > 100 || repo.length > 100) return false;
+  if (!REPO_OWNER_PART_RE.test(owner) || !REPO_NAME_PART_RE.test(repo)) return false;
+  if (repo === '.' || repo === '..' || repo.includes('..') || repo.endsWith('.') || repo.toLowerCase().endsWith('.git')) {
+    return false;
+  }
+  return true;
+}
+
 function parsePrReference(rawPrId, bundleRepository) {
   const prId = assertSafeSingleLineAsciiOrText(rawPrId, 'finding.prId', 128);
   // 僅接受無前導零的正整數 PR 識別碼（"105"、"#105"、"PR-105" 或 "owner/repo#105"），杜絕 "0105" 與 "105" 繞過同 PR 去重。
@@ -340,19 +365,35 @@ function parsePrReference(rawPrId, bundleRepository) {
       canonicalPrKey: bundleRepository ? `${bundleRepository.toLowerCase()}#${num}` : `#${num}`,
     };
   }
-  const repoQualified = REPO_QUALIFIED_PR_ID_RE.exec(prId);
-  if (repoQualified) {
-    const repoLower = repoQualified[1].toLowerCase();
-    if (bundleRepository && repoLower !== bundleRepository.toLowerCase()) {
-      throw new InputError('finding.prId');
+  const hashIdx = prId.lastIndexOf('#');
+  if (hashIdx > 0) {
+    const repoPart = prId.slice(0, hashIdx);
+    const numPart = prId.slice(hashIdx + 1);
+    if (isValidRepositorySlug(repoPart) && /^[1-9]\d*$/.test(numPart)) {
+      const repoLower = repoPart.toLowerCase();
+      if (bundleRepository && repoLower !== bundleRepository.toLowerCase()) {
+        throw new InputError('finding.prId');
+      }
+      return {
+        kind: 'repo-qualified',
+        repoLower,
+        canonicalPrKey: `${repoLower}#${numPart}`,
+      };
     }
-    return {
-      kind: 'repo-qualified',
-      repoLower,
-      canonicalPrKey: `${repoLower}#${repoQualified[2]}`,
-    };
   }
   throw new InputError('finding.prId');
+}
+
+function compareCanonicalPrKeys(a, b) {
+  const hashA = a.lastIndexOf('#');
+  const hashB = b.lastIndexOf('#');
+  const repoA = hashA > 0 ? a.slice(0, hashA) : '';
+  const repoB = hashB > 0 ? b.slice(0, hashB) : '';
+  const repoCmp = codeUnitCompare(repoA, repoB);
+  if (repoCmp !== 0) return repoCmp;
+  const numA = BigInt(a.slice(hashA + 1));
+  const numB = BigInt(b.slice(hashB + 1));
+  return numA < numB ? -1 : numA > numB ? 1 : 0;
 }
 
 function validateRelativeFilePath(raw) {
@@ -375,7 +416,7 @@ export function parseFindingBundle(value) {
   let repository = null;
   if (obj.repository !== undefined) {
     const rawRepo = assertSafeSingleLineAsciiOrText(obj.repository, 'repository', 200);
-    if (!REPOSITORY_RE.test(rawRepo)) throw new InputError('repository');
+    if (!isValidRepositorySlug(rawRepo)) throw new InputError('repository');
     repository = rawRepo;
   }
 
@@ -579,21 +620,265 @@ function renderContractTestStub(group) {
   ].join('\n');
 }
 
+// Phase 2：內建三類高頻重複糾正的可直接執行零依賴掃描器（no-ts-type-assertion、no-bot-mention、require-navigation-header）。
+const BUILTIN_DETECTOR_SOURCE = [
+  "const BUILTIN_MAX_SCAN_BYTES = 1_048_576;",
+  "const BUILTIN_IGNORED_DIRS = new Set(['.git', 'node_modules', 'dist', 'coverage', '.audit-cache']);",
+  '',
+  'function collectTargetFiles(targets) {',
+  '  const out = [];',
+  '  const visit = (p) => {',
+  '    const st = lstatSync(p);',
+  '    if (st.isSymbolicLink() || st.size > BUILTIN_MAX_SCAN_BYTES) return;',
+  '    if (st.isDirectory()) {',
+  '      for (const entry of readdirSync(p).sort()) {',
+  '        if (!BUILTIN_IGNORED_DIRS.has(entry)) visit(join(p, entry));',
+  '      }',
+  '    } else if (st.isFile()) {',
+  '      out.push(p);',
+  '    }',
+  '  };',
+  '  for (const t of targets) {',
+  "    if (typeof t === 'string' && t.length > 0) visit(resolve(t));",
+  '  }',
+  '  return out;',
+  '}',
+  '',
+  'function stripJsCommentsAndStringsKeepLines(src) {',
+  '  const out = [];',
+  '  let i = 0;',
+  '  while (i < src.length) {',
+  '    const c = src[i];',
+  '    const n = src[i + 1];',
+  "    if (c === '/' && n === '/') {",
+  "      while (i < src.length && src[i] !== '\\n') i++;",
+  '      continue;',
+  '    }',
+  "    if (c === '/' && n === '*') {",
+  '      i += 2;',
+  "      while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) {",
+  "        if (src[i] === '\\n') out.push('\\n');",
+  '        i++;',
+  '      }',
+  '      i += 2;',
+  '      continue;',
+  '    }',
+  "    if (c === \"'\" || c === '\"' || c === '`') {",
+  '      const q = c;',
+  "      out.push(' ');",
+  '      i++;',
+  '      while (i < src.length) {',
+  "        if (src[i] === '\\\\') {",
+  "          if (src[i + 1] === '\\n') out.push('\\n');",
+  '          i += 2;',
+  '          continue;',
+  '        }',
+  "        if (src[i] === '\\n') out.push('\\n');",
+  '        if (src[i] === q) { i++; break; }',
+  '        i++;',
+  '      }',
+  '      continue;',
+  '    }',
+  '    out.push(c);',
+  '    i++;',
+  '  }',
+  "  return out.join('');",
+  '}',
+  '',
+  'function scanBuiltinViolationsForRule(ruleKey, targetPaths = []) {',
+  '  const files = collectTargetFiles(targetPaths);',
+  '  const violations = [];',
+  '  for (const filePath of files) {',
+  '    const ext = extname(filePath).toLowerCase();',
+  "    if (ruleKey === 'no-ts-type-assertion') {",
+  "      if (!['.ts', '.tsx', '.mts', '.cts'].includes(ext)) continue;",
+  "      const raw = readFileSync(filePath, 'utf8');",
+  '      const cleaned = stripJsCommentsAndStringsKeepLines(raw);',
+  "      const lines = cleaned.split('\\n');",
+  "      const rawLines = raw.split('\\n');",
+  '      for (let idx = 0; idx < lines.length; idx++) {',
+  '        const ln = lines[idx];',
+  '        if (/^\\s*(?:import|export)\\b/.test(ln)) continue;',
+  "        const withoutConst = ln.replace(/(^|[^A-Za-z0-9_$])as\\s+const(?=[^A-Za-z0-9_$]|$)/g, '$1 ');",
+  '        if (/(?:^|[)\\]\\w$])\\s+as\\s+[A-Za-z_$]/.test(withoutConst)) {',
+  '          violations.push({ file: filePath, line: idx + 1, snippet: rawLines[idx].trim().slice(0, 160) });',
+  '        }',
+  '      }',
+  "    } else if (ruleKey === 'no-bot-mention') {",
+  "      if (!['.ts', '.tsx', '.mjs', '.js', '.md', '.json', '.yml', '.yaml'].includes(ext)) continue;",
+  "      const lines = readFileSync(filePath, 'utf8').split('\\n');",
+  '      for (let idx = 0; idx < lines.length; idx++) {',
+  '        const ln = lines[idx];',
+  '        if (/(?:^|[^A-Za-z0-9_])@(?:codex|coderabbitai)\\b/i.test(ln) || /^\\s*\\/gemini\\b/i.test(ln)) {',
+  '          violations.push({ file: filePath, line: idx + 1, snippet: ln.trim().slice(0, 160) });',
+  '        }',
+  '      }',
+  "    } else if (ruleKey === 'require-navigation-header') {",
+  "      if (!['.ts', '.mjs', '.md'].includes(ext) || /^LICENSE(?:\\..+)?$/i.test(basename(filePath))) continue;",
+  "      let text = readFileSync(filePath, 'utf8').replace(/\\r\\n/g, '\\n');",
+  "      if (ext === '.md' && text.startsWith('---\\n')) {",
+  "        const endFm = text.indexOf('\\n---\\n', 4);",
+  '        if (endFm !== -1) text = text.slice(endFm + 5);',
+  '      }',
+  "      const head = text.split('\\n').slice(0, 10).join('\\n');",
+  "      if (!head.includes('檔案用途：')) {",
+  '        violations.push({ file: filePath, line: 1, snippet: head.slice(0, 120) });',
+  '      }',
+  '    }',
+  '  }',
+  '  return violations;',
+  '}',
+].join('\n');
+
+export function detectBuiltinRuleViolations(ruleKey, targetPaths = []) {
+  const cleanKey = validateRuleKey(ruleKey);
+  if (!BUILTIN_RULE_KEY_SET.has(cleanKey)) {
+    throw new InputError('finding.ruleKey');
+  }
+  const files = [];
+  const ignored = new Set(['.git', 'node_modules', 'dist', 'coverage', '.audit-cache']);
+  const visit = (p) => {
+    let st;
+    try {
+      st = lstatSync(p);
+    } catch {
+      throw new InputError('targetPaths');
+    }
+    if (st.isSymbolicLink()) throw new InputError('targetPaths');
+    if (st.size > MAX_INPUT_BYTES) return;
+    if (st.isDirectory()) {
+      for (const entry of readdirSync(p).sort(codeUnitCompare)) {
+        if (!ignored.has(entry)) visit(join(p, entry));
+      }
+    } else if (st.isFile()) {
+      files.push(p);
+    }
+  };
+  for (const t of assertDenseArray(targetPaths, 'targetPaths')) {
+    if (typeof t !== 'string' || !t.trim().length) throw new InputError('targetPaths');
+    visit(resolve(t));
+  }
+
+  const stripCommentsStrings = (src) => {
+    const out = [];
+    let i = 0;
+    while (i < src.length) {
+      const c = src[i];
+      const n = src[i + 1];
+      if (c === '/' && n === '/') {
+        while (i < src.length && src[i] !== '\n') i++;
+        continue;
+      }
+      if (c === '/' && n === '*') {
+        i += 2;
+        while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) {
+          if (src[i] === '\n') out.push('\n');
+          i++;
+        }
+        i += 2;
+        continue;
+      }
+      if (c === '\'' || c === '"' || c === '`') {
+        const q = c;
+        out.push(' ');
+        i++;
+        while (i < src.length) {
+          if (src[i] === '\\') {
+            if (src[i + 1] === '\n') out.push('\n');
+            i += 2;
+            continue;
+          }
+          if (src[i] === '\n') out.push('\n');
+          if (src[i] === q) {
+            i++;
+            break;
+          }
+          i++;
+        }
+        continue;
+      }
+      out.push(c);
+      i++;
+    }
+    return out.join('');
+  };
+
+  const violations = [];
+  for (const filePath of files) {
+    const ext = extname(filePath).toLowerCase();
+    if (cleanKey === 'no-ts-type-assertion') {
+      if (!['.ts', '.tsx', '.mts', '.cts'].includes(ext)) continue;
+      const raw = readFileSync(filePath, 'utf8');
+      const cleaned = stripCommentsStrings(raw);
+      const lines = cleaned.split('\n');
+      const rawLines = raw.split('\n');
+      for (let idx = 0; idx < lines.length; idx++) {
+        const ln = lines[idx];
+        if (/^\s*(?:import|export)\b/.test(ln)) continue;
+        const withoutConst = ln.replace(/(^|[^A-Za-z0-9_$])as\s+const(?=[^A-Za-z0-9_$]|$)/g, '$1 ');
+        if (/(?:^|[)\]\w$])\s+as\s+[A-Za-z_$]/.test(withoutConst)) {
+          violations.push({ file: filePath, line: idx + 1, snippet: rawLines[idx].trim().slice(0, 160) });
+        }
+      }
+    } else if (cleanKey === 'no-bot-mention') {
+      if (!['.ts', '.tsx', '.mjs', '.js', '.md', '.json', '.yml', '.yaml'].includes(ext)) continue;
+      const lines = readFileSync(filePath, 'utf8').split('\n');
+      for (let idx = 0; idx < lines.length; idx++) {
+        const ln = lines[idx];
+        if (/(?:^|[^A-Za-z0-9_])@(?:codex|coderabbitai)\b/i.test(ln) || /^\s*\/gemini\b/i.test(ln)) {
+          violations.push({ file: filePath, line: idx + 1, snippet: ln.trim().slice(0, 160) });
+        }
+      }
+    } else if (cleanKey === 'require-navigation-header') {
+      if (!['.ts', '.mjs', '.md'].includes(ext) || /^LICENSE(?:\..+)?$/i.test(basename(filePath))) continue;
+      let text = readFileSync(filePath, 'utf8').replace(/\r\n/g, '\n');
+      if (ext === '.md' && text.startsWith('---\n')) {
+        const endFm = text.indexOf('\n---\n', 4);
+        if (endFm !== -1) text = text.slice(endFm + 5);
+      }
+      const head = text.split('\n').slice(0, 10).join('\n');
+      if (!head.includes('檔案用途：')) {
+        violations.push({ file: filePath, line: 1, snippet: head.slice(0, 120) });
+      }
+    }
+  }
+  return violations;
+}
+
 function renderCliCheckStub(group) {
   const cleanKey = validateRuleKey(group.ruleKey);
+  const hasBuiltinDetector = BUILTIN_RULE_KEY_SET.has(cleanKey);
   const inertSpec = serializeInertJson(buildStubSpecPayload(group));
   const inertNextSteps = serializeInertJson(STUB_NEXT_STEP_MESSAGES);
+  const fsImports = hasBuiltinDetector
+    ? "import { lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';\nimport { basename, extname, join, resolve } from 'node:path';"
+    : "import { realpathSync } from 'node:fs';";
+  const detectorSection = hasBuiltinDetector
+    ? [
+      BUILTIN_DETECTOR_SOURCE,
+      '',
+      'export function detectViolations(targetPaths = process.argv.slice(2)) {',
+      '  return scanBuiltinViolationsForRule(RULE_SPEC.ruleKey, targetPaths);',
+      '}',
+    ].join('\n')
+    : [
+      'export function detectViolations() {',
+      '  return [];',
+      '}',
+    ].join('\n');
+
   return [
     '#!/usr/bin/env node',
     `// 檔案用途：針對規則 ${cleanKey} 自動產生的零依賴 CLI 檢查提案骨架（未經人工設定前預設 fail-closed）；所在層：規則提案；主要關聯：scripts/finding-to-rule.mjs。`,
-    "import { realpathSync } from 'node:fs';",
+    fsImports,
     "import { fileURLToPath } from 'node:url';",
     '',
     `export const RULE_SPEC = Object.freeze(${inertSpec});`,
     `const NEXT_STEP_BY_LOCALE = Object.freeze(${inertNextSteps});`,
     '',
-    '// 人工補齊 detectViolations() 並審閱通過前維持 false，避免未完成的提案在 CI 靜默回傳 exit 0。',
+    '// 人工審閱通過前維持 false，避免未經確認的提案在 CI 自動放行或阻斷。',
     'export const PROPOSAL_CONFIGURED = false;',
+    `export const HAS_BUILTIN_DETECTOR = ${hasBuiltinDetector ? 'true' : 'false'};`,
     '',
     'function resolveStubLocale(explicitLocale) {',
     '  if (explicitLocale !== undefined) {',
@@ -607,9 +892,7 @@ function renderCliCheckStub(group) {
     "  return match ? match[1].toLowerCase() : 'en';",
     '}',
     '',
-    'export function detectViolations() {',
-    '  return [];',
-    '}',
+    detectorSection,
     '',
     'export function runCliCheck(options = {}, write = console.log) {',
     '  const locale = resolveStubLocale(options.locale);',
@@ -709,10 +992,10 @@ export function compileFindingsToRules(rawBundle, options = {}) {
   const skipped = [];
 
   for (const entry of sortedGroupEntries) {
-    // 涵蓋所有紀錄欄位（含 category 與原始 prId）建立全序比較，保證任意輸入排列重跑時輸出位元組 100% 相同。
+    // 涵蓋所有紀錄欄位（含數值序 PR 鍵、category 與原始 prId）建立全序比較，保證任意輸入排列重跑時輸出位元組 100% 相同。
     const sortedRecords = [...entry.records].sort((a, b) => (
       (SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity])
-      || codeUnitCompare(a.canonicalPrKey, b.canonicalPrKey)
+      || compareCanonicalPrKeys(a.canonicalPrKey, b.canonicalPrKey)
       || codeUnitCompare(a.category, b.category)
       || codeUnitCompare(a.title, b.title)
       || codeUnitCompare(a.remediation, b.remediation)
@@ -721,7 +1004,7 @@ export function compileFindingsToRules(rawBundle, options = {}) {
       || codeUnitCompare(a.prId, b.prId)
     ));
 
-    const canonicalKeys = [...entry.prDisplayByCanonical.keys()].sort(codeUnitCompare);
+    const canonicalKeys = [...entry.prDisplayByCanonical.keys()].sort(compareCanonicalPrKeys);
     const allDistinctPrIds = canonicalKeys.map((k) => entry.prDisplayByCanonical.get(k));
     const distinctPrCount = allDistinctPrIds.length;
     const distinctPrIds = allDistinctPrIds.slice(0, MAX_RECORDED_PR_IDS);
@@ -875,10 +1158,22 @@ function ensureSafeOutputDirectory(outDir) {
   if (!dirStat || dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
     throw new InputError('out-dir');
   }
-  return realpathSync(resolvedDir);
+  // 拒絕非目前使用者擁有、或開啟群組／其他人寫入權限（0o022）的輸出目錄，並比對 realpath 前後 dev/ino 以縮小目錄置換風險。
+  if (typeof process.getuid === 'function' && dirStat.uid !== process.getuid()) {
+    throw new InputError('out-dir');
+  }
+  if ((dirStat.mode & 0o022) !== 0) {
+    throw new InputError('out-dir');
+  }
+  const realDir = realpathSync(resolvedDir);
+  const realStat = statSync(realDir);
+  if (!realStat.isDirectory() || realStat.dev !== dirStat.dev || realStat.ino !== dirStat.ino) {
+    throw new InputError('out-dir');
+  }
+  return realDir;
 }
 
-function assertSafeTargetPrecheck(realOutDir, fileName) {
+function assertSafeTargetPrecheck(realOutDir, fileName, overwriteConfigured = false) {
   if (!SAFE_OUTPUT_FILENAME_RE.test(fileName) || basename(fileName) !== fileName) {
     throw new InputError('out-dir');
   }
@@ -895,31 +1190,59 @@ function assertSafeTargetPrecheck(realOutDir, fileName) {
     }
   }
   // 拒絕預放的符號連結、非一般檔案與硬連結（nlink > 1），防止透過硬連結覆寫使用者其他檔案。
-  if (existingStat && (existingStat.isSymbolicLink() || !existingStat.isFile() || existingStat.nlink > 1)) {
-    throw new InputError('out-dir');
+  if (existingStat) {
+    if (existingStat.isSymbolicLink() || !existingStat.isFile() || existingStat.nlink > 1) {
+      throw new InputError('out-dir');
+    }
+    if (!overwriteConfigured && fileName !== 'proposals.manifest.json' && existingStat.size <= MAX_OUTPUT_FILE_BYTES) {
+      const existingText = readFileSync(targetPath, 'utf8');
+      if (/\bPROPOSAL_CONFIGURED\s*=\s*true\b/.test(existingText)) {
+        throw new InputError('overwrite-configured');
+      }
+    }
   }
   return targetPath;
 }
+
+let atomicTmpSeq = 0;
 
 function writeValidatedFileAtomicFd(realOutDir, targetPath, content) {
   if (dirname(targetPath) !== realOutDir || realpathSync(dirname(targetPath)) !== realOutDir) {
     throw new InputError('out-dir');
   }
+  // 先以 O_CREAT | O_EXCL | O_NOFOLLOW 建立 0o600 專屬暫存檔並完整寫入，再以 renameSync 原子替換目標檔，杜絕寫入失敗時截斷損毀既有檔案。
+  atomicTmpSeq += 1;
+  const tmpPath = join(realOutDir, `.tmp-${process.pid}-${atomicTmpSeq}-${basename(targetPath)}`);
   let fd = null;
+  let renamed = false;
   try {
     const nofollow = typeof constants.O_NOFOLLOW === 'number' ? constants.O_NOFOLLOW : 0;
-    // 不在 openSync 傳入 O_TRUNC，必須先透過 fstatSync(fd) 確認 nlink === 1 後才截斷寫入，杜絕 TOCTOU 硬連結在開啟瞬間把外部檔案清空為 0 byte。
-    fd = openSync(targetPath, constants.O_WRONLY | constants.O_CREAT | nofollow, 0o600);
+    fd = openSync(tmpPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | nofollow, 0o600);
     const fstat = fstatSync(fd);
     if (!fstat.isFile() || fstat.nlink > 1) throw new InputError('out-dir');
-    // 對已開啟的 fd 強制執行 fchmod 0o600，確保覆寫既有寬鬆權限檔案時亦會剝除執行與群組/其他人讀寫位元。
     fchmodSync(fd, 0o600);
-    ftruncateSync(fd, 0);
     const buf = Buffer.from(content, 'utf8');
     let offset = 0;
     while (offset < buf.length) {
       offset += writeSync(fd, buf, offset, buf.length - offset, offset);
     }
+    closeSync(fd);
+    fd = null;
+
+    // renameSync 前再次確認目標路徑未在寫入期間被置換為符號連結、非一般檔案或硬連結。
+    let curTargetStat = null;
+    try {
+      curTargetStat = lstatSync(targetPath);
+    } catch (err) {
+      if (!(err && typeof err === 'object' && 'code' in err && err.code === 'ENOENT')) {
+        throw new InputError('out-dir');
+      }
+    }
+    if (curTargetStat && (curTargetStat.isSymbolicLink() || !curTargetStat.isFile() || curTargetStat.nlink > 1)) {
+      throw new InputError('out-dir');
+    }
+    renameSync(tmpPath, targetPath);
+    renamed = true;
   } catch (err) {
     if (err instanceof InputError) throw err;
     throw new InputError('out-dir');
@@ -931,11 +1254,19 @@ function writeValidatedFileAtomicFd(realOutDir, targetPath, content) {
         // 關閉 fd 失敗不覆蓋原始寫入狀態。
       }
     }
+    if (!renamed) {
+      try {
+        unlinkSync(tmpPath);
+      } catch {
+        // 清理未完成暫存檔。
+      }
+    }
   }
 }
 
-export function writeProposalsToDir(report, outDir) {
-  // 先在記憶體中組裝所有提案與受限大小的 manifest 並完成檔名、大小檢查，避免中途失敗在磁碟留下半套檔案。
+export function writeProposalsToDir(report, outDir, options = {}) {
+  const overwriteConfigured = options.overwriteConfigured === true;
+  // 先在記憶體中組裝所有提案與受限大小的 manifest 並完成檔名、大小檢查，搭配暫存檔 renameSync 避免單檔半截損毀。
   const plannedEntries = [];
   const seenNames = new Set();
 
@@ -972,7 +1303,7 @@ export function writeProposalsToDir(report, outDir) {
   const realOutDir = ensureSafeOutputDirectory(outDir);
   const checkedTargets = plannedEntries.map((entry) => ({
     ...entry,
-    targetPath: assertSafeTargetPrecheck(realOutDir, entry.fileName),
+    targetPath: assertSafeTargetPrecheck(realOutDir, entry.fileName, overwriteConfigured),
   }));
 
   const writtenFiles = [];
@@ -982,6 +1313,228 @@ export function writeProposalsToDir(report, outDir) {
   }
 
   return { outDir: realOutDir, writtenFiles };
+}
+
+// Phase 2：離線匯入 GitHub PR reviews / review comments / audit-history JSON，正規化 CRLF 為 LF（仍拒絕裸 CR 與隱形字元）並轉為 schemaVersion: 1 bundle。
+function normalizeExportedReviewProse(raw, field) {
+  if (typeof raw !== 'string') throw new InputError(field);
+  const lfNormalized = raw.replace(/\r\n/g, '\n');
+  if (DISALLOWED_PROSE_CONTROL_RE.test(lfNormalized) || INVISIBLE_OR_BIDI_RE.test(lfNormalized)) {
+    throw new InputError(field);
+  }
+  return lfNormalized;
+}
+
+function extractPrIdFromReviewEntry(rec) {
+  if (typeof rec.prId === 'string' && rec.prId.trim().length > 0) {
+    return rec.prId.trim();
+  }
+  for (const numField of ['prNumber', 'pull_number', 'number']) {
+    const v = rec[numField];
+    if (typeof v === 'number' && Number.isSafeInteger(v) && v >= 1) {
+      return `#${v}`;
+    }
+  }
+  for (const urlField of ['pull_request_url', 'html_url', 'issue_url']) {
+    const u = rec[urlField];
+    if (typeof u === 'string') {
+      const m = /(?:\/pulls\/|\/pull\/|\/issues\/)([1-9]\d*)(?:$|[/?#])/.exec(u);
+      if (m) return `#${m[1]}`;
+    }
+  }
+  throw new InputError('review.prId');
+}
+
+function safeOptionalRelPath(rawPath) {
+  if (typeof rawPath !== 'string' || !rawPath.trim().length) return undefined;
+  const cleaned = rawPath.trim().replace(/:\d+(?:-\d+)?$/, '');
+  try {
+    return validateRelativeFilePath(cleaned);
+  } catch {
+    return undefined;
+  }
+}
+
+const REVIEW_HEURISTIC_RULES = Object.freeze([
+  Object.freeze({
+    ruleKey: 'no-ts-type-assertion',
+    targetKind: 'cli-check',
+    category: 'type-safety',
+    severity: 'P1',
+    title: 'Disallowed TypeScript `as` type assertion bypasses static type narrowing',
+    remediation: 'Narrow types at the function boundary or use discriminant checks / `as const` instead of general `as Type` assertions.',
+    patternHint: 'as Type',
+    match: (text) => /\btype\s+assertion\b|`as\s+[A-Za-z_]|consistent-type-assertions|\bas\s+unknown\s+as\b/i.test(text),
+  }),
+  Object.freeze({
+    ruleKey: 'no-bot-mention',
+    targetKind: 'cli-check',
+    category: 'bot-hygiene',
+    severity: 'P1',
+    title: 'Automated or review text contains raw bot trigger (@codex, @coderabbitai, or /gemini)',
+    remediation: 'Strip or escape @codex, @coderabbitai, and leading /gemini slash triggers in automated comments and templates.',
+    patternHint: '@codex / @coderabbitai / /gemini',
+    match: (text) => /@(?:codex|coderabbitai)\b|\/gemini\b|\bbot\s+(?:slash|mention|trigger)\b/i.test(text),
+  }),
+  Object.freeze({
+    ruleKey: 'require-navigation-header',
+    targetKind: 'cli-check',
+    category: 'doc-hygiene',
+    severity: 'P2',
+    title: 'Human-maintained source or Markdown file is missing the opening navigation header (檔案用途：)',
+    remediation: 'Add a concise Traditional Chinese purpose/layer/relations header (`檔案用途：...`) within the first 10 lines.',
+    patternHint: '檔案用途：',
+    match: (text) => /檔案用途：|\bnavigation\s+header\b/i.test(text),
+  }),
+  Object.freeze({
+    ruleKey: 'require-bounded-file-read',
+    targetKind: 'cli-check',
+    category: 'io-safety',
+    severity: 'P1',
+    title: 'Unbounded file read without symlink rejection and byte-size cap',
+    remediation: 'Check `lstatSync` to reject symlinks and oversize files, then open with `O_NOFOLLOW` and bounded `readSync`.',
+    patternHint: 'O_NOFOLLOW',
+    match: (text) => /\bO_NOFOLLOW\b|\bunbounded\s+readFileSync\b/i.test(text),
+  }),
+]);
+
+export function ingestGitHubReviewsToBundle(rawPayload, options = {}) {
+  let repository = options.repository;
+  if (repository !== undefined && repository !== null) {
+    const rawRepo = assertSafeSingleLineAsciiOrText(repository, 'repo', 200);
+    if (!isValidRepositorySlug(rawRepo)) throw new InputError('repo');
+    repository = rawRepo;
+  }
+
+  let items;
+  if (Array.isArray(rawPayload)) {
+    items = assertDenseArray(rawPayload, 'reviews');
+  } else {
+    const obj = assertPlainObject(rawPayload, 'reviews');
+    if (Object.hasOwn(obj, '__proto__')) throw new InputError('reviews');
+    if (obj.repository !== undefined && repository === undefined) {
+      const rawRepo = assertSafeSingleLineAsciiOrText(obj.repository, 'repository', 200);
+      if (!isValidRepositorySlug(rawRepo)) throw new InputError('repository');
+      repository = rawRepo;
+    }
+    const listCandidate = obj.reviews ?? obj.comments ?? obj.items ?? obj.entries ?? obj.pullRequests;
+    items = assertDenseArray(listCandidate, 'reviews');
+  }
+
+  if (items.length > MAX_FINDINGS_COUNT) throw new InputError('reviews');
+
+  const findings = [];
+  const structuredLineRe = /^[ \t]*[-*][ \t]*\[(P0|P1|P2)\][ \t]+(?:(?:\[rule:([a-z0-9-]+)\][ \t]+)?([^—\n]{1,240}?)[ \t]+—[ \t]+)?([^\n]{3,200})$/;
+
+  for (const rawItem of items) {
+    const rec = assertPlainObject(rawItem, 'review');
+    if (Object.hasOwn(rec, '__proto__')) throw new InputError('review');
+    const prId = extractPrIdFromReviewEntry(rec);
+    const defaultPath = safeOptionalRelPath(rec.path ?? rec.filePath);
+
+    // 支援 audit-history --json 的 anomalies 結構化欄位匯入。
+    if (Array.isArray(rec.anomalies)) {
+      for (const anom of assertDenseArray(rec.anomalies, 'review.anomalies')) {
+        if (typeof anom !== 'string' || !anom.trim().length) continue;
+        const slug = anom
+          .trim()
+          .replace(/([a-z0-9])([A-Z])/g, '$1-$2')
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-+|-+$/g, '');
+        if (slug.length >= 3 && RULE_KEY_RE.test(slug) && !RESERVED_RULE_KEYS.has(slug)) {
+          findings.push({
+            prId,
+            ruleKey: `audit-${slug}`.slice(0, 64).replace(/-+$/g, ''),
+            targetKind: 'cli-check',
+            severity: 'P1',
+            category: 'review-evidence',
+            title: `Recurring audit-history anomaly: ${anom.trim().slice(0, 120)}`,
+            remediation: `Enforce ReviewLatch gate verification before merge so ${anom.trim().slice(0, 80)} cannot bypass review policy.`,
+          });
+        }
+      }
+    }
+
+    if (rec.body === undefined || rec.body === null) continue;
+    const body = normalizeExportedReviewProse(rec.body, 'review.body');
+    if (!body.trim().length) continue;
+
+    const lines = body.split('\n');
+    let matchedStructuredInEntry = false;
+
+    for (let idx = 0; idx < lines.length; idx++) {
+      const m = structuredLineRe.exec(lines[idx]);
+      if (!m) continue;
+      const severity = m[1];
+      const explicitRuleTag = m[2];
+      const locToken = m[3];
+      const rawTitle = m[4].trim();
+
+      let fixText = '';
+      for (let look = idx + 1; look < Math.min(lines.length, idx + 5); look++) {
+        const fm = /^[ \t]*(?:Fix|Remediation):[ \t]*(.+)$/i.exec(lines[look]);
+        if (fm) {
+          fixText = fm[1].trim();
+          break;
+        }
+      }
+
+      const combinedText = `${rawTitle}\n${fixText}`;
+      const matchedHeuristic = REVIEW_HEURISTIC_RULES.find((h) => h.match(combinedText));
+      let derivedKey = explicitRuleTag ?? (matchedHeuristic ? matchedHeuristic.ruleKey : '');
+      if (!derivedKey) {
+        const words = rawTitle
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-+|-+$/g, '')
+          .slice(0, 48)
+          .replace(/-+$/g, '');
+        if (words.length >= 3 && RULE_KEY_RE.test(words) && !RESERVED_RULE_KEYS.has(words)) {
+          derivedKey = words;
+        }
+      }
+      if (!derivedKey) continue;
+
+      const entryPath = safeOptionalRelPath(locToken) ?? defaultPath;
+      const record = {
+        prId,
+        ruleKey: validateRuleKey(derivedKey),
+        targetKind: matchedHeuristic ? matchedHeuristic.targetKind : 'cli-check',
+        severity,
+        category: matchedHeuristic ? matchedHeuristic.category : 'review-finding',
+        title: rawTitle.slice(0, 200),
+        remediation: (fixText || (matchedHeuristic ? matchedHeuristic.remediation : `Enforce deterministic check for: ${rawTitle}`)).slice(0, 600),
+      };
+      if (matchedHeuristic?.patternHint) record.patternHint = matchedHeuristic.patternHint;
+      if (entryPath !== undefined) record.filePath = entryPath;
+      findings.push(record);
+      matchedStructuredInEntry = true;
+    }
+
+    if (!matchedStructuredInEntry) {
+      for (const heuristic of REVIEW_HEURISTIC_RULES) {
+        if (heuristic.match(body)) {
+          const record = {
+            prId,
+            ruleKey: heuristic.ruleKey,
+            targetKind: heuristic.targetKind,
+            severity: heuristic.severity,
+            category: heuristic.category,
+            title: heuristic.title,
+            remediation: heuristic.remediation,
+            patternHint: heuristic.patternHint,
+          };
+          if (defaultPath !== undefined) record.filePath = defaultPath;
+          findings.push(record);
+        }
+      }
+    }
+  }
+
+  const bundleObj = repository ? { schemaVersion: 1, repository, findings } : { schemaVersion: 1, findings };
+  parseFindingBundle(bundleObj);
+  return bundleObj;
 }
 
 function scanLocalePref(argv) {
@@ -1029,12 +1582,22 @@ export function parseCliArgs(argv) {
 
   const seenFlags = new Set();
   let input;
+  let repo;
   let minCount = 2;
   let format;
   let outDir;
+  let fromGhReviews = false;
+  let overwriteConfigured = false;
 
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i];
+    if (BOOLEAN_FLAGS.has(token)) {
+      if (seenFlags.has(token)) throw new InputError('duplicateFlag');
+      seenFlags.add(token);
+      if (token === '--from-gh-reviews') fromGhReviews = true;
+      if (token === '--overwrite-configured') overwriteConfigured = true;
+      continue;
+    }
     if (!VALUE_FLAGS.has(token)) {
       throw new InputError('argument');
     }
@@ -1050,6 +1613,9 @@ export function parseCliArgs(argv) {
 
     if (token === '--input') {
       input = value;
+    } else if (token === '--repo') {
+      if (!isValidRepositorySlug(value)) throw new InputError('repo');
+      repo = value;
     } else if (token === '--min-count') {
       if (!/^[1-9]\d*$/.test(value)) throw new InputError('min-count');
       minCount = parseMinCount(Number(value));
@@ -1065,10 +1631,11 @@ export function parseCliArgs(argv) {
   }
 
   if (!input) throw new InputError('input');
+  if (repo !== undefined && !fromGhReviews) throw new InputError('repo');
 
   const resolvedFormat = format ?? (outDir !== undefined ? 'files' : 'json');
-  // 禁止 --format json 搭配 --out-dir（語意矛盾）以及 --format files 未指定 --out-dir（防止隱式寫入工作目錄）。
-  if (resolvedFormat === 'json' && outDir !== undefined) {
+  // 禁止 --format json 搭配 --out-dir / --overwrite-configured（語意矛盾）以及 --format files 未指定 --out-dir（防止隱式寫入工作目錄）。
+  if (resolvedFormat === 'json' && (outDir !== undefined || overwriteConfigured)) {
     throw new InputError('format');
   }
   if (resolvedFormat === 'files' && outDir === undefined) {
@@ -1078,6 +1645,9 @@ export function parseCliArgs(argv) {
   return {
     help: false,
     input,
+    repo,
+    fromGhReviews,
+    overwriteConfigured,
     minCount,
     format: resolvedFormat,
     outDir,
@@ -1100,7 +1670,10 @@ export function main(argv, io = {}) {
 
     const rawText = readBoundedRegularFile(args.input, MAX_INPUT_BYTES, 'input');
     const parsedJson = parseStrictJson(rawText, 'JSON');
-    const report = compileFindingsToRules(parsedJson, { minCount: args.minCount });
+    const normalizedInput = args.fromGhReviews
+      ? ingestGitHubReviewsToBundle(parsedJson, { repository: args.repo })
+      : parsedJson;
+    const report = compileFindingsToRules(normalizedInput, { minCount: args.minCount });
 
     if (args.format === 'json') {
       writeOut(JSON.stringify({
@@ -1112,7 +1685,9 @@ export function main(argv, io = {}) {
       return 0;
     }
 
-    const written = writeProposalsToDir(report, args.outDir);
+    const written = writeProposalsToDir(report, args.outDir, {
+      overwriteConfigured: args.overwriteConfigured,
+    });
     writeOut(JSON.stringify({
       schemaVersion: 1,
       mode: report.mode,

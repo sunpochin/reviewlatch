@@ -1,7 +1,7 @@
 <!-- 檔案用途：「Review 糾正 → 確定性規則」自動沉澱閉環設計 RFC（對應 #41）；所在層：設計文件；主要關聯：scripts/finding-to-rule.mjs、tests/unit/finding-to-rule.test.ts、docs/security.md、docs/agent-workflow.md。 -->
 # RFC: Recurring Review Finding → Deterministic Rule Compiler
 
-- **Status**: Phase 1 Implemented (standalone zero-dependency proposal compiler; pure core untouched)
+- **Status**: Phase 1 & Phase 2 Implemented (standalone zero-dependency proposal compiler, `--from-gh-reviews` offline review/audit-history ingestion, and built-in deterministic detectors; pure core untouched)
 - **Tracking issue**: [#41](https://github.com/sunpochin/reviewlatch/issues/41)
 - **Implementation**: `scripts/finding-to-rule.mjs`, `tests/unit/finding-to-rule.test.ts`
 - **Trust-boundary classification**: Proposal-only offline tooling. Generated rule stubs require human review before adoption and are never auto-committed or auto-enabled as blocking checks.
@@ -77,23 +77,23 @@ flowchart TD
 | Field | Required | Validation Rule | Security / Determinism Rationale |
 | --- | --- | --- | --- |
 | `schemaVersion` | Yes | Exact integer `1` | Explicit schema evolution; unknown versions fail closed |
-| `repository` | No | Canonical ASCII `owner/repo` | Binds bare `#N` / `PR-N` references to a single canonical repository |
+| `repository` | No | Canonical ASCII `owner/repo` (supports EMU `_` owners and leading `.`/`_` repo names while rejecting `.`, `..`, and `.git`) | Binds bare `#N` / `PR-N` references to a single canonical repository |
 | `findings` | Yes | Dense array (`<= 10,000` records, no sparse holes) | Blocks sparse-array `map`/`every` bypasses and memory abuse |
 | `finding.prId` | Yes | Positive-integer PR ref (`"101"`, `"#101"`, `"PR-101"`, or `"owner/repo#101"`), no leading zeros, no control/ignorable chars | When `repository` is set, all forms fold to `<repo>#<n>` and conflicting repos fail closed; when `repository` is omitted, mixing bare `#N` with `owner/repo#N` or mixing multiple repos fails closed so one PR can never count twice |
 | `finding.ruleKey` | Yes | `/^[a-z0-9]+(?:-[a-z0-9]+)*$/`, length `3..64`, not reserved (`prototype`, `constructor`, `tostring`, `valueof`) | Eliminates `../` path traversal, extension spoofing, uppercase collisions, and prototype keys |
 | `finding.targetKind` | Yes | `'eslint-rule' \| 'contract-test' \| 'cli-check'` | Closed allowlist of deterministic check shapes |
 | `finding.severity` | No | `'P0' \| 'P1' \| 'P2'` (default `'P1'`) | Orders canonical summary selection (`P0` precedes `P1` precedes `P2`) |
 | `finding.category` | No | `/^[a-z0-9]+(?:-[a-z0-9]+)*$/`, length `2..48` (default `'general'`) | Machine-sortable taxonomy tag (`type-safety`, `io-safety`, `trust-boundary`, `bot-hygiene`) |
-| `finding.title` | Yes | Non-blank `1..200` chars; `\n` allowed; bare `\r`, C0/C1 controls, and Unicode Default_Ignorable / format / bidi / filler chars rejected | Summarizes *what* invariant failed without terminal, Tag-smuggling, or Trojan Source spoofing |
-| `finding.remediation` | Yes | Non-blank `1..600` chars; `\n` allowed; bare `\r`, C0/C1 controls, and Unicode Default_Ignorable / format / bidi / filler chars rejected | Instructs the coding agent *how* to fix the violation and *why* |
+| `finding.title` | Yes | Non-blank `1..200` chars; `\n` allowed; any `\r` (including `\r\n`), C0/C1 controls, and Unicode Default_Ignorable / format / bidi / filler chars rejected (`--from-gh-reviews` normalizes `\r\n` -> `\n` while still rejecting bare `\r`) | Summarizes *what* invariant failed without terminal, Tag-smuggling, or Trojan Source spoofing |
+| `finding.remediation` | Yes | Non-blank `1..600` chars; `\n` allowed; any `\r` (including `\r\n`), C0/C1 controls, and Unicode Default_Ignorable / format / bidi / filler chars rejected | Instructs the coding agent *how* to fix the violation and *why* |
 | `finding.patternHint` | No | Non-blank `1..200` chars; same control/ignorable rejection | Inert hint for human rule authors; never passed to `eval` or `new RegExp` |
 | `finding.filePath` | No | Relative POSIX path `1..240` chars; no leading `/`, `..` segments, `\`, `\n`, controls, or ignorables | Records historical violation sites without path traversal |
 
 ### 2.3 Distinct-PR Recurrence Grouping & Order Independence
 
 1. **Grouping key**: `(ruleKey, targetKind)`. The same `ruleKey` targeting two different check layers remains cleanly separated.
-2. **Same-PR deduplication**: Multiple findings within the same pull request count as **1** distinct PR occurrence (`distinctPrIds` records up to `50` sorted PR references while `distinctPrCount` tracks the exact total). When `distinctPrCount < minCount`, `reason` is `"single_pr_repeat"` strictly when `distinctPrCount === 1 && totalOccurrences >= minCount`, and `"below_min_count"` otherwise (for example, `2` distinct PRs under `--min-count 3`).
-3. **Total-order canonicalization**: Within each group, member records are sorted by severity rank (`P0` < `P1` < `P2`) and a complete chain of UTF-16 code-unit tie-breakers (`canonicalPrKey`, `category`, `title`, `remediation`, `filePath`, `patternHint`, `prId`) rather than host-dependent `localeCompare`. Permuting the input `findings` array yields **byte-identical** JSON and file outputs.
+2. **Same-PR deduplication**: Multiple findings within the same pull request count as **1** distinct PR occurrence (`distinctPrIds` records up to `50` PR references sorted numerically by `(repoLower, BigInt(prNumber))` while `distinctPrCount` tracks the exact total). When `distinctPrCount < minCount`, `reason` is `"single_pr_repeat"` strictly when `distinctPrCount === 1 && totalOccurrences >= minCount`, and `"below_min_count"` otherwise (for example, `2` distinct PRs under `--min-count 3`).
+3. **Total-order canonicalization**: Within each group, member records are sorted by severity rank (`P0` < `P1` < `P2`), numeric `canonicalPrKey`, and a complete chain of UTF-16 code-unit tie-breakers (`category`, `title`, `remediation`, `filePath`, `patternHint`, `prId`) rather than host-dependent `localeCompare`. Permuting the input `findings` array yields **byte-identical** JSON and file outputs.
 
 ## 3. Emitted Rule Targets, 6-Locale Parity, and Agent Remediation Contract
 
@@ -129,15 +129,18 @@ Because `title`, `remediation`, and `patternHint` originate from untrusted revie
 2. **Data-only codegen (`serializeInertJson`)**:
    - Untrusted prose is **never** interpolated into JS comments (`// ...`, `/* ... */`), template literals (`` `...` ``), identifiers, or `RegExp` constructors. File headers interpolate only the validated `/^[a-z0-9]+(?:-[a-z0-9]+)*$/` `ruleKey` and closed-enum `targetKind`.
    - All finding metadata is serialized through `JSON.stringify` and then post-escaped so `` ` `` (`\u0060`), `$` (`\u0024`), `<` (`\u003c`), `>` (`\u003e`), `/*` (`\u002f*`), `*/` (`*\u002f`), `\u2028`, and `\u2029` never appear as raw token sequences in emitted source files while decoding to the exact original strings at runtime.
-3. **All-or-nothing pre-flight & output directory containment (`--out-dir`)**:
-   - Pre-renders and byte-checks every stub (`<= 262,144` bytes) and bounded `proposals.manifest.json` (`<= 1,048,576` bytes, capping `skipped` at `200` entries with `skippedOmittedCount`) in memory and pre-checks all target paths before opening the first output file, preventing partial disk writes.
-   - Rejects symbolic-link output directories (`lstatSync(outDir).isSymbolicLink()`), validates generated filenames against `/^[a-z0-9]+(?:-[a-z0-9]+)*\.(?:eslint-rule\.mjs|contract\.test\.mjs|cli-check\.mjs)$/` (plus `proposals.manifest.json`), verifies `realpathSync(dirname(targetPath)) === realOutDir`, opens with `O_WRONLY | O_CREAT | O_NOFOLLOW` (omitting `O_TRUNC` until descriptor validation passes), verifies `fstatSync(fd).isFile() && fstat.nlink === 1` so even a TOCTOU-planted hardlink cannot be truncated, and enforces `fchmodSync(fd, 0o600)` + `ftruncateSync(fd, 0)` on the open descriptor.
+3. **Pre-validated staging, per-file atomic `renameSync`, and output directory containment (`--out-dir`)**:
+   - Pre-renders and byte-checks every stub (`<= 262,144` bytes) and bounded `proposals.manifest.json` (`<= 1,048,576` bytes, capping `skipped` at `200` entries with `skippedOmittedCount`) in memory and pre-checks all target paths before opening any temporary file, refusing to overwrite an already-configured stub (`PROPOSAL_CONFIGURED = true`) unless `--overwrite-configured` is explicitly supplied.
+   - Rejects symbolic-link, non-owner (`uid !== process.getuid()`), or group/world-writable (`mode & 0o022`) output directories, verifies `statSync(realOutDir)` matches `(dev, ino)` of `lstatSync(outDir)`, writes each file to a fresh exclusive `0o600` temp descriptor (`O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW`), re-verifies that the destination path is not a symlink or multi-hardlink (`nlink > 1`), and replaces each file atomically via `renameSync` (noting that full multi-file transactionality across sudden `ENOSPC` mid-batch or kernel-level directory-fd `openat` remains outside Node's portable `node:fs` surface).
 
-## 6. CLI Usage & Honest Phase 1 Limitations
+## 6. CLI Usage, Phase 2 Review Ingestion & Built-in Detectors, and Honest Boundaries
 
 ```bash
 # Dry-run (default): emit deterministic JSON proposal bundle to stdout, zero disk writes
 node scripts/finding-to-rule.mjs --input examples-or-exported-findings.json
+
+# Phase 2: Ingest exported GitHub PR review / inline comment / audit-history JSON directly
+node scripts/finding-to-rule.mjs --input gh-reviews.json --from-gh-reviews --repo acme-synth/demo-app
 
 # Localized help and summary messages (en | zh | id | ja | ko | es)
 node scripts/finding-to-rule.mjs --help --locale zh
@@ -147,7 +150,7 @@ node scripts/finding-to-rule.mjs --input findings.json --min-count 3 --format js
 node scripts/finding-to-rule.mjs --input findings.json --format files --out-dir ./tmp-rule-proposals
 ```
 
-**Phase 1 limitations & Phase 2 directions**:
+**Phase 2 capabilities & remaining human-review boundaries**:
 
-- **Normalized input boundary**: Phase 1 consumes normalized `schemaVersion: 1` finding bundles rather than scraping free-form GitHub review prose directly via `gh api`. A future read-only exporter can extract structured finding records from resolved review threads and `agy-review-state:v1` receipts without touching pure-core decision logic.
-- **Predicate completion remains human-authored**: Generated stubs intentionally ship inert/fail-closed detection predicates (`TODO` AST hook, `{ todo: true }` test, `PROPOSAL_CONFIGURED = false`) so human reviewers author and verify the exact AST/regex check before turning a proposal into a blocking gate.
+- **Offline GitHub review & `audit-history` ingestion (`--from-gh-reviews`)**: `ingestGitHubReviewsToBundle` normalizes `\r\n` to `\n` (while rejecting bare `\r` and Unicode bidi/ignorable characters), extracts structured `- [P0|P1|P2]` findings, `audit-history` anomalies, and recurring correction families (`no-ts-type-assertion`, `no-bot-mention`, `require-navigation-header`, `require-bounded-file-read`) into validated `schemaVersion: 1` bundles without live network/subprocess calls.
+- **Built-in working detectors with mandatory human enablement**: Promoted `cli-check` stubs for `no-ts-type-assertion`, `no-bot-mention`, and `require-navigation-header` ship complete zero-dependency `detectViolations(targetPaths)` scanners (`HAS_BUILTIN_DETECTOR = true`), while still defaulting `PROPOSAL_CONFIGURED = false` on disk so a human reviewer explicitly enables enforcement. Custom novel rules retain inert scaffolds (`PROPOSAL_CONFIGURED = false`, `{ todo: true }`, empty ESLint visitor) until human completion.

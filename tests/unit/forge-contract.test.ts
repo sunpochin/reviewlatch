@@ -22,6 +22,10 @@ function stripTsComments(source: string): string {
     .replace(/(^|[^:\\])\/\/.*$/gm, '$1');
 }
 
+function isAllowedHostsCandidate(value: unknown): value is Record<string, readonly string[]> {
+  return typeof value === 'object' && value !== null;
+}
+
 function expectInputError(fn: () => unknown, expectedFieldPrefix?: string): void {
   let caught: unknown;
   try {
@@ -157,6 +161,18 @@ describe('normalizeAllowedHost', () => {
       'xip.io',
       'lvh.me',
       'localtest.me',
+      'traefik.me',
+      'localhost.direct',
+      'vcap.me',
+      '1u.ms',
+      'lacolhost.com',
+      '127-0-0-1.traefik.me',
+      '127-0-0-1.reflector.example',
+      'ip-169-254-169-254.reflector.example',
+      '7f000001.1u.ms',
+      'a9fea9fe.reflector.example',
+      'app.localhost.direct',
+      'api.vcap.me',
       '0000177.0.0.1.example.com',
       '0x007f.0.0.1.example.com',
       '127-0-0-1.sslip.io',
@@ -620,6 +636,44 @@ describe('validateCheckIssuer and checkIssuerMatchesPolicy', () => {
         }),
       'actualIssuer.allowedHosts.gitlab',
     );
+
+    // 明確傳入 AllowedHostsByForge 映射表時，省略或設為 undefined 的平台鍵必須 fail closed（拒絕退回 gitlab.com / github.com 公有預設值）
+    const ghOnlyMap = { github: ['ghes.corp.example'] } as const;
+    expectInputError(
+      () =>
+        validateCheckIssuer(
+          { kind: 'gitlab-job', forge: 'gitlab', host: 'gitlab.com', projectPath: 'acme/api' },
+          { allowedHosts: ghOnlyMap },
+        ),
+      'issuer.host',
+    );
+    expectInputError(
+      () =>
+        validateCheckIssuer(
+          { kind: 'gitlab-job', forge: 'gitlab', host: 'gitlab.com', projectPath: 'acme/api' },
+          { allowedHosts: { github: ['github.com'], gitlab: undefined } },
+        ),
+      'issuer.host',
+    );
+
+    // 未知平台鍵與非陣列值皆須立即 fail closed
+    const unknownForgeMap: Record<string, readonly string[]> = {
+      github: ['github.com'],
+      bitbucket: ['bitbucket.org'],
+    };
+    expectInputError(
+      () => validateCheckIssuer(ghActions, { allowedHosts: unknownForgeMap }),
+      'issuer.allowedHosts',
+    );
+    const nonArrayForgeValue: unknown = JSON.parse('{"github":"github.com"}');
+    expectInputError(
+      () =>
+        validateCheckIssuer(ghActions, {
+          // 透過執行期 JSON.parse 驗證非陣列欄位在無型別保護呼叫端下仍會 fail closed
+          allowedHosts: isAllowedHostsCandidate(nonArrayForgeValue) ? nonArrayForgeValue : undefined,
+        }),
+      'issuer.allowedHosts.github',
+    );
   });
 
   test('separates snapshot vs policy legacy appId migration without fabricating IDs or silently narrowing v1 wildcards', () => {
@@ -670,6 +724,31 @@ describe('validateCheckIssuer and checkIssuerMatchesPolicy', () => {
       host: 'ghes.corp.example',
       appId: 42,
     });
+    // Legacy helper 亦支援 AllowedHostsByForge，且省略 github 鍵時必須 fail closed
+    expect(
+      snapshotIssuerFromLegacyAppId('github', 42, 'ghes.corp.example', { github: ['ghes.corp.example'] }),
+    ).toEqual({
+      kind: 'github-app',
+      forge: 'github',
+      host: 'ghes.corp.example',
+      appId: 42,
+    });
+    expect(
+      policyIssuerFromLegacyAppId('github', 42, 'ghes.corp.example', { github: ['ghes.corp.example'] }),
+    ).toEqual({
+      kind: 'github-app',
+      forge: 'github',
+      host: 'ghes.corp.example',
+      appId: 42,
+    });
+    expectInputError(
+      () => snapshotIssuerFromLegacyAppId('github', 42, undefined, { gitlab: ['gitlab.corp.example'] }),
+      'appId',
+    );
+    expectInputError(
+      () => policyIssuerFromLegacyAppId('github', 42, undefined, { gitlab: ['gitlab.corp.example'] }),
+      'appId',
+    );
     expectInputError(() => policyIssuerFromLegacyAppId('github', 42, undefined, ['ghes.corp.example']), 'appId');
     expectInputError(() => policyIssuerFromLegacyAppId('github', null), 'appId');
     expectInputError(() => policyIssuerFromLegacyAppId('gitea', null, 'gitea.acme.corp', ['gitea.acme.corp']), 'appId');

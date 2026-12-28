@@ -81,6 +81,7 @@ function isSpecialPurposeIpv4Int(ipInt: number): boolean {
     [0xc6120000, 15], // 198.18.0.0/15 (Benchmarking)
     [0xc6336400, 24], // 198.51.100.0/24 (TEST-NET-2)
     [0xcb007100, 24], // 203.0.113.0/24 (TEST-NET-3)
+    [0xa83f8110, 32], // 168.63.129.16/32 (Azure WireServer / Fabric control plane — listed global by IANA)
     [0xe0000000, 4],  // 224.0.0.0/4 (Multicast)
     [0xf0000000, 4],  // 240.0.0.0/4 (Reserved / Broadcast)
   ];
@@ -137,14 +138,17 @@ export function isGlobalPublicUnicastIp(rawIp: string): boolean {
     const isAllZero = words.every((w) => w === 0);
     // ::/128 與 ::1/128
     if (isAllZero || (words.slice(0, 7).every((w) => w === 0) && words[7] === 1)) return false;
-    // ::/96 (IPv4-compatible) 與 ::ffff:0:0/96 (IPv4-mapped)
+    // ::/96 (IPv4-compatible)、::ffff:0:0/96 (IPv4-mapped) 與 ::ffff:0:0:0/96 (SIIT IPv4-translated)
     const prefixZero96 = words.slice(0, 6).every((w) => w === 0);
     const isV4Mapped = words.slice(0, 5).every((w) => w === 0) && words[5] === 0xffff;
-    if (prefixZero96 || isV4Mapped) {
+    const isSiitTranslated = words.slice(0, 4).every((w) => w === 0) && words[4] === 0xffff && words[5] === 0;
+    if (prefixZero96 || isV4Mapped || isSiitTranslated) {
       const embeddedV4 = ((words[6]! << 16) | words[7]!) >>> 0;
       return !isSpecialPurposeIpv4Int(embeddedV4);
     }
-    // NAT64 well-known prefix 64:ff9b::/96 與 local-use 64:ff9b:1::/48
+    // Discard-only 100::/64 (RFC 6666)
+    if (words[0] === 0x0100 && words[1] === 0 && words[2] === 0 && words[3] === 0) return false;
+    // NAT64 well-known prefix 64:ff9b::/96 與 local-use 64:ff9b:1::/48 (RFC 8215)
     if (words[0] === 0x0064 && words[1] === 0xff9b && words[2] === 0 && words[3] === 0 && words[4] === 0 && words[5] === 0) {
       const embeddedV4 = ((words[6]! << 16) | words[7]!) >>> 0;
       return !isSpecialPurposeIpv4Int(embeddedV4);
@@ -155,8 +159,15 @@ export function isGlobalPublicUnicastIp(rawIp: string): boolean {
       const embeddedV4 = ((words[1]! << 16) | words[2]!) >>> 0;
       return !isSpecialPurposeIpv4Int(embeddedV4);
     }
-    // Teredo 2001::/32 與 Documentation 2001:db8::/32
-    if (words[0] === 0x2001 && (words[1] === 0x0000 || words[1] === 0x0db8)) return false;
+    // 2001::/23 IETF Protocol Assignments (含 Teredo 2001::/32、Benchmarking 2001:2::/48)、ORCHID/ORCHIDv2 (2001:10::/28, 2001:20::/28) 與 Documentation 2001:db8::/32
+    if (words[0] === 0x2001) {
+      const w1 = words[1]!;
+      if ((w1 & 0xfe00) === 0x0000 || (w1 & 0xfff0) === 0x0010 || (w1 & 0xfff0) === 0x0020 || w1 === 0x0db8) {
+        return false;
+      }
+    }
+    // RFC 9637 Documentation prefix 3fff::/20
+    if (words[0] === 0x3fff && (words[1]! & 0xf000) === 0x0000) return false;
     // Link-local fe80::/10, ULA fc00::/7, Multicast ff00::/8
     if ((words[0]! & 0xffc0) === 0xfe80) return false;
     if ((words[0]! & 0xfe00) === 0xfc00) return false;

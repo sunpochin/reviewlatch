@@ -729,7 +729,7 @@ describe('live adapter & auditHistory integration for CodeRabbit, Claude, Copilo
 
       // collectMergedHistory：合併後才被編輯的信任 bot issue comment 必須強制失效（fail closed）
       const mergedAt = '2026-01-03T00:00:00.000Z';
-      const postMergeEditedRun: Runner = (args) => {
+      const makeLiveRunner = (editedPostMerge: boolean): Runner => (args) => {
         const endpoint = args[0]!;
         if (endpoint === 'graphql') {
           const query = args.find((a) => a.startsWith('query='))!;
@@ -752,18 +752,24 @@ describe('live adapter & auditHistory integration for CodeRabbit, Claude, Copilo
         }
         if (endpoint.includes('/pulls/10/comments?')) return [[]];
         if (endpoint.includes('/issues/10/comments?')) {
-          return [[{
+          return [editedPostMerge ? [{
             user: { login },
             body: 'Status updated later.',
             created_at: AT_CLEAN,
             updated_at: '2026-01-04T00:00:00.000Z',
-          }]];
+          }] : []];
+        }
+        if (endpoint.includes('/check-runs?')) {
+          return [{ total_count: 1, check_runs: [{ name: 'test', status: 'completed', conclusion: 'success', app: { id: 15368 }, started_at: AT_CLEAN, completed_at: AT_CLEAN }] }];
         }
         const mergedFake = fakeGitHub({ ...cleanMerged, base: OTHER_BASE });
         return mergedFake.run(args);
       };
-      const liveSnaps = collectMergedHistory(postMergeEditedRun, 'example/project', p, { limit: 1 });
-      expect(auditHistory(liveSnaps, p).pullRequests[0]?.clean).toBe(false);
+      const cleanLive = collectMergedHistory(makeLiveRunner(false), 'example/project', { limit: 1, policy: p });
+      expect(auditHistory(cleanLive, p).pullRequests[0]?.clean).toBe(true);
+
+      const editedLive = collectMergedHistory(makeLiveRunner(true), 'example/project', { limit: 1, policy: p });
+      expect(auditHistory(editedLive, p).pullRequests[0]?.findings).toEqual([{ code: 'unreviewedHead' }]);
     }
   });
 });

@@ -1,0 +1,471 @@
+// 檔案用途：提供 GitLab 唯讀證據蒐集（AsyncForgeReader）與 head 鎖定合併（AsyncForgeAdapter）；所在層：平台配接器層（不匯入至 src/index.ts）；主要關聯：src/adapters/contract.ts、src/adapters/http.ts、docs/rfc-gitlab-gitea-adapter.md。
+import {
+  normalizeAllowedHost,
+  validateRepositoryPath,
+  type AsyncForgeAdapter,
+  type AsyncForgeReader,
+  type MergeHeadLockedResult,
+  type RevisionIdentity,
+  type SnapshotCollectOptions,
+} from './contract.ts';
+import { StrictHttpClient, type HttpResponse } from './http.ts';
+import { OperationError } from '../github.ts';
+import {
+  array,
+  ASCII_LOGIN_RE,
+  boolean,
+  InputError,
+  integer,
+  isPlainObject,
+  nonBlankString,
+  object,
+  parseIsoInstant,
+  parseStrictJson,
+  sha,
+  UNKNOWN_COMMIT_SHA,
+  type Check,
+  type Review,
+  type Snapshot,
+  type Thread,
+} from '../model.ts';
+import type { Policy } from '../policy.ts';
+
+export type GitLabTransportFn = (input: {
+  method: 'GET' | 'PUT' | 'POST';
+  path: string;
+  body?: string;
+}) => Promise<HttpResponse>;
+
+export type GitLabReaderOptions = {
+  readonly host?: string;
+  readonly allowedHosts?: readonly string[];
+  readonly token?: string;
+  readonly httpClient?: StrictHttpClient;
+  readonly transport?: GitLabTransportFn;
+  // 僅允許於受信任測試環境顯式啟用本機迴路，生產預設禁止。
+  readonly testLoopbackPort?: number;
+};
+
+const MAX_PAGES = 100;
+
+function mapGitLabState(raw: unknown): RevisionIdentity['state'] {
+  switch (raw) {
+    case 'opened':
+      return 'OPEN';
+    case 'closed':
+      return 'CLOSED';
+    case 'merged':
+      return 'MERGED';
+    default:
+      throw new OperationError('github');
+  }
+}
+
+function mapGitLabCheckState(raw: unknown): string {
+  if (typeof raw !== 'string' || !/^[A-Za-z_]+$/.test(raw)) {
+    throw new OperationError('github');
+  }
+  const lower = raw.toLowerCase();
+  if (lower === 'success') return 'SUCCESS';
+  if (['pending', 'running', 'created', 'preparing', 'waiting_for_resource', 'scheduled'].includes(lower)) {
+    return 'PENDING';
+  }
+  return lower.toUpperCase();
+}
+
+function assertWebUrlMatches(rawUrl: unknown, expectedOrigin: string, expectedPath: string): void {
+  if (typeof rawUrl !== 'string' || !rawUrl.length) throw new OperationError('github');
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new OperationError('github');
+  }
+  const expected = new URL(expectedOrigin);
+  if (parsed.protocol !== expected.protocol || parsed.host.toLowerCase() !== expected.host.toLowerCase()) {
+    throw new OperationError('changed');
+  }
+  const cleanPath = parsed.pathname.replace(/\/+$/, '').toLowerCase();
+  const cleanExpected = `/${expectedPath.toLowerCase()}`;
+  if (cleanPath !== cleanExpected && !cleanPath.startsWith(`${cleanExpected}/`)) {
+    throw new OperationError('changed');
+  }
+}
+
+function assertAsciiLogin(raw: unknown, field: string): string {
+  const login = nonBlankString(raw, field);
+  if (!ASCII_LOGIN_RE.test(login)) throw new OperationError('github');
+  return login.toLowerCase();
+}
+
+function extractCommitShaFromNoteBody(body: string): string | null {
+  const match = /\*\*Reviewed commit:\*\*\s*`?([a-f0-9]{40})`?/i.exec(body);
+  return match ? match[1]!.toLowerCase() : null;
+}
+
+export class GitLabForgeReader implements AsyncForgeReader {
+  public readonly kind = 'gitlab' as const;
+  public readonly host: string;
+  protected readonly transport: GitLabTransportFn;
+  protected readonly expectedOrigin: string;
+  private readonly testLoopbackPort?: number;
+
+  constructor(options: GitLabReaderOptions = {}) {
+    const allowed = options.allowedHosts ?? ['gitlab.com'];
+    this.host = normalizeAllowedHost(options.host ?? 'gitlab.com', allowed);
+    this.testLoopbackPort = options.testLoopbackPort;
+    this.expectedOrigin = options.testLoopbackPort
+      ? `http://127.0.0.1:${options.testLoopbackPort}`
+      : `https://${this.host}`;
+
+    if (options.transport) {
+      this.transport = options.transport;
+    } else {
+      const client = options.httpClient ?? new StrictHttpClient({
+        allowedHosts: allowed,
+        allowInsecureTestLoopback: options.testLoopbackPort !== undefined,
+      });
+      const token = options.token;
+      this.transport = async (req) => {
+        const headers: Record<string, string> = { Accept: 'application/json' };
+        if (token) headers['PRIVATE-TOKEN'] = token;
+        if (req.body !== undefined) headers['Content-Type'] = 'application/json';
+        return await client.request({
+          host: this.testLoopbackPort ? '127.0.0.1' : this.host,
+          port: this.testLoopbackPort,
+          path: req.path,
+          method: req.method,
+          headers,
+          body: req.body,
+        });
+      };
+    }
+  }
+
+  protected async requestJson(method: 'GET' | 'PUT' | 'POST', path: string, body?: unknown): Promise<{ data: unknown; headers: Readonly<Record<string, string>> }> {
+    const res = await this.transport({
+      method,
+      path,
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    if (res.status < 200 || res.status >= 300) {
+      throw new OperationError('github');
+    }
+    try {
+      return { data: parseStrictJson(res.body, 'gitlab'), headers: res.headers };
+    } catch {
+      throw new OperationError('github');
+    }
+  }
+
+  protected async fetchPaginated(basePath: string): Promise<Record<string, unknown>[]> {
+    const items: Record<string, unknown>[] = [];
+    const seenIds = new Set<string>();
+    const joiner = basePath.includes('?') ? '&' : '?';
+
+    for (let page = 1; page <= MAX_PAGES; page++) {
+      const { data, headers } = await this.requestJson('GET', `${basePath}${joiner}per_page=100&page=${page}`);
+      const rows = array(data, 'pages');
+      for (const rawRow of rows) {
+        const row = object(rawRow, 'item');
+        const idVal = row.id;
+        if (idVal !== undefined && idVal !== null) {
+          const key = String(idVal);
+          if (seenIds.has(key)) throw new OperationError('github');
+          seenIds.add(key);
+        }
+        items.push(row);
+      }
+
+      const nextPage = (headers['x-next-page'] ?? '').trim();
+      if (nextPage === '') {
+        // 若 x-next-page 省略（例如非標準 mock），當且僅當無 x-total 或已達 x-total 且本頁不滿 100 時結束；否則 fail closed。
+        const totalHeader = headers['x-total'];
+        if (totalHeader !== undefined) {
+          if (!/^\d+$/.test(totalHeader.trim())) throw new OperationError('github');
+          const total = Number(totalHeader.trim());
+          if (items.length < total) throw new OperationError('github');
+        } else if (rows.length >= 100) {
+          throw new OperationError('github');
+        }
+        break;
+      }
+      if (!/^[1-9]\d*$/.test(nextPage) || Number(nextPage) !== page + 1) {
+        throw new OperationError('github');
+      }
+      if (page === MAX_PAGES) {
+        throw new OperationError('github');
+      }
+    }
+    return items;
+  }
+
+  private async fetchProjectAndMr(projectPath: string, number: number): Promise<{
+    project: Record<string, unknown>;
+    mr: Record<string, unknown>;
+    encodedProject: string;
+  }> {
+    const validPath = validateRepositoryPath('gitlab', projectPath);
+    const iid = integer(number, 'number');
+    const encodedProject = encodeURIComponent(validPath);
+
+    const { data: rawProj } = await this.requestJson('GET', `/api/v4/projects/${encodedProject}`);
+    const project = object(rawProj, 'project');
+    const pathWithNs = nonBlankString(project.path_with_namespace, 'project.path_with_namespace');
+    if (pathWithNs.toLowerCase() !== validPath.toLowerCase()) {
+      throw new OperationError('changed');
+    }
+    assertWebUrlMatches(project.web_url, this.expectedOrigin, validPath);
+
+    const { data: rawMr } = await this.requestJson('GET', `/api/v4/projects/${encodedProject}/merge_requests/${iid}`);
+    const mr = object(rawMr, 'merge_request');
+    if (mr.iid !== iid) throw new OperationError('github');
+    assertWebUrlMatches(mr.web_url, this.expectedOrigin, validPath);
+
+    return { project, mr, encodedProject };
+  }
+
+  public async readRevision(target: string, number: number): Promise<RevisionIdentity> {
+    const { mr } = await this.fetchProjectAndMr(target, number);
+    const diffRefs = object(mr.diff_refs, 'diff_refs');
+    const mrSha = sha(mr.sha, 'mr.sha');
+    const headSha = sha(diffRefs.head_sha, 'diff_refs.head_sha');
+    if (mrSha !== headSha) throw new OperationError('changed');
+    const baseSha = sha(diffRefs.base_sha, 'diff_refs.base_sha');
+
+    const draft = boolean(mr.draft, 'draft');
+    const sourceId = integer(mr.source_project_id, 'source_project_id');
+    const targetId = integer(mr.target_project_id, 'target_project_id');
+    const hasConflicts = boolean(mr.has_conflicts, 'has_conflicts');
+    const detailedStatus = nonBlankString(mr.detailed_merge_status, 'detailed_merge_status');
+
+    const mergeable = hasConflicts
+      ? 'CONFLICTING'
+      : detailedStatus === 'mergeable'
+        ? 'MERGEABLE'
+        : 'UNKNOWN';
+    const mergeState = detailedStatus === 'mergeable' ? 'CLEAN' : detailedStatus.toUpperCase();
+    const mergeCommit = mr.merge_commit_sha === null || mr.merge_commit_sha === undefined
+      ? null
+      : sha(mr.merge_commit_sha, 'merge_commit_sha');
+
+    return {
+      state: mapGitLabState(mr.state),
+      draft,
+      head: headSha,
+      headBranch: nonBlankString(mr.source_branch, 'source_branch'),
+      base: baseSha,
+      baseBranch: nonBlankString(mr.target_branch, 'target_branch'),
+      isCrossRepo: sourceId !== targetId,
+      mergeable,
+      mergeState,
+      mergeCommit,
+    };
+  }
+
+  public async collectSnapshot(
+    target: string,
+    number: number,
+    _policy: Policy | null,
+    opts: SnapshotCollectOptions,
+  ): Promise<Snapshot> {
+    const validPath = validateRepositoryPath('gitlab', target);
+    const iid = integer(number, 'number');
+    const { mr, encodedProject } = await this.fetchProjectAndMr(validPath, iid);
+    const rev1 = await this.readRevision(validPath, iid);
+
+    const authorObj = object(mr.author, 'author');
+    const author = assertAsciiLogin(authorObj.username, 'author.username');
+
+    // 平行抓取 statuses、discussions、approvals 與 notes；皆須完整分頁，缺頁或格式錯一律 fail closed。
+    const [statusRows, discussionRows, approvalRes, noteRows] = await Promise.all([
+      this.fetchPaginated(`/api/v4/projects/${encodedProject}/repository/commits/${rev1.head}/statuses`),
+      this.fetchPaginated(`/api/v4/projects/${encodedProject}/merge_requests/${iid}/discussions`),
+      this.requestJson('GET', `/api/v4/projects/${encodedProject}/merge_requests/${iid}/approvals`),
+      this.fetchPaginated(`/api/v4/projects/${encodedProject}/merge_requests/${iid}/notes`),
+    ]);
+
+    const checks: Check[] = [];
+    for (const row of statusRows) {
+      const name = nonBlankString(row.name, 'status.name');
+      const state = mapGitLabCheckState(row.status);
+      // GitLab 無 GitHub App 整數 appId，Schema v1 下誠實標記 appId: null。
+      checks.push({ name, state, appId: null });
+    }
+    if (isPlainObject(mr.head_pipeline)) {
+      const pipe = mr.head_pipeline;
+      const pipeSha = sha(pipe.sha, 'head_pipeline.sha');
+      if (pipeSha !== rev1.head) throw new OperationError('changed');
+      checks.push({
+        name: 'gitlab/pipeline',
+        state: mapGitLabCheckState(pipe.status),
+        appId: null,
+      });
+    }
+
+    const threads: Thread[] = [];
+    const reviews: Review[] = [];
+
+    for (const disc of discussionRows) {
+      const notes = array(disc.notes, 'discussion.notes').map((n) => object(n, 'note'));
+      const resolvableNotes = notes.filter((n) => n.resolvable === true);
+      if (resolvableNotes.length > 0) {
+        const allResolved = resolvableNotes.every((n) => boolean(n.resolved, 'note.resolved'));
+        const firstNote = resolvableNotes[0]!;
+        const path = isPlainObject(firstNote.position) && typeof firstNote.position.new_path === 'string' && firstNote.position.new_path.length
+          ? firstNote.position.new_path
+          : 'unknown';
+        threads.push({
+          id: nonBlankString(disc.id, 'discussion.id'),
+          resolved: allResolved,
+          path,
+        });
+      }
+      for (const n of notes) {
+        if (n.system === true || typeof n.body !== 'string') continue;
+        const markerSha = extractCommitShaFromNoteBody(n.body);
+        if (markerSha && isPlainObject(n.author)) {
+          const login = assertAsciiLogin(n.author.username, 'note.author.username');
+          const createdAt = nonBlankString(n.created_at, 'note.created_at');
+          if (parseIsoInstant(createdAt, { allowSubMsNonZero: true }) === null) throw new OperationError('github');
+          reviews.push({ login, state: 'COMMENTED', commit: markerSha, body: n.body, at: createdAt });
+        }
+      }
+    }
+
+    // 檢查變更要求（reviewers[].state === 'requested_changes'）與有 commit SHA 綁定之核准。
+    if (Array.isArray(mr.reviewers)) {
+      for (const rawRev of mr.reviewers) {
+        const r = object(rawRev, 'mr.reviewer');
+        if (r.state === 'requested_changes') {
+          const login = assertAsciiLogin(r.username, 'reviewer.username');
+          reviews.push({
+            login,
+            state: 'CHANGES_REQUESTED',
+            commit: rev1.head,
+            body: '',
+            at: nonBlankString(mr.updated_at ?? mr.created_at, 'mr.updated_at'),
+          });
+        }
+      }
+    }
+
+    const approvalObj = object(approvalRes.data, 'approvals');
+    if (Array.isArray(approvalObj.approved_by)) {
+      for (const rawEntry of approvalObj.approved_by) {
+        const entry = object(rawEntry, 'approved_by');
+        const user = object(entry.user, 'approved_by.user');
+        const login = assertAsciiLogin(user.username, 'approved_by.username');
+        // 若 GitLab 版本未回傳 commit_id（或無該欄位），必須標記 UNKNOWN_COMMIT_SHA 使其 fail closed，不可假設覆蓋目前 head。
+        const commit = typeof entry.commit_id === 'string' && /^[a-f0-9]{40}$/.test(entry.commit_id)
+          ? entry.commit_id
+          : UNKNOWN_COMMIT_SHA;
+        const at = typeof entry.created_at === 'string' && entry.created_at.length
+          ? entry.created_at
+          : nonBlankString(mr.updated_at ?? mr.created_at, 'mr.updated_at');
+        reviews.push({ login, state: 'APPROVED', commit, body: '', at });
+      }
+    }
+
+    let lastBaseChange: string | null = null;
+    for (const note of noteRows) {
+      if (note.system === true && typeof note.body === 'string' && /changed target branch/i.test(note.body)) {
+        const createdAt = nonBlankString(note.created_at, 'note.created_at');
+        const ms = parseIsoInstant(createdAt, { allowSubMsNonZero: true });
+        if (ms === null) throw new OperationError('github');
+        if (lastBaseChange === null || ms > (parseIsoInstant(lastBaseChange, { allowSubMsNonZero: true }) ?? 0)) {
+          lastBaseChange = createdAt;
+        }
+      }
+    }
+
+    const dependents: number[] = [];
+    if (opts.includeDependents && !rev1.isCrossRepo) {
+      const depRows = await this.fetchPaginated(
+        `/api/v4/projects/${encodedProject}/merge_requests?state=opened&target_branch=${encodeURIComponent(rev1.headBranch)}`,
+      );
+      for (const dep of depRows) {
+        const depIid = integer(dep.iid, 'dep.iid');
+        if (depIid !== iid && dep.target_branch === rev1.headBranch) {
+          dependents.push(depIid);
+        }
+      }
+    }
+
+    // 雙次讀取 head/base 防禦蒐集期間異動。
+    const rev2 = await this.readRevision(validPath, iid);
+    if (
+      rev2.head !== rev1.head
+      || rev2.base !== rev1.base
+      || rev2.headBranch !== rev1.headBranch
+      || rev2.baseBranch !== rev1.baseBranch
+      || rev2.state !== rev1.state
+    ) {
+      throw new OperationError('changed');
+    }
+
+    return {
+      schemaVersion: 1,
+      repository: validPath,
+      number: iid,
+      author,
+      state: rev1.state,
+      draft: rev1.draft,
+      head: rev1.head,
+      headBranch: rev1.headBranch,
+      base: rev1.base,
+      baseBranch: rev1.baseBranch,
+      mergeable: rev1.mergeable,
+      mergeState: rev1.mergeState,
+      lastBaseChange,
+      checks,
+      reviews,
+      threads,
+      dependents,
+    };
+  }
+}
+
+export class GitLabForgeAdapter extends GitLabForgeReader implements AsyncForgeAdapter {
+  public async mergeHeadLocked(
+    target: string,
+    number: number,
+    expectedHead: string,
+    method: Policy['mergeMethod'],
+  ): Promise<MergeHeadLockedResult> {
+    if (method === 'rebase') {
+      // GitLab merge API 未顯式配置 fast-forward 時不可默默把 rebase 降級成 merge。
+      throw new InputError('mergeMethod');
+    }
+    const validPath = validateRepositoryPath('gitlab', target);
+    const iid = integer(number, 'number');
+    const headSha = sha(expectedHead, 'expectedHead');
+    const encodedProject = encodeURIComponent(validPath);
+
+    let mergeRes: { data: unknown };
+    try {
+      mergeRes = await this.requestJson('PUT', `/api/v4/projects/${encodedProject}/merge_requests/${iid}/merge`, {
+        sha: headSha,
+        squash: method === 'squash',
+        auto_merge: false,
+        should_remove_source_branch: false,
+      });
+    } catch {
+      // 寫入結果不明一律 fail closed，絕不自動重試。
+      throw new OperationError('publicationUnknown');
+    }
+
+    try {
+      const mergedObj = object(mergeRes.data, 'merge');
+      if (mergedObj.state !== 'merged') throw new OperationError('publicationUnknown');
+      const mergeCommit = sha(mergedObj.merge_commit_sha, 'merge_commit_sha');
+      const confirmed = await this.readRevision(validPath, iid);
+      if (confirmed.state !== 'MERGED' || confirmed.head !== headSha || confirmed.mergeCommit !== mergeCommit) {
+        throw new OperationError('publicationUnknown');
+      }
+      return { merged: true, mergeCommit };
+    } catch {
+      throw new OperationError('publicationUnknown');
+    }
+  }
+}

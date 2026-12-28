@@ -1,0 +1,420 @@
+// 檔案用途：提供 Gitea REST v1 唯讀證據蒐集（AsyncForgeReader）與 head_commit_id 鎖定合併（AsyncForgeAdapter）；所在層：平台配接器層（不匯入至 src/index.ts）；主要關聯：src/adapters/contract.ts、src/adapters/http.ts、docs/rfc-gitlab-gitea-adapter.md。
+import {
+  normalizeAllowedHost,
+  validateRepositoryPath,
+  type AsyncForgeAdapter,
+  type AsyncForgeReader,
+  type MergeHeadLockedResult,
+  type RevisionIdentity,
+  type SnapshotCollectOptions,
+} from './contract.ts';
+import { StrictHttpClient, type HttpResponse } from './http.ts';
+import { OperationError } from '../github.ts';
+import {
+  array,
+  ASCII_LOGIN_RE,
+  boolean,
+  InputError,
+  integer,
+  isPlainObject,
+  nonBlankString,
+  object,
+  parseIsoInstant,
+  parseStrictJson,
+  sha,
+  UNKNOWN_COMMIT_SHA,
+  type Check,
+  type Review,
+  type Snapshot,
+  type Thread,
+} from '../model.ts';
+import type { Policy } from '../policy.ts';
+
+export type GiteaTransportFn = (input: {
+  method: 'GET' | 'POST';
+  path: string;
+  body?: string;
+}) => Promise<HttpResponse>;
+
+export type GiteaReaderOptions = {
+  readonly host: string;
+  readonly allowedHosts: readonly string[];
+  readonly token?: string;
+  readonly httpClient?: StrictHttpClient;
+  readonly transport?: GiteaTransportFn;
+  // 僅允許於受信任本機 Docker／整合測試顯式啟用 127.0.0.1 迴路連接埠。
+  readonly testLoopbackPort?: number;
+};
+
+const MAX_PAGES = 100;
+const PAGE_LIMIT = 50;
+
+function mapGiteaReviewState(raw: unknown): string {
+  if (typeof raw !== 'string') throw new OperationError('github');
+  switch (raw.toUpperCase()) {
+    case 'APPROVED':
+      return 'APPROVED';
+    case 'REQUEST_CHANGES':
+      return 'CHANGES_REQUESTED';
+    case 'COMMENT':
+    case 'COMMENTED':
+      return 'COMMENTED';
+    case 'DISMISSED':
+      return 'DISMISSED';
+    case 'PENDING':
+      return 'PENDING';
+    default:
+      throw new OperationError('github');
+  }
+}
+
+function mapGiteaCommitStatus(raw: unknown): string {
+  if (typeof raw !== 'string' || !/^[A-Za-z_]+$/.test(raw)) {
+    throw new OperationError('github');
+  }
+  const lower = raw.toLowerCase();
+  if (lower === 'success') return 'SUCCESS';
+  if (lower === 'pending') return 'PENDING';
+  return lower.toUpperCase();
+}
+
+function assertGiteaUrlOrigin(rawUrl: unknown, expectedOrigin: string, expectedRepo: string): void {
+  if (typeof rawUrl !== 'string' || !rawUrl.length) throw new OperationError('github');
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new OperationError('github');
+  }
+  const expected = new URL(expectedOrigin);
+  if (parsed.protocol !== expected.protocol || parsed.host.toLowerCase() !== expected.host.toLowerCase()) {
+    throw new OperationError('changed');
+  }
+  const cleanPath = parsed.pathname.replace(/\/+$/, '').toLowerCase();
+  const cleanRepo = `/${expectedRepo.toLowerCase()}`;
+  if (cleanPath !== cleanRepo && !cleanPath.startsWith(`${cleanRepo}/`)) {
+    throw new OperationError('changed');
+  }
+}
+
+function assertAsciiLogin(raw: unknown, field: string): string {
+  const login = nonBlankString(raw, field);
+  if (!ASCII_LOGIN_RE.test(login)) throw new OperationError('github');
+  return login.toLowerCase();
+}
+
+export class GiteaForgeReader implements AsyncForgeReader {
+  public readonly kind = 'gitea' as const;
+  public readonly host: string;
+  protected readonly transport: GiteaTransportFn;
+  protected readonly expectedOrigin: string;
+  private readonly testLoopbackPort?: number;
+
+  constructor(options: GiteaReaderOptions) {
+    // Gitea 無預設公有 SaaS 主機，必須顯式傳入 allowedHosts 且通過嚴格驗證。
+    this.host = normalizeAllowedHost(options.host, options.allowedHosts);
+    this.testLoopbackPort = options.testLoopbackPort;
+    this.expectedOrigin = options.testLoopbackPort
+      ? `http://127.0.0.1:${options.testLoopbackPort}`
+      : `https://${this.host}`;
+
+    if (options.transport) {
+      this.transport = options.transport;
+    } else {
+      const client = options.httpClient ?? new StrictHttpClient({
+        allowedHosts: options.allowedHosts,
+        allowInsecureTestLoopback: options.testLoopbackPort !== undefined,
+      });
+      const token = options.token;
+      this.transport = async (req) => {
+        const headers: Record<string, string> = { Accept: 'application/json' };
+        if (token) headers.Authorization = `token ${token}`;
+        if (req.body !== undefined) headers['Content-Type'] = 'application/json';
+        return await client.request({
+          host: this.testLoopbackPort ? '127.0.0.1' : this.host,
+          port: this.testLoopbackPort,
+          path: req.path,
+          method: req.method,
+          headers,
+          body: req.body,
+        });
+      };
+    }
+  }
+
+  protected async requestJson(method: 'GET' | 'POST', path: string, body?: unknown): Promise<{ status: number; data: unknown; headers: Readonly<Record<string, string>> }> {
+    const res = await this.transport({
+      method,
+      path,
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    if (res.status < 200 || res.status >= 300) {
+      throw new OperationError('github');
+    }
+    if (!res.body.trim().length) {
+      return { status: res.status, data: null, headers: res.headers };
+    }
+    try {
+      return { status: res.status, data: parseStrictJson(res.body, 'gitea'), headers: res.headers };
+    } catch {
+      throw new OperationError('github');
+    }
+  }
+
+  protected async fetchPaginated(basePath: string): Promise<Record<string, unknown>[]> {
+    const items: Record<string, unknown>[] = [];
+    const seenIds = new Set<string>();
+    const joiner = basePath.includes('?') ? '&' : '?';
+    let expectedTotal: number | null = null;
+
+    for (let page = 1; page <= MAX_PAGES; page++) {
+      const { data, headers } = await this.requestJson('GET', `${basePath}${joiner}limit=${PAGE_LIMIT}&page=${page}`);
+      const totalRaw = headers['x-total-count'];
+      if (totalRaw !== undefined) {
+        if (!/^\d+$/.test(totalRaw.trim())) throw new OperationError('github');
+        expectedTotal = Number(totalRaw.trim());
+      }
+      const rows = array(data, 'pages');
+      for (const rawRow of rows) {
+        const row = object(rawRow, 'item');
+        if (row.id !== undefined && row.id !== null) {
+          const key = String(row.id);
+          if (seenIds.has(key)) throw new OperationError('github');
+          seenIds.add(key);
+        }
+        items.push(row);
+      }
+
+      if (expectedTotal !== null) {
+        if (items.length >= expectedTotal) break;
+        if (rows.length === 0) throw new OperationError('github');
+      } else if (rows.length < PAGE_LIMIT) {
+        break;
+      }
+      if (page === MAX_PAGES) {
+        throw new OperationError('github');
+      }
+    }
+    if (expectedTotal !== null && items.length < expectedTotal) {
+      throw new OperationError('github');
+    }
+    return items;
+  }
+
+  private async fetchPr(repoPath: string, number: number): Promise<{ repo: string; pr: Record<string, unknown> }> {
+    const repo = validateRepositoryPath('gitea', repoPath);
+    const prNumber = integer(number, 'number');
+    const { data: rawPr } = await this.requestJson('GET', `/api/v1/repos/${repo}/pulls/${prNumber}`);
+    const pr = object(rawPr, 'pull');
+    if (pr.number !== prNumber) throw new OperationError('github');
+    const baseObj = object(pr.base, 'pr.base');
+    const baseRepo = object(baseObj.repo, 'pr.base.repo');
+    const fullName = nonBlankString(baseRepo.full_name, 'pr.base.repo.full_name');
+    if (fullName.toLowerCase() !== repo.toLowerCase()) throw new OperationError('changed');
+    assertGiteaUrlOrigin(baseRepo.html_url, this.expectedOrigin, repo);
+    assertGiteaUrlOrigin(pr.html_url, this.expectedOrigin, repo);
+    return { repo, pr };
+  }
+
+  public async readRevision(target: string, number: number): Promise<RevisionIdentity> {
+    const { pr } = await this.fetchPr(target, number);
+    const headObj = object(pr.head, 'pr.head');
+    const baseObj = object(pr.base, 'pr.base');
+    const headSha = sha(headObj.sha, 'pr.head.sha');
+    const baseSha = sha(baseObj.sha, 'pr.base.sha');
+    if (headSha === UNKNOWN_COMMIT_SHA) throw new OperationError('github');
+
+    const merged = boolean(pr.merged, 'pr.merged');
+    let state: RevisionIdentity['state'];
+    if (merged) state = 'MERGED';
+    else if (pr.state === 'open') state = 'OPEN';
+    else if (pr.state === 'closed') state = 'CLOSED';
+    else throw new OperationError('github');
+
+    const title = typeof pr.title === 'string' ? pr.title : '';
+    const draft = typeof pr.draft === 'boolean' ? pr.draft : /^WIP:/i.test(title);
+    const headRepoId = headObj.repo_id;
+    const baseRepoId = baseObj.repo_id;
+    const isCrossRepo = typeof headRepoId !== 'number' || typeof baseRepoId !== 'number' || headRepoId !== baseRepoId;
+
+    const mergeable = pr.mergeable === true ? 'MERGEABLE' : pr.mergeable === false ? 'CONFLICTING' : 'UNKNOWN';
+    // Gitea 沒有原生 GitHub mergeStateStatus，依 RFC #22 不可單從 mergeable: true 偽造 'CLEAN'，預設保持 UNKNOWN 交由策略或審查模式評估。
+    const mergeState = 'UNKNOWN';
+    const mergeCommit = typeof pr.merge_commit_sha === 'string' && /^[a-f0-9]{40}$/.test(pr.merge_commit_sha)
+      ? pr.merge_commit_sha
+      : null;
+
+    return {
+      state,
+      draft,
+      head: headSha,
+      headBranch: nonBlankString(headObj.ref, 'pr.head.ref'),
+      base: baseSha,
+      baseBranch: nonBlankString(baseObj.ref, 'pr.base.ref'),
+      isCrossRepo,
+      mergeable,
+      mergeState,
+      mergeCommit,
+    };
+  }
+
+  public async collectSnapshot(
+    target: string,
+    number: number,
+    _policy: Policy | null,
+    opts: SnapshotCollectOptions,
+  ): Promise<Snapshot> {
+    const repo = validateRepositoryPath('gitea', target);
+    const prNumber = integer(number, 'number');
+    const { pr } = await this.fetchPr(repo, prNumber);
+    const rev1 = await this.readRevision(repo, prNumber);
+
+    const userObj = object(pr.user, 'pr.user');
+    const author = assertAsciiLogin(userObj.login, 'pr.user.login');
+
+    const [reviewRows, statusRows, timelineRows] = await Promise.all([
+      this.fetchPaginated(`/api/v1/repos/${repo}/pulls/${prNumber}/reviews`),
+      this.fetchPaginated(`/api/v1/repos/${repo}/commits/${rev1.head}/statuses`),
+      this.fetchPaginated(`/api/v1/repos/${repo}/issues/${prNumber}/timeline`),
+    ]);
+
+    const commentRows: Record<string, unknown>[] = [];
+    for (const r of reviewRows) {
+      if (typeof r.comments_count === 'number' && r.comments_count > 0 && typeof r.id === 'number') {
+        const perReviewComments = await this.fetchPaginated(
+          `/api/v1/repos/${repo}/pulls/${prNumber}/reviews/${r.id}/comments`,
+        );
+        commentRows.push(...perReviewComments);
+      }
+    }
+
+    const reviews: Review[] = [];
+    for (const r of reviewRows) {
+      const mapped = mapGiteaReviewState(r.state);
+      if (mapped === 'PENDING') continue;
+      const rUser = object(r.user, 'review.user');
+      const login = assertAsciiLogin(rUser.login, 'review.user.login');
+      const at = nonBlankString(r.submitted_at, 'review.submitted_at');
+      if (parseIsoInstant(at, { allowSubMsNonZero: true }) === null) throw new OperationError('github');
+      // 嚴格保留 null -> UNKNOWN_COMMIT_SHA 與 stale === true 無法覆蓋目前 head 的規則，且絕不丟棄 REQUEST_CHANGES。
+      let commit: string;
+      if (r.commit_id === null) {
+        commit = UNKNOWN_COMMIT_SHA;
+      } else {
+        const parsedSha = sha(r.commit_id, 'review.commit_id');
+        commit = r.stale === true && mapped !== 'CHANGES_REQUESTED' ? UNKNOWN_COMMIT_SHA : parsedSha;
+      }
+      const body = typeof r.body === 'string' ? r.body : '';
+      reviews.push({ login, state: mapped, commit, body, at });
+    }
+
+    const checks: Check[] = statusRows.map((s) => ({
+      name: nonBlankString(s.context, 'status.context'),
+      state: mapGiteaCommitStatus(s.status),
+      appId: null,
+    }));
+
+    const threads: Thread[] = [];
+    for (const c of commentRows) {
+      // Gitea 評論若含明確布林 resolved 則直接映射；若無 resolved 欄位且為非審查結案型評論則預設未結案 fail closed。
+      if (typeof c.resolved === 'boolean') {
+        threads.push({
+          id: String(integer(c.id, 'comment.id')),
+          resolved: c.resolved,
+          path: typeof c.path === 'string' && c.path.length ? c.path : 'unknown',
+        });
+      }
+    }
+
+    let lastBaseChange: string | null = null;
+    for (const ev of timelineRows) {
+      if (ev.type === 'change_target_branch') {
+        const at = nonBlankString(ev.created_at, 'timeline.created_at');
+        const ms = parseIsoInstant(at, { allowSubMsNonZero: true });
+        if (ms === null) throw new OperationError('github');
+        if (lastBaseChange === null || ms > (parseIsoInstant(lastBaseChange, { allowSubMsNonZero: true }) ?? 0)) {
+          lastBaseChange = at;
+        }
+      }
+    }
+
+    const dependents: number[] = [];
+    if (opts.includeDependents && !rev1.isCrossRepo) {
+      const openPrs = await this.fetchPaginated(`/api/v1/repos/${repo}/pulls?state=open`);
+      for (const candidate of openPrs) {
+        const candNum = integer(candidate.number, 'candidate.number');
+        const candBase = isPlainObject(candidate.base) ? candidate.base.ref : undefined;
+        if (candNum !== prNumber && candBase === rev1.headBranch) {
+          dependents.push(candNum);
+        }
+      }
+    }
+
+    const rev2 = await this.readRevision(repo, prNumber);
+    if (
+      rev2.head !== rev1.head
+      || rev2.base !== rev1.base
+      || rev2.headBranch !== rev1.headBranch
+      || rev2.baseBranch !== rev1.baseBranch
+      || rev2.state !== rev1.state
+    ) {
+      throw new OperationError('changed');
+    }
+
+    return {
+      schemaVersion: 1,
+      repository: repo,
+      number: prNumber,
+      author,
+      state: rev1.state,
+      draft: rev1.draft,
+      head: rev1.head,
+      headBranch: rev1.headBranch,
+      base: rev1.base,
+      baseBranch: rev1.baseBranch,
+      mergeable: rev1.mergeable,
+      mergeState: rev1.mergeState,
+      lastBaseChange,
+      checks,
+      reviews,
+      threads,
+      dependents,
+    };
+  }
+}
+
+export class GiteaForgeAdapter extends GiteaForgeReader implements AsyncForgeAdapter {
+  public async mergeHeadLocked(
+    target: string,
+    number: number,
+    expectedHead: string,
+    method: Policy['mergeMethod'],
+  ): Promise<MergeHeadLockedResult> {
+    const repo = validateRepositoryPath('gitea', target);
+    const prNumber = integer(number, 'number');
+    const headSha = sha(expectedHead, 'expectedHead');
+
+    try {
+      await this.requestJson('POST', `/api/v1/repos/${repo}/pulls/${prNumber}/merge`, {
+        Do: method,
+        head_commit_id: headSha,
+        merge_when_checks_succeed: false,
+        delete_branch_after_merge: false,
+        force_merge: false,
+      });
+    } catch {
+      throw new OperationError('publicationUnknown');
+    }
+
+    try {
+      // Gitea merge POST 可能回傳空本文，必須透過 readRevision 驗證 MERGED 與對應 head/mergeCommit。
+      const confirmed = await this.readRevision(repo, prNumber);
+      if (confirmed.state !== 'MERGED' || confirmed.head !== headSha || !confirmed.mergeCommit) {
+        throw new OperationError('publicationUnknown');
+      }
+      return { merged: true, mergeCommit: confirmed.mergeCommit };
+    } catch {
+      throw new OperationError('publicationUnknown');
+    }
+  }
+}

@@ -1,0 +1,27 @@
+# 檔案用途：GitHub App Server-Gate 本機／自託管 Compose 部署範本；所在層：部署設定；主要關聯：deploy/Dockerfile.server-gate、src/server/cli.ts。
+services:
+  reviewlatch-server-gate:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.server-gate
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ports:
+      - "127.0.0.1:8787:8787"
+    environment:
+      PORT: "8787"
+      REVIEWLATCH_APP_ID: "${REVIEWLATCH_APP_ID}"
+      REVIEWLATCH_WEBHOOK_SECRET: "${REVIEWLATCH_WEBHOOK_SECRET}"
+      REVIEWLATCH_PRIVATE_KEY_PATH: "/run/secrets/github_app_private_key.pem"
+      REVIEWLATCH_GITHUB_HOST: "${REVIEWLATCH_GITHUB_HOST:-github.com}"
+      REVIEWLATCH_ALLOWED_HOSTS: "${REVIEWLATCH_ALLOWED_HOSTS:-github.com}"
+      REVIEWLATCH_OUTBOX_PATH: "/var/lib/reviewlatch/outbox.json"
+    volumes:
+      - reviewlatch_outbox:/var/lib/reviewlatch
+      - "${REVIEWLATCH_PRIVATE_KEY_HOST_PATH:-./secrets/github-app.pem}:/run/secrets/github_app_private_key.pem:ro"
+
+volumes:
+  reviewlatch_outbox:

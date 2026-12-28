@@ -61,6 +61,28 @@ export interface ForgeAdapter extends ForgeReader {
   ): MergeHeadLockedResult;
 }
 
+// 供使用非同步 StrictHttpClient 的伺服器端 Gate Worker 與 GitLab / Gitea HTTP 配接器實作；同樣維持唯讀 AsyncForgeReader 與寫入 AsyncForgeAdapter 隔離。
+export interface AsyncForgeReader {
+  readonly kind: ForgeKind;
+  readonly host: string;
+  readRevision(target: string, number: number): Promise<RevisionIdentity>;
+  collectSnapshot(
+    target: string,
+    number: number,
+    policy: Policy | null,
+    opts: SnapshotCollectOptions,
+  ): Promise<Snapshot>;
+}
+
+export interface AsyncForgeAdapter extends AsyncForgeReader {
+  mergeHeadLocked(
+    target: string,
+    number: number,
+    expectedHead: string,
+    method: Policy['mergeMethod'],
+  ): Promise<MergeHeadLockedResult>;
+}
+
 // Schema v2 檢查簽發者判別聯集：同時綁定 forge 與規範化實例 host，避免 GHES 與 github.com 的相同 appId（例如 appId: 42）跨實例誤配，也避免為 GitLab/Gitea 偽造整數 ID。
 export type GitHubAppIssuer = {
   readonly kind: 'github-app';
@@ -107,6 +129,7 @@ export type CheckIssuer =
   | GiteaStatusIssuer;
 
 // 支援以各平台分開配置允許主機（避免多平台策略讓 gitlab-job 誤用 github.com），同時向下相容單一字串陣列。
+// 當呼叫端明確傳入 AllowedHostsByForge 物件時，省略或設為 undefined 的平台鍵一律視為空清單（fail closed 拒絕該平台），不會退回公有 SaaS 預設值。
 export type AllowedHostsByForge = {
   readonly github?: readonly string[];
   readonly gitlab?: readonly string[];
@@ -163,6 +186,11 @@ const RESERVED_EXACT_HOSTS = new Set([
   'xip.io',
   'lvh.me',
   'localtest.me',
+  'traefik.me',
+  'localhost.direct',
+  'vcap.me',
+  '1u.ms',
+  'lacolhost.com',
 ]);
 const RESERVED_SUFFIX_HOSTS = [
   '.localhost',
@@ -182,7 +210,13 @@ const RESERVED_SUFFIX_HOSTS = [
   '.xip.io',
   '.lvh.me',
   '.localtest.me',
+  '.traefik.me',
+  '.localhost.direct',
+  '.vcap.me',
+  '.1u.ms',
+  '.lacolhost.com',
 ] as const;
+const HEX8_IPV4_LABEL_RE = /^[0-9a-f]{8}$/;
 
 // 透過 switch 縮窄平台列舉，不使用非 const 的 `as` 型別斷言。
 export function parseForgeKind(value: unknown, field = 'forge'): ForgeKind {
@@ -227,10 +261,32 @@ function hasEmbeddedIpv4Quad(labels: readonly string[]): boolean {
   return false;
 }
 
+function hasDashedOrHexIpv4Label(labels: readonly string[]): boolean {
+  // 攔截單一標籤以連字號編碼四段 IPv4（如 127-0-0-1.traefik.me、ip-169-254-169-254.custom.example）或 8 位元十六進位 IPv4（如 7f000001.1u.ms）。
+  for (const label of labels) {
+    if (HEX8_IPV4_LABEL_RE.test(label)) {
+      return true;
+    }
+    const parts = label.split('-');
+    if (parts.length >= 4) {
+      let run = 0;
+      for (const part of parts) {
+        if (isIpv4OctetLabel(part)) {
+          run += 1;
+          if (run >= 4) return true;
+        } else {
+          run = 0;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 function isReservedHost(host: string, labels: readonly string[]): boolean {
   if (RESERVED_EXACT_HOSTS.has(host)) return true;
   if (RESERVED_SUFFIX_HOSTS.some((suffix) => host.endsWith(suffix))) return true;
-  return hasEmbeddedIpv4Quad(labels);
+  return hasEmbeddedIpv4Quad(labels) || hasDashedOrHexIpv4Label(labels);
 }
 
 function canonicalizeBareHost(raw: unknown, field: string): string {
@@ -364,7 +420,8 @@ function resolveAllowedHostsForForge(
   if (selected !== undefined && !Array.isArray(selected)) {
     throw new InputError(`${field}.allowedHosts.${forge}`);
   }
-  return selected;
+  // 呼叫端既已傳入明確的平台映射表，未列出的平台必須視為空清單拒絕，絕不靜默退回 github.com / gitlab.com 公有預設值。
+  return selected ?? [];
 }
 
 function normalizeIssuerHost(
@@ -600,14 +657,15 @@ export function checkIssuerMatchesPolicy(
 // 若呼叫端有傳入非純 github.com 的 allowedHosts 卻省略 host，必須 fail closed，避免將 GHES appId 靜默歸屬給 github.com。
 function resolveLegacyGitHubHost(
   host: string | undefined,
-  allowedHosts: readonly string[] | undefined,
+  allowedHosts: AllowedHostsInput | undefined,
   field: string,
 ): string {
+  const scopedAllowed = resolveAllowedHostsForForge('github', allowedHosts, field);
   if (host !== undefined) {
     return normalizeIssuerHost('github', host, allowedHosts, undefined, field);
   }
-  if (allowedHosts !== undefined) {
-    const validatedAllowlist = buildValidatedAllowlist(allowedHosts, DEFAULT_ALLOWED_HOSTS, field);
+  if (scopedAllowed !== undefined) {
+    const validatedAllowlist = buildValidatedAllowlist(scopedAllowed, DEFAULT_ALLOWED_HOSTS, field);
     if (validatedAllowlist.size !== 1 || !validatedAllowlist.has('github.com')) {
       throw new InputError(field);
     }
@@ -621,7 +679,7 @@ export function snapshotIssuerFromLegacyAppId(
   forge: ForgeKind,
   appId: number | null,
   host?: string,
-  allowedHosts?: readonly string[],
+  allowedHosts?: AllowedHostsInput,
   field = 'appId',
 ): CheckIssuer {
   const kind = parseForgeKind(forge, `${field}.forge`);
@@ -649,7 +707,7 @@ export function policyIssuerFromLegacyAppId(
   forge: ForgeKind,
   appId: number | null,
   host?: string,
-  allowedHosts?: readonly string[],
+  allowedHosts?: AllowedHostsInput,
   field = 'appId',
 ): CheckIssuer {
   const kind = parseForgeKind(forge, `${field}.forge`);

@@ -1,0 +1,24 @@
+# 檔案用途：ReviewLatch Gate-Only GitHub App 伺服器端非 root 容器建置檔；所在層：部署設定；主要關聯：src/server/cli.ts、deploy/docker-compose.github-app.yml。
+FROM node:22-alpine
+
+WORKDIR /app
+
+COPY package.json ./
+COPY src ./src
+
+RUN addgroup -S reviewlatch && adduser -S -G reviewlatch reviewlatch \
+  && mkdir -p /var/lib/reviewlatch \
+  && chown -R reviewlatch:reviewlatch /var/lib/reviewlatch /app
+
+USER reviewlatch
+
+ENV NODE_ENV=production
+ENV PORT=8787
+ENV REVIEWLATCH_OUTBOX_PATH=/var/lib/reviewlatch/outbox.json
+
+EXPOSE 8787
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:' + (process.env.PORT || 8787) + '/healthz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+
+CMD ["node", "src/server/cli.ts"]

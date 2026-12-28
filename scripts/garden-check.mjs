@@ -967,7 +967,7 @@ function toPosixPath(filePath) {
 }
 
 function normalizeNewlines(text) {
-  return text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  return text.includes('\r') ? text.replace(/\r\n/g, '\n').replace(/\r/g, '\n') : text;
 }
 
 function readRegularUtf8(absPath) {
@@ -1031,6 +1031,9 @@ function blankPreservingNewlines(text, start, end) {
 
 // 逐行辨識開頭 YAML frontmatter（支援空 frontmatter `---\n---\n`），並驗證內容符合 YAML 結構以避免誤吞一般水平分隔線。
 function findYamlFrontmatterEnd(normalizedText) {
+  if (!normalizedText.startsWith('---')) {
+    return 0;
+  }
   const lines = normalizedText.split('\n');
   if (lines.length < 2 || !/^---[ \t]*$/.test(lines[0])) {
     return 0;
@@ -1128,39 +1131,77 @@ function splitParagraphRanges(text) {
   return ranges;
 }
 
-// 在單一段落內以 O(pLen) 預先索引所有反引號區段與 `-->` 位置，徹底消除未閉合 `<!--` 或遞增反引號造成的 O(n^2) / O(n^1.5) 重複掃描。
-function maskParagraphInlineLinear(text, pStart, pEnd, maskCodeSpans) {
+// 在指定區間 [start, end) 內單趟 O(n) 預先索引所有反引號區段與單調遞增指標，供段落遮罩與行內指令抽取共用，徹底消除遞增未閉合反引號造成的 O(n^1.5) / O(n^2) 重複掃描。
+function createBacktickMatcher(text, start, end) {
   const tickRunsByLen = new Map();
-  const tickLenAt = new Map();
-  const commentClosers = [];
-  // 先建立段落內的反斜線跳脫遮罩：位於段外／非 code span 時，跳脫的反引號不能作為 opener，但仍必須留在候選清單中作為已開啟 span（如 `` `a\` ``）的 closer。
-  const escMask = maskCodeSpans ? computeEscapedMask(text.slice(pStart, pEnd)) : null;
+  const tickPtrByLen = new Map();
+  // 先建立區間內的反斜線跳脫遮罩：位於 code span 外時，跳脫的反引號不可作為 opener，但仍須留在候選清單中作為已開啟 span（如 `` `a\` ``）的 closer。
+  const escMask = computeEscapedMaskRange(text, start, end);
 
-  let scan = pStart;
-  while (scan < pEnd) {
-    const c = text[scan];
-    if (maskCodeSpans && c === '`') {
-      let runLen = 1;
-      while (scan + runLen < pEnd && text[scan + runLen] === '`') {
-        runLen += 1;
-      }
-      tickLenAt.set(scan, runLen);
-      let arr = tickRunsByLen.get(runLen);
-      if (!arr) {
-        arr = [];
-        tickRunsByLen.set(runLen, arr);
-      }
-      arr.push(scan);
-      scan += runLen;
-      continue;
+  let scan = text.indexOf('`', start);
+  while (scan !== -1 && scan < end) {
+    let runLen = 1;
+    while (scan + runLen < end && text[scan + runLen] === '`') {
+      runLen += 1;
     }
-    if (c === '-' && scan + 2 < pEnd && text[scan + 1] === '-' && text[scan + 2] === '>') {
-      commentClosers.push(scan);
+    let arr = tickRunsByLen.get(runLen);
+    if (!arr) {
+      arr = [];
+      tickRunsByLen.set(runLen, arr);
     }
-    scan += 1;
+    arr.push(scan);
+    scan = text.indexOf('`', scan + runLen);
   }
 
-  const tickPtrByLen = new Map();
+  function matchCodeSpanAt(i) {
+    let tickLen = 1;
+    while (i + tickLen < end && text[i + tickLen] === '`') {
+      tickLen += 1;
+    }
+    if (escMask !== null && escMask[i - start] === 1) {
+      // CommonMark：在 code span 之外，奇數個反斜線後的反引號為字面字元，不可開啟 code span。
+      return { tickLen, closeStart: -1 };
+    }
+    const runs = tickRunsByLen.get(tickLen);
+    if (!runs) {
+      return { tickLen, closeStart: -1 };
+    }
+    let ptr = tickPtrByLen.get(tickLen) ?? 0;
+    while (ptr < runs.length && runs[ptr] <= i) {
+      ptr += 1;
+    }
+    if (ptr < runs.length) {
+      const closeStart = runs[ptr];
+      tickPtrByLen.set(tickLen, ptr + 1);
+      return { tickLen, closeStart };
+    }
+    tickPtrByLen.set(tickLen, runs.length);
+    return { tickLen, closeStart: -1 };
+  }
+
+  return { matchCodeSpanAt };
+}
+
+// 在單一段落內以 O(pLen) 預先索引所有反引號區段與 `-->` 位置，徹底消除未閉合 `<!--` 或遞增反引號造成的 O(n^2) / O(n^1.5) 重複掃描。
+function maskParagraphInlineLinear(text, pStart, pEnd, maskCodeSpans) {
+  const firstComment = text.indexOf('<!--', pStart);
+  const hasComment = firstComment !== -1 && firstComment < pEnd;
+  const firstTick = maskCodeSpans ? text.indexOf('`', pStart) : -1;
+  const hasTick = firstTick !== -1 && firstTick < pEnd;
+  if (!hasComment && !hasTick) {
+    return text.slice(pStart, pEnd);
+  }
+
+  const backtickMatcher = hasTick ? createBacktickMatcher(text, pStart, pEnd) : null;
+  const commentClosers = [];
+  if (hasComment) {
+    let cPos = text.indexOf('-->', firstComment + 2);
+    while (cPos !== -1 && cPos + 2 < pEnd) {
+      commentClosers.push(cPos);
+      cPos = text.indexOf('-->', cPos + 3);
+    }
+  }
+
   let closerIdx = 0;
   const chunks = [];
   let plainStart = pStart;
@@ -1169,21 +1210,9 @@ function maskParagraphInlineLinear(text, pStart, pEnd, maskCodeSpans) {
   while (i < pEnd) {
     const ch = text[i];
 
-    if (maskCodeSpans && ch === '`') {
-      const tickLen = tickLenAt.get(i) ?? 1;
-      if (escMask[i - pStart] === 1) {
-        // CommonMark：在 code span 之外，奇數個反斜線後的反引號為字面字元，不可開啟 code span。
-        i += tickLen;
-        continue;
-      }
-      const runs = tickRunsByLen.get(tickLen);
-      let ptr = tickPtrByLen.get(tickLen) ?? 0;
-      while (ptr < runs.length && runs[ptr] <= i) {
-        ptr += 1;
-      }
-      if (ptr < runs.length) {
-        const closeStart = runs[ptr];
-        tickPtrByLen.set(tickLen, ptr + 1);
+    if (backtickMatcher !== null && ch === '`') {
+      const { tickLen, closeStart } = backtickMatcher.matchCodeSpanAt(i);
+      if (closeStart !== -1) {
         if (i > plainStart) chunks.push(text.slice(plainStart, i));
         const spanEnd = closeStart + tickLen;
         chunks.push(blankPreservingNewlines(text, i, spanEnd));
@@ -1191,13 +1220,13 @@ function maskParagraphInlineLinear(text, pStart, pEnd, maskCodeSpans) {
         plainStart = i;
         continue;
       }
-      tickPtrByLen.set(tickLen, runs.length);
       i += tickLen;
       continue;
     }
 
-    if (ch === '<' && i + 3 < pEnd && text[i + 1] === '!' && text[i + 2] === '-' && text[i + 3] === '-') {
-      while (closerIdx < commentClosers.length && commentClosers[closerIdx] < i + 4) {
+    if (hasComment && ch === '<' && i + 3 < pEnd && text[i + 1] === '!' && text[i + 2] === '-' && text[i + 3] === '-') {
+      // CommonMark 0.31.2 §6.6 允許空自閉合註解 `<!-->`（`-->` 始於 i + 2）與 `<!--->`（始於 i + 3），用 + 4 會漏掉閉合而吞沒後續全文。
+      while (closerIdx < commentClosers.length && commentClosers[closerIdx] < i + 2) {
         closerIdx += 1;
       }
       if (closerIdx < commentClosers.length) {
@@ -1322,10 +1351,10 @@ function maskMarkdownInternal(markdown, { maskCodeBlocks = true, maskInlineCode 
     const candidateSpaces = countLeadingSpaces(candidateText);
     const maxAllowedSpaces = info.listMarkerLen > 0 ? 3 : maxBlockIndent;
 
-    // CommonMark Type 2 HTML 註解區塊優先於圍欄判斷，避免 HTML 註解內的 ``` 開出幽靈圍欄。
+    // CommonMark Type 2 HTML 註解區塊優先於圍欄判斷，避免 HTML 註解內的 ``` 開出幽靈圍欄；起點 + 2 以支援 `<!-->` 與 `<!--->` 同行自閉合註解（CommonMark 0.31.2 §4.6）。
     if (candidateSpaces <= maxAllowedSpaces && candidateText.slice(candidateSpaces).startsWith('<!--')) {
       const commentStart = candidateOffset + candidateSpaces;
-      const closeIdx = line.indexOf('-->', commentStart + 4);
+      const closeIdx = line.indexOf('-->', commentStart + 2);
       if (closeIdx !== -1) {
         const maskEnd = closeIdx + 3;
         blockMaskedLines.push(
@@ -1402,12 +1431,16 @@ export function maskInactiveMarkdown(markdown) {
   return maskMarkdownInternal(markdown, { maskCodeBlocks: true, maskInlineCode: true });
 }
 
-function computeEscapedMask(text) {
-  const mask = new Uint8Array(text.length);
+function computeEscapedMaskRange(text, start, end) {
+  const firstSlash = text.indexOf('\\', start);
+  if (firstSlash === -1 || firstSlash >= end) {
+    return null;
+  }
+  const mask = new Uint8Array(end - start);
   let escaped = false;
-  for (let i = 0; i < text.length; i += 1) {
+  for (let i = firstSlash; i < end; i += 1) {
     if (escaped) {
-      mask[i] = 1;
+      mask[i - start] = 1;
       escaped = false;
       continue;
     }
@@ -1416,6 +1449,10 @@ function computeEscapedMask(text) {
     }
   }
   return mask;
+}
+
+function computeEscapedMask(text) {
+  return computeEscapedMaskRange(text, 0, text.length) ?? new Uint8Array(text.length);
 }
 
 function unescapeCommonMarkPunctuation(value) {
@@ -1432,7 +1469,7 @@ const NAMED_HTML_CHAR_REFS = {
 };
 
 function decodeHtmlCharRefs(value) {
-  // 在切分 `#` / `?` 之前先解碼 CommonMark 字元參考（含 `&#NN;`、`&#xNN;` 與常見具名實體），避免 `&#NN;` 內的 `#` 誤切成片段定位。
+  // 解碼 CommonMark 字元參考（含 `&#NN;`、`&#xNN;` 與常見具名實體）；呼叫端須先以 stripRawQueryAndFragment 剝離未編碼的 `?` / `#`，避免 `foo&#35;bar.md` 解碼後被誤切成片段。
   return value.replace(/&(#[xX][0-9a-fA-F]{1,6}|#\d{1,7}|amp|lt|gt|quot|apos|nbsp);/g, (full, body) => {
     if (body.startsWith('#x') || body.startsWith('#X')) {
       const cp = parseInt(body.slice(2), 16);
@@ -1519,6 +1556,7 @@ function offsetToLineNumber(lineStarts, offset) {
 }
 
 function extractInlineMarkdownLinks(paragraph, paragraphStartOffset, lineStarts, results) {
+  if (!paragraph.includes('[')) return;
   const { closeForOpen, escapedMask } = buildBracketMatchMap(paragraph);
   const ranges = [[0, paragraph.length]];
 
@@ -1714,7 +1752,45 @@ export function extractMarkdownLinks(markdown) {
   return results;
 }
 
-function checkRelativeLinksForFile({ rawRoot, rootReal, mdFile, findings, locale }) {
+// 先在未解碼字元參考前剝離真實的 URL `?query` 與 `#fragment`（跳過 `&#NN;` / `&#xHH;` 數值字元參考與 `\#` / `\?` 跳脫），避免 `foo&#35;bar.md` 解碼後被 `.split('#')` 誤截斷成 `foo`。
+function stripRawQueryAndFragment(rawTarget) {
+  const escMask = computeEscapedMaskRange(rawTarget, 0, rawTarget.length);
+  for (let i = 0; i < rawTarget.length; i += 1) {
+    if (escMask !== null && escMask[i] === 1) continue;
+    const ch = rawTarget[i];
+    if (ch === '?') {
+      return rawTarget.slice(0, i);
+    }
+    if (ch === '#') {
+      if (
+        i > 0
+        && rawTarget[i - 1] === '&'
+        && (escMask === null || escMask[i - 1] === 0)
+        && /^#(?:[xX][0-9a-fA-F]{1,6}|\d{1,7});/.test(rawTarget.slice(i))
+      ) {
+        continue;
+      }
+      return rawTarget.slice(0, i);
+    }
+  }
+  return rawTarget;
+}
+
+function getDirectoryEntrySet(dirAbs, dirEntriesCache) {
+  let cached = dirEntriesCache.get(dirAbs);
+  if (cached !== undefined) {
+    return cached;
+  }
+  try {
+    cached = new Set(readdirSync(dirAbs));
+  } catch {
+    cached = null;
+  }
+  dirEntriesCache.set(dirAbs, cached);
+  return cached;
+}
+
+function checkRelativeLinksForFile({ rawRoot, rootReal, mdFile, dirEntriesCache = new Map(), findings, locale }) {
   const text = readRegularUtf8(mdFile.absPath);
   const extracted = extractMarkdownLinks(text);
   let checkedCount = 0;
@@ -1732,11 +1808,17 @@ function checkRelativeLinksForFile({ rawRoot, rootReal, mdFile, findings, locale
       continue;
     }
 
-    if (rawTarget.startsWith('#') || /^\/\/[^/\s]/.test(rawTarget)) {
+    if (rawTarget.startsWith('#')) {
       continue;
     }
 
-    if (/^file:/i.test(rawTarget)) {
+    // 先以字元參考與標點反斜線還原後的值檢測協定（例如 `&#x68;ttps://...` 或 `&#x66;ile:///...`），避免把外部連結誤當成相對檔案路徑。
+    const schemeProbe = unescapeCommonMarkPunctuation(decodeHtmlCharRefs(rawTarget)).trim();
+    if (/^\/\/[^/\s]/.test(schemeProbe)) {
+      continue;
+    }
+
+    if (/^file:/i.test(schemeProbe)) {
       checkedCount += 1;
       pushFinding(findings, {
         code: 'BROKEN_RELATIVE_LINK',
@@ -1748,7 +1830,7 @@ function checkRelativeLinksForFile({ rawRoot, rootReal, mdFile, findings, locale
       continue;
     }
 
-    if (URI_SCHEME_RE.test(rawTarget)) {
+    if (URI_SCHEME_RE.test(schemeProbe)) {
       continue;
     }
 
@@ -1764,14 +1846,18 @@ function checkRelativeLinksForFile({ rawRoot, rootReal, mdFile, findings, locale
       continue;
     }
 
-    const htmlDecodedTarget = decodeHtmlCharRefs(rawTarget);
-    const withoutAnchor = htmlDecodedTarget.split('#')[0].split('?')[0].trim();
-    if (withoutAnchor === '') {
+    const withoutAnchorRaw = stripRawQueryAndFragment(rawTarget).trim();
+    if (withoutAnchorRaw === '') {
+      continue;
+    }
+
+    const htmlDecodedTarget = decodeHtmlCharRefs(withoutAnchorRaw).trim();
+    if (htmlDecodedTarget === '') {
       continue;
     }
 
     // 先還原 CommonMark 標點反斜線跳脫（如 `foo\(1\).md` -> `foo(1).md`），再進行 URI 解碼與路徑正規化。
-    const unescapedTarget = unescapeCommonMarkPunctuation(withoutAnchor);
+    const unescapedTarget = unescapeCommonMarkPunctuation(htmlDecodedTarget);
 
     let decodedPath;
     try {
@@ -1821,13 +1907,26 @@ function checkRelativeLinksForFile({ rawRoot, rootReal, mdFile, findings, locale
       continue;
     }
 
-    // 逐層檢查路徑片段，避免中間目錄為 symlink 時把讀取導向 `--root` 之外。
+    // 逐層檢查實際目錄項目大小寫與 symlink：在 macOS APFS / Windows NTFS 不分大小寫檔案系統上，lstatSync('docs/SECURITY.MD') 會靜默成功，但推送至 Linux CI 或 GitHub 會變成 404，因此必須以 readdirSync 快取精確比對每段名稱。
     const relFromRoot = relative(rawRoot, candidateAbs);
     const segments = relFromRoot === '' ? [] : relFromRoot.split(sep);
     let cursorAbs = rawRoot;
     let failed = false;
 
     for (const seg of segments) {
+      const parentEntries = getDirectoryEntrySet(cursorAbs, dirEntriesCache);
+      if (parentEntries === null || !parentEntries.has(seg)) {
+        pushFinding(findings, {
+          code: 'BROKEN_RELATIVE_LINK',
+          messageKey: 'missingLinkTarget',
+          path: mdFile.relPath,
+          line: item.line,
+          params: { target: rawTarget },
+        }, locale);
+        failed = true;
+        break;
+      }
+
       cursorAbs = join(cursorAbs, seg);
       let st;
       try {
@@ -2031,7 +2130,8 @@ function parseAuthoritativeBenchmark(benchFile, testFile, findings, locale) {
     return null;
   }
 
-  if (latestWave.passed !== latestWave.total) {
+  // 零題基準（例如 0/0）不構成有效通過證據，必須連同 passed !== total 一併 fail-closed。
+  if (latestWave.total <= 0 || latestWave.passed !== latestWave.total) {
     pushFinding(findings, {
       code: 'BENCHMARK_COUNT_DRIFT',
       messageKey: 'incompleteLatestWave',
@@ -2096,7 +2196,6 @@ function checkReadmeBenchmarkClaims({ readmeFile, docLocale, authoritativeTotal,
   const rawText = readRegularUtf8(readmeFile.absPath);
   const maskedText = maskInactiveMarkdown(rawText);
   const maskedLines = maskedText.split('\n');
-  const rawLines = rawText.split('\n');
 
   const badgeRe = /img\.shields\.io\/badge\/adversarial(?:%20|[+_ -])benchmark-(\d[\d,]{0,15})(?:%2F|\/)(\d[\d,]{0,15})/ig;
   const headingRe = docLocale === 'zh'
@@ -2584,7 +2683,7 @@ function tokenizeShellArgs(text) {
   return tokens;
 }
 
-function extractCommandContexts(rawText, isMarkdown) {
+export function extractCommandContexts(rawText, isMarkdown, precomputedNoComments = null) {
   if (!isMarkdown) {
     // YAML 檔案僅檢查 run: 指令行或多行 run: | 區塊，並支援尾端反斜線續行。
     const rawLines = rawText.split('\n');
@@ -2628,8 +2727,8 @@ function extractCommandContexts(rawText, isMarkdown) {
     return logical;
   }
 
-  // Markdown 僅從圍欄／縮排程式碼區塊與行內反引號抽取命令，避免將一般散文（如 "The reviewlatch tool ..."）誤判為 CLI 呼叫。
-  const noComments = maskMarkdownInternal(rawText, { maskCodeBlocks: false, maskInlineCode: false });
+  // Markdown 僅從圍欄／縮排程式碼區塊與行內反引號抽取命令，並複用 createBacktickMatcher 確保大量遞增未閉合反引號維持嚴格 O(n)。
+  const noComments = precomputedNoComments ?? maskMarkdownInternal(rawText, { maskCodeBlocks: false, maskInlineCode: false });
   const noCodeBlocks = maskMarkdownInternal(rawText, { maskCodeBlocks: true, maskInlineCode: false });
   const commentLines = noComments.split('\n');
   const nonBlockLines = noCodeBlocks.split('\n');
@@ -2641,36 +2740,17 @@ function extractCommandContexts(rawText, isMarkdown) {
       continue;
     }
     const line = commentLines[idx];
-    const escMask = computeEscapedMask(line);
-    let pos = 0;
-    while (pos < line.length) {
-      if (line[pos] === '`' && escMask[pos] === 0) {
-        let len = 1;
-        while (pos + len < line.length && line[pos + len] === '`') len += 1;
-        let search = pos + len;
-        let closeIdx = -1;
-        while (search < line.length) {
-          if (line[search] === '`') {
-            let cLen = 1;
-            while (search + cLen < line.length && line[search + cLen] === '`') cLen += 1;
-            if (cLen === len) {
-              closeIdx = search;
-              break;
-            }
-            search += cLen;
-            continue;
-          }
-          search += 1;
-        }
-        if (closeIdx !== -1) {
-          snippets.push({ line: idx + 1, text: line.slice(pos + len, closeIdx), joinable: false });
-          pos = closeIdx + len;
-          continue;
-        }
-        pos += len;
+    if (!line.includes('`')) continue;
+    const { matchCodeSpanAt } = createBacktickMatcher(line, 0, line.length);
+    let pos = line.indexOf('`', 0);
+    while (pos !== -1 && pos < line.length) {
+      const { tickLen, closeStart } = matchCodeSpanAt(pos);
+      if (closeStart !== -1) {
+        snippets.push({ line: idx + 1, text: line.slice(pos + tickLen, closeStart), joinable: false });
+        pos = line.indexOf('`', closeStart + tickLen);
         continue;
       }
-      pos += 1;
+      pos = line.indexOf('`', pos + tickLen);
     }
   }
 
@@ -2759,14 +2839,15 @@ function checkCommandAndActionReferences({ rawRoot, files, byRelPath, findings, 
     const rawText = readRegularUtf8(fileObj.absPath);
     const rawLines = rawText.split('\n');
 
+    let noCommentsText = null;
     if (actionInputs && !isMarkdown) {
       commandRefsChecked += checkActionYamlWithBlocks(rawLines, fileObj.relPath, actionInputs, findings, locale);
     } else if (actionInputs && isMarkdown) {
-      const noCommentsLines = maskMarkdownInternal(rawText, { maskCodeBlocks: false, maskInlineCode: false }).split('\n');
-      commandRefsChecked += checkActionYamlWithBlocks(noCommentsLines, fileObj.relPath, actionInputs, findings, locale);
+      noCommentsText = maskMarkdownInternal(rawText, { maskCodeBlocks: false, maskInlineCode: false });
+      commandRefsChecked += checkActionYamlWithBlocks(noCommentsText.split('\n'), fileObj.relPath, actionInputs, findings, locale);
     }
 
-    const logicalLines = extractCommandContexts(rawText, isMarkdown);
+    const logicalLines = extractCommandContexts(rawText, isMarkdown, noCommentsText);
 
     for (const entry of logicalLines) {
       // integrations/ 內的文件示範「導入端專案」自訂的 package.json wrapper scripts（如 pr:status），因此 root package.json 僅比對本倉庫自身的文件與 workflow。
@@ -2874,9 +2955,17 @@ export function runGardenCheck(rootDir = DEFAULT_ROOT, locale = 'en') {
   const headerFilesChecked = checkNavigationHeaders(files, findings, safeLocale);
 
   const markdownFiles = files.filter((f) => extname(f.relPath).toLowerCase() === '.md');
+  const dirEntriesCache = new Map();
   let linksChecked = 0;
   for (const mdFile of markdownFiles) {
-    linksChecked += checkRelativeLinksForFile({ rawRoot, rootReal, mdFile, findings, locale: safeLocale });
+    linksChecked += checkRelativeLinksForFile({
+      rawRoot,
+      rootReal,
+      mdFile,
+      dirEntriesCache,
+      findings,
+      locale: safeLocale,
+    });
   }
 
   const benchFile = byRelPath.get('docs/adversarial-benchmark.md') ?? null;

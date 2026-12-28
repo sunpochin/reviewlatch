@@ -27,9 +27,10 @@ jobs:
             const reportPath = process.env.REPORT_FILE;
             const exitCode = Number(process.env.CHECK_EXIT || "0");
             const summaryPath = process.env.GITHUB_STEP_SUMMARY;
-            // 跳脫 HTML 實體、反引號、表格直線與 Markdown 行內標記字元（_ * ~ [ ]），防止 <code> 內的底線（如 __missing__.md）被渲染為粗體或連結。
+            // 先跳脫 `&` 與 `\` 再將表格直線轉為 `&#124;`，避免 `a\|b` 在 GFM 表格中因 `\\|` 斷欄或因 `\&` 抑制字元實體，同時防止 `<code>` 內的底線被解析為斜體／粗體。
             const esc = (v) => String(v ?? "")
               .replace(/&/g, "&amp;")
+              .replace(/\\/g, "&#92;")
               .replace(/`/g, "&#96;")
               .replace(/_/g, "&#95;")
               .replace(/\*/g, "&#42;")
@@ -38,22 +39,38 @@ jobs:
               .replace(/\]/g, "&#93;")
               .replace(/</g, "&lt;")
               .replace(/>/g, "&gt;")
-              .replace(/\|/g, "\\|")
+              .replace(/\|/g, "&#124;")
               .replace(/[\r\n]+/g, " ");
 
+            // 以 try/catch 防護非預期崩潰、OOM 或截斷輸出，確保無法解析 JSON 時仍能寫出 Execution Error 摘要並保留原始結束碼。
+            let report = null;
+            if (exitCode === 0 || exitCode === 1) {
+              try {
+                if (reportPath && fs.existsSync(reportPath)) {
+                  const parsed = JSON.parse(fs.readFileSync(reportPath, "utf8"));
+                  if (parsed && typeof parsed === "object" && parsed.checked && Array.isArray(parsed.findings)) {
+                    report = parsed;
+                  }
+                }
+              } catch {
+                report = null;
+              }
+            }
+
             let md = [];
-            if (!fs.existsSync(reportPath) || exitCode === 2) {
+            if (!report) {
               md.push("## Documentation Gardening — Execution Error");
               md.push("");
               md.push(`\`garden-check.mjs\` exited with code \`${exitCode}\`. Check step logs for details.`);
             } else {
-              const report = JSON.parse(fs.readFileSync(reportPath, "utf8"));
               const c = report.checked;
               const statusBadge = report.ok ? "CLEAN (0 findings)" : `DRIFT DETECTED (${report.findings.length} finding(s))`;
               md.push(`## Documentation Gardening — ${statusBadge}`);
               md.push("");
               md.push(`- **Files scanned**: \`${c.filesScanned}\` (\`${c.markdownFiles}\` Markdown docs, \`${c.headerFilesChecked}\` navigation headers, \`${c.linksChecked}\` relative links)`);
-              if (c.authoritativeBenchmarkTotal !== null) {
+              // 僅在無 incompleteLatestWave 漂移且基準總數 > 0 時顯示 N/N 通過比率，避免在 380/382 失敗表格上方誤導顯示 382/382。
+              const hasIncompleteWave = report.findings.some((f) => f && f.messageKey === "incompleteLatestWave");
+              if (typeof c.authoritativeBenchmarkTotal === "number" && c.authoritativeBenchmarkTotal > 0 && !hasIncompleteWave) {
                 md.push(`- **Authoritative adversarial benchmark**: \`${c.authoritativeBenchmarkTotal}/${c.authoritativeBenchmarkTotal}\``);
               }
               if (!report.ok) {

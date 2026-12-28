@@ -7,7 +7,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, w
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { expect, test } from 'bun:test';
-import { detectLocale, main, runGardenCheck, SUPPORTED_LOCALES } from '../../scripts/garden-check.mjs';
+import { detectLocale, extractCommandContexts, main, runGardenCheck, SUPPORTED_LOCALES } from '../../scripts/garden-check.mjs';
 
 const REPO_ROOT = resolve(import.meta.dir, '../..');
 const GARDEN_SCRIPT = resolve(REPO_ROOT, 'scripts/garden-check.mjs');
@@ -627,7 +627,7 @@ test('gardening.yml shell summary renderer formats clean, drifted, and backtick/
     const driftMd = readFileSync(driftSummary, 'utf8');
     expect(driftMd).toContain('DRIFT DETECTED');
     expect(driftMd).toContain('MISSING_NAVIGATION_HEADER');
-    expect(driftMd).toContain('src/bad&#96;pipe\\|name&#96;.ts:1');
+    expect(driftMd).toContain('src/bad&#96;pipe&#124;name&#96;.ts:1');
   } finally {
     rmSync(dir, { recursive: true, force: true });
     rmSync(runnerTemp, { recursive: true, force: true });
@@ -1125,6 +1125,225 @@ test('gardening workflow summary formats literal filenames with underscores and 
     expect(rendered.status).toBe(0);
     expect(rendered.stdout).toContain('| `BROKEN_RELATIVE_LINK` | <code>docs/&#95;&#95;missing&#95;&#95;.md:12</code> |');
     expect(rendered.stdout).not.toContain('__missing__');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('enforces cross-OS exact-case relative links (e.g. docs/SECURITY.MD vs docs/security.md) and entity-aware fragment/scheme splitting', () => {
+  const dir = createCleanSyntheticRepo();
+  try {
+    writeFixture(
+      dir,
+      'docs/foo#bar.md',
+      '<!-- 檔案用途：含井號檔名目標；所在層：測試文件；主要關聯：README.md。 -->\n# Hash File\n',
+    );
+    writeFixture(
+      dir,
+      'README.md',
+      [
+        '<!-- 檔案用途：驗證跨系統大小寫敏感連結與字元參考片段切分；所在層：測試；主要關聯：docs/security.md。 -->',
+        '# Exact Case & Entity Links',
+        '',
+        '- Wrong file case: [wrong-file](docs/SECURITY.MD)',
+        '- Wrong dir case: [wrong-dir](DOCS/security.md)',
+        '- Entity hash filename: [hash-ok](docs/foo&#35;bar.md) and [hash-frag](docs/foo&#35;bar.md#section)',
+        '- Missing entity hash filename: [hash-missing](docs/missing&#35;bar.md)',
+        '- Entity external scheme skipped: [https-entity](&#x68;ttps://example.com/docs)',
+        '- Entity file scheme blocked: [file-entity](&#x66;ile:///etc/passwd)',
+        '',
+        '![Adversarial](https://img.shields.io/badge/adversarial%20benchmark-374%2F374%20pass%20(0%25%20FP)-10b981?style=flat-square)',
+        '## Hardened Against 374 Adversarial & Control Cases',
+        '374/374 passing adversarial cases.',
+      ].join('\n'),
+    );
+
+    const report = runGardenCheck(dir);
+    expect(report.ok).toBe(false);
+    const broken = report.findings.filter(
+      (f: { code: string; path: string }) => f.code === 'BROKEN_RELATIVE_LINK' && f.path === 'README.md',
+    );
+
+    // 即使在 macOS APFS / Windows NTFS 不分大小寫檔案系統，錯誤大小寫仍須被攔截。
+    expect(broken.some((f: { message: string }) => f.message.includes('docs/SECURITY.MD'))).toBe(true);
+    expect(broken.some((f: { message: string }) => f.message.includes('DOCS/security.md'))).toBe(true);
+    // `foo&#35;bar.md` 應還原為 `foo#bar.md` 而非被 `.split('#')` 截斷成 `foo`；`&#x68;ttps://...` 應識別為外部 URI 跳過。
+    expect(broken.some((f: { message: string }) => f.message.includes('foo&#35;bar.md'))).toBe(false);
+    expect(broken.some((f: { message: string }) => f.message.includes('missing&#35;bar.md'))).toBe(true);
+    expect(broken.some((f: { message: string }) => f.message.includes('&#x68;ttps://'))).toBe(false);
+    expect(broken.some((f: { messageKey?: string }) => f.messageKey === 'fileUriLink')).toBe(true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('handles CommonMark 0.31.2 empty self-closing HTML comments <!--> and <!---> at both block and inline positions and rejects 0/0 waves', () => {
+  const dir = createCleanSyntheticRepo();
+  try {
+    writeFixture(
+      dir,
+      'docs/self-closing-comments.md',
+      [
+        '<!-- 檔案用途：驗證 CommonMark 空自閉合 HTML 註解不吞沒後續內文；所在層：測試文件；主要關聯：README.md。 -->',
+        '# Self-Closing HTML Comments',
+        '',
+        '<!-->',
+        '[after-block-short](missing-after-block-short.md)',
+        '',
+        '<!--->',
+        '[after-block-triple](missing-after-block-triple.md)',
+        '',
+        'Inline short <!--> [after-inline-short](missing-after-inline-short.md) and triple <!---> [after-inline-triple](missing-after-inline-triple.md).',
+      ].join('\n'),
+    );
+    writeFixture(
+      dir,
+      'docs/adversarial-benchmark.md',
+      [
+        '<!-- 檔案用途：驗證 0/0 基準波次失敗關閉；所在層：測試；主要關聯：README.md。 -->',
+        '- Wave 1 — Result: **0/0** benchmark cases pass.',
+      ].join('\n'),
+    );
+
+    const report = runGardenCheck(dir);
+    expect(report.ok).toBe(false);
+    const broken = report.findings
+      .filter((f: { code: string; path: string }) => f.code === 'BROKEN_RELATIVE_LINK' && f.path === 'docs/self-closing-comments.md')
+      .map((f: { message: string }) => f.message);
+
+    expect(broken.some((m: string) => m.includes('missing-after-block-short.md'))).toBe(true);
+    expect(broken.some((m: string) => m.includes('missing-after-block-triple.md'))).toBe(true);
+    expect(broken.some((m: string) => m.includes('missing-after-inline-short.md'))).toBe(true);
+    expect(broken.some((m: string) => m.includes('missing-after-inline-triple.md'))).toBe(true);
+    expect(
+      report.findings.some(
+        (f: { code: string; messageKey?: string; path: string }) =>
+          f.code === 'BENCHMARK_COUNT_DRIFT'
+          && f.messageKey === 'incompleteLatestWave'
+          && f.path === 'docs/adversarial-benchmark.md',
+      ),
+    ).toBe(true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('runs extractCommandContexts and full runGardenCheck in < 150 ms on 1,500 ascending unmatched backtick runs with CLI/script checks active', () => {
+  const dir = createCleanSyntheticRepo();
+  try {
+    writeFixture(
+      dir,
+      'package.json',
+      JSON.stringify({ name: 'synthetic-perf', private: true, scripts: { test: 'bun test' } }),
+    );
+    writeFixture(
+      dir,
+      'src/cli.ts',
+      [
+        '/* 檔案用途：合成 CLI 入口；所在層：CLI；主要關聯：package.json。 */',
+        'const VALUE_FLAGS = new Set(["--repo"]);',
+        'export function parse(argv: string[]) {',
+        '  const result = { command: argv[0] ?? "" };',
+        '  if (!["status", "check"].includes(result.command)) throw new Error("cmd");',
+        '  return result;',
+        '}',
+      ].join('\n'),
+    );
+    writeFixture(
+      dir,
+      'action.yml',
+      '# 檔案用途：合成 Action；所在層：根目錄；主要關聯：package.json。\ninputs:\n  repository:\n    required: true\n',
+    );
+
+    const ascending1500 = Array.from({ length: 1500 }, (_, idx) => '`'.repeat(idx + 1)).join(' ');
+    const mdDoc = [
+      '<!-- 檔案用途：驗證 1,500 組遞增未閉合反引號在指令抽取與全庫檢查皆維持嚴格線性時間；所在層：效能測試；主要關聯：scripts/garden-check.mjs。 -->',
+      '# Backtick Linear Scaling',
+      '',
+      `\`bun run test\` ${ascending1500}`,
+    ].join('\n');
+    writeFixture(dir, 'docs/ascending-1500.md', mdDoc);
+
+    // 先做一次微型預熱以排除首次函式編譯開銷，接著量測 1,500 組真實未閉合遞增反引號的純演算法耗時。
+    extractCommandContexts('`bun run test`', true);
+
+    const tExtract0 = performance.now();
+    const extracted = extractCommandContexts(mdDoc, true);
+    const extractMs = performance.now() - tExtract0;
+    expect(extracted).toEqual([{ line: 4, text: 'bun run test' }]);
+    expect(extractMs).toBeLessThan(150);
+
+    const tFull0 = performance.now();
+    const report = runGardenCheck(dir);
+    const fullMs = performance.now() - tFull0;
+
+    expect(report.ok).toBe(true);
+    expect(report.checked.commandRefsChecked).toBeGreaterThanOrEqual(1);
+    expect(fullMs).toBeLessThan(150);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('gardening.yml summary escapes backslash-pipes cleanly, guards truncated/non-JSON crashes, and suppresses false N/N banner on incompleteLatestWave', () => {
+  const wfText = readFileSync(join(REPO_ROOT, '.github/workflows/gardening.yml'), 'utf8');
+  const scriptMatch = /node -e '([\s\S]*?)'\n\n\s*exit "\$CHECK_EXIT"/.exec(wfText);
+  expect(scriptMatch).not.toBeNull();
+  const dir = mkdtempSync(join(tmpdir(), 'rl-wf-guard-'));
+  try {
+    // 1. 截斷或非 JSON 崩潰輸出（例如 OOM exit 137 或空檔案）必須落入 Execution Error 而非拋出 SyntaxError。
+    const corruptReport = join(dir, 'corrupt.json');
+    writeFileSync(corruptReport, '{"ok":false', 'utf8');
+    const crashRun = spawnSync('node', ['-e', scriptMatch![1]], {
+      env: { ...process.env, REPORT_FILE: corruptReport, CHECK_EXIT: '137', GITHUB_STEP_SUMMARY: '' },
+      encoding: 'utf8',
+    });
+    expect(crashRun.status).toBe(0);
+    expect(crashRun.stdout).toContain('## Documentation Gardening — Execution Error');
+    expect(crashRun.stdout).toContain('exited with code `137`');
+
+    const truncatedExit1 = spawnSync('node', ['-e', scriptMatch![1]], {
+      env: { ...process.env, REPORT_FILE: corruptReport, CHECK_EXIT: '1', GITHUB_STEP_SUMMARY: '' },
+      encoding: 'utf8',
+    });
+    expect(truncatedExit1.status).toBe(0);
+    expect(truncatedExit1.stdout).toContain('## Documentation Gardening — Execution Error');
+
+    // 2. 含有 `a\|b` 與 incompleteLatestWave (380/382) 時：不得印出誤導性的 `382/382`，且 `a\|b` 必須轉為 `a&#92;&#124;b` 不斷欄。
+    const waveReport = join(dir, 'wave-drift.json');
+    writeFileSync(
+      waveReport,
+      JSON.stringify({
+        ok: false,
+        checked: {
+          filesScanned: 10,
+          markdownFiles: 4,
+          headerFilesChecked: 8,
+          linksChecked: 12,
+          authoritativeBenchmarkTotal: 382,
+        },
+        findings: [
+          {
+            code: 'BENCHMARK_COUNT_DRIFT',
+            messageKey: 'incompleteLatestWave',
+            path: 'docs/a\\|b.md',
+            line: 9,
+            message: 'Latest wave 380/382 on a\\|b',
+            remediation: 'Fix a\\|b',
+          },
+        ],
+      }),
+      'utf8',
+    );
+    const waveRun = spawnSync('node', ['-e', scriptMatch![1]], {
+      env: { ...process.env, REPORT_FILE: waveReport, CHECK_EXIT: '1', GITHUB_STEP_SUMMARY: '' },
+      encoding: 'utf8',
+    });
+    expect(waveRun.status).toBe(0);
+    expect(waveRun.stdout).toContain('DRIFT DETECTED (1 finding(s))');
+    expect(waveRun.stdout).not.toContain('Authoritative adversarial benchmark**: `382/382`');
+    expect(waveRun.stdout).toContain('<code>docs/a&#92;&#124;b.md:9</code>');
+    expect(waveRun.stdout).toContain('Latest wave 380/382 on a&#92;&#124;b');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

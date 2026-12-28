@@ -262,3 +262,81 @@ test('gemini mode invalidates earlier clean review when trusted issue comment re
   });
   expect(() => collectSnapshot(missingTimeFake.run, 'example/project', 7, p)).toThrow('github');
 });
+test('deleted GitHub accounts (review.user: null and comment.user: null) fail closed without colliding or crashing', () => {
+  // 1. 實證審計發現的 review.user: null（已刪除帳號 COMMENTED）不得拋出 invalid: review.user 中斷整張 PR 掃描，
+  //    且 APPROVED 亦不可通過 baseline 或 policy 審查門檻。
+  const openBase = snapshot();
+  const runNullCommented: Runner = (args) => {
+    if (args[0]?.includes('/reviews?')) {
+      return [[
+        { id: 501, user: null, state: 'COMMENTED', commit_id: HEAD, body: 'note', submitted_at: '2026-01-01T00:00:00Z' },
+        { id: 502, user: { login: 'reviewer-example' }, state: 'APPROVED', commit_id: HEAD, body: '', submitted_at: '2026-01-01T00:01:00Z' },
+      ]];
+    }
+    return fakeGitHub(openBase).run(args);
+  };
+  const snapCommented = collectSnapshot(runNullCommented, 'example/project', 7, policy());
+  expect(snapCommented.reviews[0]?.login).toBe('deleted-user#501');
+  expect(evaluate(snapCommented, policy()).ready).toBe(true);
+  expect(auditHistory([{ ...snapCommented, state: 'MERGED' }]).pullRequests[0]?.findings).toEqual([]);
+
+  const runNullApproved: Runner = (args) => {
+    if (args[0]?.includes('/reviews?')) {
+      return [[{ id: 503, user: null, state: 'APPROVED', commit_id: HEAD, body: '', submitted_at: '2026-01-01T00:00:00Z' }]];
+    }
+    return fakeGitHub(openBase).run(args);
+  };
+  const snapApproved = collectSnapshot(runNullApproved, 'example/project', 7, policy());
+  expect(evaluate(snapApproved, policy()).reasons.map((r) => r.code)).toContain('reviewMissing');
+  expect(auditHistory([{ ...snapApproved, state: 'MERGED' }]).pullRequests[0]?.findings.map((f) => f.code)).toContain('unreviewedHead');
+
+  // 2. 兩筆不同已刪除帳號審查不可共用 'ghost' 鍵互相覆寫，且即使缺少 review.id 也須以索引區隔，保留 CHANGES_REQUESTED。
+  const runNullCollision: Runner = (args) => {
+    if (args[0]?.includes('/reviews?')) {
+      return [[
+        { user: null, state: 'CHANGES_REQUESTED', commit_id: HEAD, body: 'needs work', submitted_at: '2026-01-01T00:00:00Z' },
+        { user: null, state: 'APPROVED', commit_id: HEAD, body: '', submitted_at: '2026-01-01T00:01:00Z' },
+        { id: 504, user: { login: 'reviewer-example' }, state: 'APPROVED', commit_id: HEAD, body: '', submitted_at: '2026-01-01T00:02:00Z' },
+      ]];
+    }
+    return fakeGitHub(openBase).run(args);
+  };
+  const snapCollision = collectSnapshot(runNullCollision, 'example/project', 7, policy());
+  expect(snapCollision.reviews[0]?.login).toBe('deleted-user#idx-0');
+  expect(snapCollision.reviews[1]?.login).toBe('deleted-user#idx-1');
+  expect(evaluate(snapCollision, policy()).reasons.map((r) => r.code)).toContain('changesRequested');
+  expect(auditHistory([{ ...snapCollision, state: 'MERGED' }]).pullRequests[0]?.findings.map((f) => f.code)).toContain('changesRequested');
+
+  // 3. 非明確 null 的畸形 review.user（例如 undefined）仍必須 fail closed 拒絕。
+  const runUndefinedUser: Runner = (args) => {
+    if (args[0]?.includes('/reviews?')) {
+      return [[{ id: 505, state: 'COMMENTED', commit_id: HEAD, body: 'x', submitted_at: '2026-01-01T00:00:00Z' }]];
+    }
+    return fakeGitHub().run(args);
+  };
+  expect(() => collectSnapshot(runUndefinedUser, 'example/project', 7, policy())).toThrow('review.user');
+
+  // 4. codex 與 gemini 模式下，issue comment 的 comment.user: null 亦應安全跳過（而畸形非 null 仍拒絕）。
+  const botSnap = snapshot();
+  botSnap.reviews = [{ login: 'gemini-code-assist[bot]', state: 'COMMENTED', commit: HEAD, body: '## Code Review\n\nNo feedback.', at: '2026-01-02T00:00:00.000Z' }];
+  const geminiPolicy = parsePolicy({ ...policy(), review: { kind: 'gemini', logins: ['gemini-code-assist[bot]'], minimum: 1 } });
+  const geminiNullIssueComment = fakeGitHub(botSnap, {
+    issueComments: [{ user: null, body: 'deleted account comment', created_at: '2026-01-02T00:01:00.000Z' }],
+  });
+  expect(evaluate(collectSnapshot(geminiNullIssueComment.run, 'example/project', 7, geminiPolicy), geminiPolicy).ready).toBe(true);
+
+  const codexSnap = snapshot();
+  codexSnap.reviews = [];
+  const codexPolicy = parsePolicy({ ...policy(), review: { kind: 'codex', logins: ['reviewer-example'], minimum: 1 } });
+  const codexNullIssueComment = fakeGitHub(codexSnap, {
+    issueComments: [
+      { user: null, body: 'deleted account comment', created_at: '2026-01-02T00:01:00.000Z' },
+      { user: { login: 'reviewer-example' }, body: `**Reviewed commit:** \`${HEAD.slice(0, 10)}\``, created_at: '2026-01-02T00:02:00.000Z' },
+    ],
+  });
+  const runCodex = (args: string[]) => {
+    if (args[0]?.endsWith(`/commits/${HEAD.slice(0, 10)}`)) return { sha: HEAD };
+    return codexNullIssueComment.run(args);
+  };
+  expect(evaluate(collectSnapshot(runCodex, 'example/project', 7, codexPolicy), codexPolicy).ready).toBe(true);
+});

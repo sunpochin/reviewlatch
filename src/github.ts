@@ -3,7 +3,7 @@
 主要關聯：model.ts、gate.ts、delivery.ts；固定 github.com 並以 argv 呼叫，避免 shell 注入。
 */
 import { spawnSync } from 'node:child_process';
-import { array, boolean, InputError, integer, isPlainObject, nonBlankString, object, parseIsoInstant, parseSnapshot, repository, sha, UNKNOWN_COMMIT_SHA, type Snapshot } from './model.ts';
+import { array, ASCII_LOGIN_RE, boolean, InputError, integer, isPlainObject, nonBlankString, object, parseIsoInstant, parseSnapshot, repository, sha, UNKNOWN_COMMIT_SHA, type Snapshot } from './model.ts';
 import { completedCodexSummary, isBotFailureForKind, isCodexSummary, isInlineCountReviewKind, reviewedCommit, sameRevision } from './gate.ts';
 import { DEFAULT_HISTORY_LIMIT, MAX_HISTORY_LIMIT } from './history.ts';
 import { parsePolicy, type Policy } from './policy.ts';
@@ -313,6 +313,18 @@ function collectHistoricalCheckRuns(
   }));
 }
 
+function trustedBotIssueCommentLogin(user: unknown, trustedLogins: readonly string[]): string | null {
+  // 已刪除帳號在 GitHub REST 會回傳 user: null；不可能是受信任 bot，直接跳過以免中斷整張 PR 審查或歷史審計。
+  if (user === null) return null;
+  const login = object(user, 'comment.user').login;
+  if (
+    typeof login !== 'string'
+    || !ASCII_LOGIN_RE.test(login)
+    || !trustedLogins.includes(login.toLowerCase())
+  ) return null;
+  return login;
+}
+
 function collectSnapshotInternal(
   run: Runner,
   repo: string,
@@ -350,7 +362,7 @@ function collectSnapshotInternal(
         commentCounts.set(reviewId, (commentCounts.get(reviewId) ?? 0) + 1);
       } else {
         const commentUser = isPlainObject(c.user) ? c.user.login : undefined;
-        if (typeof commentUser !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9-]*(?:\[[bB][oO][tT]\])?$/.test(commentUser)) {
+        if (typeof commentUser !== 'string' || !ASCII_LOGIN_RE.test(commentUser)) {
           throw new OperationError('github');
         }
         if (policy.review.logins.includes(commentUser.toLowerCase())) {
@@ -359,8 +371,18 @@ function collectSnapshotInternal(
       }
     }
   }
-  const reviews = rawReviews.map((r) => {
-    const login = object(r.user, 'review.user').login;
+  const reviews = rawReviews.map((r, idx) => {
+    let login: unknown;
+    if (r.user === null) {
+      // GitHub REST 在帳號刪除後會回傳 user: null；每筆須以 review id（無 id 則退回索引）唯一標記，
+      // 不可共用 'ghost'，避免兩位不同已刪除帳號碰撞後互相清除 CHANGES_REQUESTED，並藉 '#' 排除於可信白名單外。
+      const reviewKey = typeof r.id === 'number' && Number.isSafeInteger(r.id) && r.id >= 1
+        ? String(r.id)
+        : `idx-${idx}`;
+      login = `deleted-user#${reviewKey}`;
+    } else {
+      login = object(r.user, 'review.user').login;
+    }
     const baseReview = {
       login,
       state: r.state,
@@ -385,13 +407,8 @@ function collectSnapshotInternal(
   if (policy !== null && policy.review.kind === 'codex') {
     const resolved = new Map<string, string>();
     for (const comment of restPages(run, `${endpoint}/issues/${number}/comments?per_page=100`)) {
-      const login = object(comment.user, 'comment.user').login;
-      if (
-        typeof login !== 'string'
-        || !/^[a-zA-Z0-9][a-zA-Z0-9-]*(?:\[[bB][oO][tT]\])?$/.test(login)
-        || !policy.review.logins.includes(login.toLowerCase())
-        || typeof comment.body !== 'string'
-      ) continue;
+      const login = trustedBotIssueCommentLogin(comment.user, policy.review.logins);
+      if (login === null || typeof comment.body !== 'string') continue;
       const updatedInstant = parseOptionalGitHubInstant(comment.updated_at);
       const createdInstant = parseOptionalGitHubInstant(comment.created_at);
       if (asOfInstant !== undefined) {
@@ -444,13 +461,8 @@ function collectSnapshotInternal(
   } else if (inlineBotMode) {
     // Gemini / CodeRabbit / Claude / Copilot 的配額耗盡、略過審查或失敗通知可能發在 PR issue comments；須採計成最新失效紀錄以覆寫先前乾淨審查（fail closed）。
     for (const comment of restPages(run, `${endpoint}/issues/${number}/comments?per_page=100`)) {
-      const login = object(comment.user, 'comment.user').login;
-      if (
-        typeof login !== 'string'
-        || !/^[a-zA-Z0-9][a-zA-Z0-9-]*(?:\[[bB][oO][tT]\])?$/.test(login)
-        || !policy.review.logins.includes(login.toLowerCase())
-        || typeof comment.body !== 'string'
-      ) continue;
+      const login = trustedBotIssueCommentLogin(comment.user, policy.review.logins);
+      if (login === null || typeof comment.body !== 'string') continue;
       const updatedInstant = parseOptionalGitHubInstant(comment.updated_at);
       const createdInstant = parseOptionalGitHubInstant(comment.created_at);
       if (asOfInstant !== undefined) {

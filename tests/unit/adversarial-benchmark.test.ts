@@ -456,11 +456,15 @@ describe('Cat 1: Pagination & Incomplete Evidence', () => {
   });
 
   test('[C1-30] REST reviews with null user fails closed instead of dropping reviewer', () => {
+    // 帳號刪除在 GitHub REST 回傳 user: null；須保留該審查並以唯一識別標記，讓 CHANGES_REQUESTED 仍確實阻擋合併而不被靜默丟棄。
     const fake = fakeGitHub();
     const run: Runner = (args) => args[0]!.includes('/reviews?')
       ? [[{ user: null, state: 'CHANGES_REQUESTED', commit_id: HEAD, body: 'fix', submitted_at: '2026-01-02T00:00:00Z' }]]
       : fake.run(args);
-    expect(() => collectSnapshot(run, 'example/project', 7, policy())).toThrow();
+    const snap = collectSnapshot(run, 'example/project', 7, policy());
+    const decision = evaluate(snap, policy());
+    expect(decision.ready).toBe(false);
+    expect(decision.reasons.map((r) => r.code)).toContain('changesRequested');
   });
 
   // --- Round 2 (Wave 3 adaptive chained exploits) ---

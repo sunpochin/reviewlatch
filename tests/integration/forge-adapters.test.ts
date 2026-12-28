@@ -1,7 +1,7 @@
 // 檔案用途：驗證 GHES、GitLab 與 Gitea 執行期配接器之防偷渡旗標、分頁完整性、fail-closed 規則與 head 鎖定合併；所在層：整合測試；主要關聯：src/adapters/ghes.ts、src/adapters/gitlab.ts、src/adapters/gitea.ts、src/evaluate。
 import { describe, expect, test } from 'bun:test';
 import { assertNoSmuggledHostFlag, buildGhEnv, GhesForgeAdapter, GhesForgeReader } from '../../src/adapters/ghes.ts';
-import { GiteaForgeAdapter, GiteaForgeReader } from '../../src/adapters/gitea.ts';
+import { ForgeContractError, GiteaForgeAdapter, GiteaForgeReader } from '../../src/adapters/gitea.ts';
 import { GitLabForgeAdapter, GitLabForgeReader } from '../../src/adapters/gitlab.ts';
 import { evaluate } from '../../src/gate.ts';
 import { InputError, object, parseStrictJson, UNKNOWN_COMMIT_SHA } from '../../src/model.ts';
@@ -254,5 +254,118 @@ describe('Gitea ForgeReader & ForgeAdapter', () => {
     expect(postMergeBody?.merge_when_checks_succeed).toBe(false);
     expect(postMergeBody?.delete_branch_after_merge).toBe(false);
     expect(postMergeBody?.force_merge).toBe(false);
+  });
+
+  test('defaults missing inline comment resolved field to false and throws ForgeContractError on malformed review id or comments_count', async () => {
+    const basePrJson = JSON.stringify({
+      number: 9,
+      state: 'open',
+      merged: false,
+      draft: false,
+      mergeable: true,
+      user: { login: 'bob-author' },
+      html_url: 'https://gitea.acme.corp/acme-corp/edge-proxy/pulls/9',
+      head: { sha: HEAD_SHA, ref: 'feat/gt-threads', repo_id: 1 },
+      base: {
+        sha: BASE_SHA,
+        ref: 'main',
+        repo_id: 1,
+        repo: { full_name: 'acme-corp/edge-proxy', html_url: 'https://gitea.acme.corp/acme-corp/edge-proxy' },
+      },
+    });
+
+    const readerUnresolvedDefault = new GiteaForgeReader({
+      host: 'gitea.acme.corp',
+      allowedHosts: ['gitea.acme.corp'],
+      transport: async ({ path }) => {
+        if (path.endsWith('/pulls/9')) {
+          return { status: 200, headers: {}, body: basePrJson };
+        }
+        if (path.includes('/pulls/9/reviews/101/comments')) {
+          // Gitea PullReviewComment 常省略 resolved 布林欄位，必須預設 false（未結案 fail closed）
+          return {
+            status: 200,
+            headers: { 'x-total-count': '2' },
+            body: JSON.stringify([
+              { id: 501, path: 'src/handler.ts' },
+              { id: 502, path: 'src/router.ts', resolved: true },
+            ]),
+          };
+        }
+        if (path.includes('/pulls/9/reviews')) {
+          return {
+            status: 200,
+            headers: { 'x-total-count': '1' },
+            body: JSON.stringify([
+              {
+                id: 101,
+                state: 'APPROVED',
+                comments_count: 2,
+                commit_id: HEAD_SHA,
+                submitted_at: '2026-12-28T10:00:00Z',
+                body: 'LGTM with inline note',
+                user: { login: 'alice-reviewer' },
+              },
+            ]),
+          };
+        }
+        if (path.includes('/statuses')) {
+          return {
+            status: 200,
+            headers: { 'x-total-count': '1' },
+            body: JSON.stringify([{ context: 'ci/gitea', status: 'success' }]),
+          };
+        }
+        return { status: 200, headers: { 'x-total-count': '0' }, body: '[]' };
+      },
+    });
+
+    const policy = parsePolicy({
+      schemaVersion: 1,
+      baseBranches: ['main'],
+      releaseBranches: [],
+      requiredChecks: [{ name: 'ci/gitea', appId: null }],
+      review: { kind: 'approval', logins: ['alice-reviewer'], minimum: 1 },
+      mergeMethod: 'squash',
+    });
+
+    const snap = await readerUnresolvedDefault.collectSnapshot('acme-corp/edge-proxy', 9, policy, {
+      includeDependents: false,
+    });
+    expect(snap.threads).toEqual([
+      { id: '501', resolved: false, path: 'src/handler.ts' },
+      { id: '502', resolved: true, path: 'src/router.ts' },
+    ]);
+    const decision = evaluate(snap, policy, { purpose: 'review' });
+    expect(decision.ready).toBe(false);
+    expect(decision.reasons.some((r) => r.code === 'threads')).toBe(true);
+
+    for (const badReview of [
+      { id: 'not-a-number', state: 'APPROVED', comments_count: 1 },
+      { id: 0, state: 'APPROVED', comments_count: 0 },
+      { id: 102, state: 'APPROVED', comments_count: '1' },
+      { id: 103, state: 'APPROVED' },
+    ]) {
+      const readerMalformed = new GiteaForgeReader({
+        host: 'gitea.acme.corp',
+        allowedHosts: ['gitea.acme.corp'],
+        transport: async ({ path }) => {
+          if (path.endsWith('/pulls/9')) {
+            return { status: 200, headers: {}, body: basePrJson };
+          }
+          if (path.includes('/pulls/9/reviews')) {
+            return {
+              status: 200,
+              headers: { 'x-total-count': '1' },
+              body: JSON.stringify([badReview]),
+            };
+          }
+          return { status: 200, headers: { 'x-total-count': '0' }, body: '[]' };
+        },
+      });
+      await expect(
+        readerMalformed.collectSnapshot('acme-corp/edge-proxy', 9, policy, { includeDependents: false }),
+      ).rejects.toThrow(ForgeContractError);
+    }
   });
 });

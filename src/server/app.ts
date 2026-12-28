@@ -1,11 +1,23 @@
-// 檔案用途：協調 Outbox 單飛租約、預設分支政策讀取、純核心 evaluate() 裁決、Check Run 寫入、Webhook 補送輪詢與 HTTP 入口；所在層：伺服器端閘門層（不匯入至 src/index.ts）；主要關聯：src/server/webhook.ts、src/server/check-run.ts、src/gate.ts、docs/rfc-github-app-server-gate.md。
+// 檔案用途：協調雙階段圍欄 Outbox 單飛租約、預設分支政策讀取、純核心 evaluate() 防死結裁決、Check Run 寫入與 Webhook 補發規劃；所在層：伺服器端閘門層（不匯入至 src/index.ts）；主要關聯：src/server/webhook.ts、src/server/check-run.ts、src/adapters/webhook-gate.ts、src/gate.ts。
+import { createHash } from 'node:crypto';
 import http from 'node:http';
-import { evaluate, type Decision, type Reason } from '../gate.ts';
 import type { AsyncForgeReader } from '../adapters/contract.ts';
-import { DEFAULT_CHECK_NAME, GitHubAppClient } from './check-run.ts';
-import { handleWebhookRequest, MAX_WEBHOOK_BYTES, type OutboxItem, type OutboxStore } from './webhook.ts';
+import { planWebhookDeliveryRecovery } from '../adapters/webhook-gate.ts';
+import { evaluate, type Decision, type Reason } from '../gate.ts';
+import { InputError, isReviewLatchCheckName, type Snapshot } from '../model.ts';
+import type { Policy } from '../policy.ts';
+import { DEFAULT_CHECK_NAME, GitHubApiError, GitHubAppClient } from './check-run.ts';
+import {
+  handleWebhookRequest,
+  MAX_WEBHOOK_BYTES,
+  type FenceCheckOutcome,
+  type OutboxItem,
+  type OutboxStore,
+} from './webhook.ts';
 
 export const MAX_OUTBOX_ATTEMPTS = 3;
+const MAX_BACKOFF_MS = 60_000;
+const RECONCILE_BUCKET_MS = 5 * 60 * 1_000;
 
 export type ServerGateOptions = {
   readonly store: OutboxStore;
@@ -23,6 +35,22 @@ export type ProcessOutboxResult = {
   readonly conclusion?: 'success' | 'failure' | 'requeued';
   readonly checkRunId?: number;
 };
+
+function deriveSyntheticDeliveryUuid(seed: string): string {
+  const hex = createHash('sha256').update(seed, 'utf8').digest('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
+
+function buildReconcileDeliveryUuid(prNumber: number, headSha: string, nowMs: number): string {
+  // 同時編碼 prNumber、5 分鐘對帳視窗與 headSha 前綴，確保共用同一 headSha 的不同開放 PR 絕不因合成 UUID 碰撞而被去重吃掉。
+  const prHex = prNumber.toString(16).padStart(8, '0').slice(-8);
+  const bucketHex = Math.floor(Math.max(0, nowMs) / RECONCILE_BUCKET_MS)
+    .toString(16)
+    .padStart(7, '0')
+    .slice(-7);
+  const shaHex = headSha.toLowerCase().slice(0, 12).padEnd(12, '0');
+  return `${prHex}-${bucketHex.slice(0, 4)}-4${bucketHex.slice(4, 7)}-8000-${shaHex}`;
+}
 
 export class ServerGateApp {
   private readonly store: OutboxStore;
@@ -49,6 +77,7 @@ export class ServerGateApp {
       headers,
       secret: this.webhookSecret,
       store: this.store,
+      ownAppId: this.client.appId,
       nowMs: this.nowMs(),
     });
   }
@@ -58,137 +87,383 @@ export class ServerGateApp {
     if (!item || !item.leaseToken) {
       return { processed: false };
     }
-    return await this.processClaimedItem(item);
+    return await this.processClaimedItem(item, true);
   }
 
-  private async processClaimedItem(item: OutboxItem): Promise<ProcessOutboxResult> {
-    const leaseToken = item.leaseToken!;
-    let token: string | null = null;
-    let checkRunId: number | null = null;
+  private computeBackoffMs(failureCount: number): number {
+    const exp = Math.min(10, Math.max(0, failureCount));
+    return Math.min(MAX_BACKOFF_MS, this.retryBackoffMs * (2 ** exp));
+  }
 
+  private prepareSnapshotForGateEvaluation(rawSnapshot: Snapshot): Snapshot {
+    // 剔除自身 App 剛掛上的 in_progress Check Run，並在 PR 無合併衝突（MERGEABLE）且非草稿時解除因自身待審核造成的 BLOCKED 死結，
+    // 但嚴格保留 CONFLICTING / DIRTY 衝突、BEHIND 落後、UNKNOWN 與 draft 狀態以維持 fail closed。
+    const filteredChecks = rawSnapshot.checks.filter(
+      (c) => !(c.appId === this.client.appId && (c.name === this.checkName || isReviewLatchCheckName(c.name))),
+    );
+    const normalizedMergeState =
+      !rawSnapshot.draft
+      && rawSnapshot.state === 'OPEN'
+      && rawSnapshot.mergeable === 'MERGEABLE'
+      && rawSnapshot.mergeState === 'BLOCKED'
+        ? 'CLEAN'
+        : rawSnapshot.mergeState;
+
+    return {
+      ...rawSnapshot,
+      checks: filteredChecks,
+      mergeState: normalizedMergeState,
+    };
+  }
+
+  private async verifyFence(
+    item: OutboxItem,
+    leaseToken: string,
+    checkRunId: number,
+  ): Promise<FenceCheckOutcome> {
+    if (this.store.verifyFenceBeforeComplete) {
+      return await this.store.verifyFenceBeforeComplete(
+        item.key,
+        leaseToken,
+        item.dirtySeq,
+        checkRunId,
+        this.nowMs(),
+      );
+    }
+    const latestSeq = await this.store.getDirtySeq(item.key);
+    if (latestSeq === null) return 'stale_lease';
+    return latestSeq === item.dirtySeq ? 'ok' : 'dirty_advanced';
+  }
+
+  private async processPrLookupItem(
+    item: OutboxItem,
+    leaseToken: string,
+    allowChain: boolean,
+  ): Promise<ProcessOutboxResult> {
+    try {
+      const prNumber = item.prNumber ?? item.prNumbers[0];
+      if (prNumber === undefined) {
+        await this.store.ackComplete(item.key, leaseToken, item.dirtySeq);
+        return { processed: true, key: item.key };
+      }
+      const token = await this.client.createScopedInstallationToken(item.installationId, item.repository);
+      const reader = this.client.createReadOnlyForgeReader(token);
+      const rev = await reader.readRevision(item.repository, prNumber);
+      if (rev.state === 'OPEN') {
+        const syntheticId = deriveSyntheticDeliveryUuid(
+          `pr_lookup:${item.key}:${item.dirtySeq}:${prNumber}:${rev.head}`,
+        );
+        await this.store.enqueueDirty(
+          {
+            taskKind: 'evaluate_head',
+            targetKind: 'pull_request_head',
+            installationId: item.installationId,
+            repository: item.repository,
+            headSha: rev.head,
+            prNumber,
+            prNumbers: [prNumber],
+            event: 'issue_comment',
+          },
+          syntheticId,
+          this.nowMs(),
+        );
+      }
+      const acked = await this.store.ackComplete(item.key, leaseToken, item.dirtySeq);
+      if (!acked) {
+        return { processed: true, key: item.key, conclusion: 'requeued' };
+      }
+      if (allowChain && rev.state === 'OPEN') {
+        const next = await this.store.claimNext(this.nowMs());
+        if (next && next.leaseToken) {
+          return await this.processClaimedItem(next, false);
+        }
+      }
+      return { processed: true, key: item.key };
+    } catch {
+      const backoff = this.computeBackoffMs(item.invalidationAttempts);
+      if (this.store.releaseForInvalidationRetry) {
+        await this.store.releaseForInvalidationRetry(item.key, leaseToken, backoff, this.nowMs());
+      } else {
+        await this.store.releaseWithRetry(item.key, leaseToken, backoff, this.nowMs());
+      }
+      return { processed: true, key: item.key, conclusion: 'requeued' };
+    }
+  }
+
+  private async processRepoFanoutItem(
+    item: OutboxItem,
+    leaseToken: string,
+    allowChain: boolean,
+  ): Promise<ProcessOutboxResult> {
+    try {
+      const token = await this.client.createScopedInstallationToken(item.installationId, item.repository);
+      const openPrs = await this.client.listRecentOpenPulls(item.repository, token);
+      for (const pr of openPrs) {
+        const syntheticId = deriveSyntheticDeliveryUuid(
+          `fanout:${item.key}:${item.dirtySeq}:${pr.number}:${pr.headSha}`,
+        );
+        await this.store.enqueueDirty(
+          {
+            taskKind: 'evaluate_head',
+            targetKind: 'pull_request_head',
+            installationId: item.installationId,
+            repository: item.repository,
+            headSha: pr.headSha,
+            prNumber: pr.number,
+            prNumbers: [pr.number],
+            event: 'policy_fanout',
+          },
+          syntheticId,
+          this.nowMs(),
+        );
+      }
+      const acked = await this.store.ackComplete(item.key, leaseToken, item.dirtySeq);
+      if (!acked) {
+        return { processed: true, key: item.key, conclusion: 'requeued' };
+      }
+      if (allowChain && openPrs.length > 0) {
+        const next = await this.store.claimNext(this.nowMs());
+        if (next && next.leaseToken) {
+          return await this.processClaimedItem(next, false);
+        }
+      }
+      return { processed: true, key: item.key };
+    } catch {
+      const backoff = this.computeBackoffMs(item.invalidationAttempts);
+      if (this.store.releaseForInvalidationRetry) {
+        await this.store.releaseForInvalidationRetry(item.key, leaseToken, backoff, this.nowMs());
+      } else {
+        await this.store.releaseWithRetry(item.key, leaseToken, backoff, this.nowMs());
+      }
+      return { processed: true, key: item.key, conclusion: 'requeued' };
+    }
+  }
+
+  private async processClaimedItem(item: OutboxItem, allowChain: boolean): Promise<ProcessOutboxResult> {
+    const leaseToken = item.leaseToken!;
+    if (item.taskKind === 'pr_lookup') {
+      return await this.processPrLookupItem(item, leaseToken, allowChain);
+    }
+    if (item.taskKind === 'repo_fanout') {
+      return await this.processRepoFanoutItem(item, leaseToken, allowChain);
+    }
+
+    let token: string | null = null;
+    let checkRunId: number | null = item.needsInvalidation ? null : item.checkRunId;
+
+    // 階段 1：取得最小權限安裝權杖並確保預讀 POST in_progress Check Run 已落地；若失敗絕不可刪除 Outbox 項目。
     try {
       token = await this.client.createScopedInstallationToken(item.installationId, item.repository);
-      // 步驟 1：立即 POST 全新 in_progress Check Run，使該 headSha 上先前的 completed/success 失效。
-      checkRunId = await this.client.createCheckRunInProgress({
-        repo: item.repository,
-        token,
-        headSha: item.headSha,
-        checkName: this.checkName,
-      });
+      if (checkRunId === null) {
+        checkRunId = await this.client.createCheckRunInProgress({
+          repo: item.repository,
+          token,
+          headSha: item.headSha,
+          checkName: this.checkName,
+        });
+      }
+      if (this.store.recordInProgress) {
+        const recorded = await this.store.recordInProgress(
+          item.key,
+          leaseToken,
+          checkRunId,
+          item.dirtySeq,
+          this.nowMs(),
+        );
+        if (!recorded) {
+          // 租約已過期或被其他 Worker 接手，立刻中止且絕不發送未受圍欄保護的 Check Run 寫入。
+          return { processed: true, key: item.key, conclusion: 'requeued', checkRunId };
+        }
+      }
+    } catch {
+      const backoff = this.computeBackoffMs(item.invalidationAttempts);
+      if (this.store.releaseForInvalidationRetry) {
+        await this.store.releaseForInvalidationRetry(item.key, leaseToken, backoff, this.nowMs());
+      } else {
+        await this.store.releaseWithRetry(item.key, leaseToken, backoff, this.nowMs());
+      }
+      return { processed: true, key: item.key, conclusion: 'requeued' };
+    }
 
-      // 步驟 2：嚴格從預設分支讀取政策（不受 PR head 竄改），並使用唯讀 AsyncForgeReader 抓取授權 PR 狀態。
-      const policy = await this.client.fetchDefaultBranchPolicy(item.repository, token);
+    // 階段 2：從預設分支載入政策（支援 .github/reviewlatch.json 回退），無效或缺失政策直接 fail closed。
+    let policy: Policy;
+    try {
+      policy = await this.client.fetchDefaultBranchPolicy(item.repository, token);
+    } catch (err) {
+      const isDeterministicPolicyError =
+        err instanceof InputError || (err instanceof GitHubApiError && err.status === 404);
+      if (isDeterministicPolicyError) {
+        const fence = await this.verifyFence(item, leaseToken, checkRunId);
+        if (fence !== 'ok') {
+          return { processed: true, key: item.key, conclusion: 'requeued', checkRunId };
+        }
+        try {
+          await this.client.completeCheckRun({
+            repo: item.repository,
+            token,
+            checkRunId,
+            failureSummary: 'Invalid or missing default-branch policy (reviewlatch.json / .github/reviewlatch.json).',
+          });
+        } catch {
+          await this.store.releaseWithRetry(item.key, leaseToken, this.computeBackoffMs(item.snapshotAttempts), this.nowMs());
+          return { processed: true, key: item.key, conclusion: 'requeued', checkRunId };
+        }
+        const completed = await this.store.ackComplete(item.key, leaseToken, item.dirtySeq);
+        return {
+          processed: true,
+          key: item.key,
+          conclusion: completed ? 'failure' : 'requeued',
+          checkRunId,
+        };
+      }
+      return await this.handleTransientSnapshotFailure(item, leaseToken, token, checkRunId);
+    }
+
+    // 階段 3：透過唯讀 AsyncForgeReader 抓取最新 PR 快照並執行純核心 evaluate()，完成前必須通過雙階段租約圍欄檢查。
+    try {
       const reader: AsyncForgeReader = this.client.createReadOnlyForgeReader(token);
-
       const prNumbers = await this.client.listOpenPullNumbersForHead(item.repository, item.headSha, token);
-      const targetPrs = prNumbers.length > 0
-        ? prNumbers
+      const fallbackPrs = item.prNumbers.length > 0
+        ? [...item.prNumbers]
         : item.prNumber !== undefined
           ? [item.prNumber]
           : [];
+      const targetPrs = prNumbers.length > 0 ? prNumbers : fallbackPrs;
 
-      let finalDecision: Decision;
+      let finalDecision: Decision | null = null;
+      let mergeGroupFailureSummary: string | null = null;
+
       if (targetPrs.length === 0) {
-        finalDecision = { ready: false, reasons: [{ code: 'closed' }] };
+        if (item.targetKind === 'merge_group') {
+          mergeGroupFailureSummary =
+            'not_ready: merge_group_unresolvable (unable to resolve pull request number from merge_group commit or head_ref).';
+        } else {
+          finalDecision = { ready: false, reasons: [{ code: 'closed' }], reviewers: [] };
+        }
       } else {
         const decisions: Decision[] = [];
         for (const prNum of targetPrs) {
-          const snapshot = await reader.collectSnapshot(item.repository, prNum, policy, {
+          const rawSnapshot = await reader.collectSnapshot(item.repository, prNum, policy, {
             includeDependents: true,
           });
-          decisions.push(evaluate(snapshot, policy, { purpose: 'merge', releaseAuthorized: false }));
+          const evalSnapshot = this.prepareSnapshotForGateEvaluation(rawSnapshot);
+          decisions.push(evaluate(evalSnapshot, policy, { purpose: 'merge', releaseAuthorized: false }));
         }
+        const mergedReviewers = [...new Set(decisions.flatMap((d) => d.reviewers))].sort();
         // 多個開放 PR 共用同一 headSha 時，任何一個被阻擋即整體 fail closed。
         const blocked = decisions.filter((d) => !d.ready);
         if (blocked.length === 0) {
-          finalDecision = { ready: true, reasons: [] };
+          finalDecision = { ready: true, reasons: [], reviewers: mergedReviewers };
         } else {
           const combinedReasons: Reason[] = [];
           for (const b of blocked) combinedReasons.push(...b.reasons);
-          finalDecision = { ready: false, reasons: combinedReasons };
+          finalDecision = { ready: false, reasons: combinedReasons, reviewers: mergedReviewers };
         }
       }
 
-      // 步驟 3：送出完成結果前複查 dirtySeq，防止在評估飛行途中收到新事件而蓋上過時綠燈。
-      const latestSeq = await this.store.getDirtySeq(item.key);
-      if (latestSeq !== null && latestSeq !== item.dirtySeq) {
-        await this.client.createCheckRunInProgress({
-          repo: item.repository,
-          token,
-          headSha: item.headSha,
-          checkName: this.checkName,
-        });
-        await this.store.ackComplete(item.key, leaseToken, item.dirtySeq);
+      // 雙階段圍欄檢查：送出 PATCH completeCheckRun 前原子確認仍持有有效租約且 dirtySeq 未推進；
+      // 若租約已失落或 dirtySeq 已更新，絕不呼叫 completeCheckRun，亦絕不在釋放租約後無圍欄呼叫 createCheckRunInProgress。
+      const fence = await this.verifyFence(item, leaseToken, checkRunId);
+      if (fence !== 'ok') {
         return { processed: true, key: item.key, conclusion: 'requeued', checkRunId };
       }
 
-      await this.client.completeCheckRun({
-        repo: item.repository,
-        token,
-        checkRunId,
-        decision: finalDecision,
-      });
+      if (mergeGroupFailureSummary !== null) {
+        await this.client.completeCheckRun({
+          repo: item.repository,
+          token,
+          checkRunId,
+          failureTitle: 'ReviewLatch gate blocked (merge_group_unresolvable)',
+          failureSummary: mergeGroupFailureSummary,
+        });
+      } else if (finalDecision !== null) {
+        await this.client.completeCheckRun({
+          repo: item.repository,
+          token,
+          checkRunId,
+          decision: finalDecision,
+        });
+      }
 
       const completed = await this.store.ackComplete(item.key, leaseToken, item.dirtySeq);
       if (!completed) {
-        // 完成寫入期間 dirtySeq 又被推升：立即補發一筆 in_progress 避免過時 success 留存。
-        await this.client.createCheckRunInProgress({
-          repo: item.repository,
-          token,
-          headSha: item.headSha,
-          checkName: this.checkName,
-        });
+        // ackComplete 已在 store 內保留項目並設為 needsInvalidation = true，交由下一位持有租約者發送 in_progress。
         return { processed: true, key: item.key, conclusion: 'requeued', checkRunId };
       }
 
       return {
         processed: true,
         key: item.key,
-        conclusion: finalDecision.ready ? 'success' : 'failure',
+        conclusion: finalDecision !== null && finalDecision.ready ? 'success' : 'failure',
         checkRunId,
       };
     } catch {
-      // 任何 API 失敗、分頁截斷或無效政策一律 fail closed：重試耗盡時必須將該次 Check Run 標為 failure。
-      if (item.attempts >= this.maxAttempts) {
-        if (token && checkRunId !== null) {
-          try {
-            await this.client.completeCheckRun({
-              repo: item.repository,
-              token,
-              checkRunId,
-              failureSummary: 'Gate failed closed due to invalid default-branch policy or remote API error.',
-            });
-          } catch {
-            // 無法更新 Check Run 時保留已開啟的 in_progress（不讓舊 success 生效）。
-          }
-        }
-        await this.store.ackComplete(item.key, leaseToken, item.dirtySeq);
-        return { processed: true, key: item.key, conclusion: 'failure', checkRunId: checkRunId ?? undefined };
-      }
-      await this.store.releaseWithRetry(item.key, leaseToken, this.retryBackoffMs, this.nowMs());
-      return { processed: true, key: item.key, conclusion: 'requeued', checkRunId: checkRunId ?? undefined };
+      return await this.handleTransientSnapshotFailure(item, leaseToken, token, checkRunId);
     }
   }
 
+  private async handleTransientSnapshotFailure(
+    item: OutboxItem,
+    leaseToken: string,
+    token: string,
+    checkRunId: number,
+  ): Promise<ProcessOutboxResult> {
+    const nextSnapshotAttempts = item.snapshotAttempts + 1;
+    if (nextSnapshotAttempts >= this.maxAttempts) {
+      const fence = await this.verifyFence(item, leaseToken, checkRunId);
+      if (fence !== 'ok') {
+        return { processed: true, key: item.key, conclusion: 'requeued', checkRunId };
+      }
+      try {
+        await this.client.completeCheckRun({
+          repo: item.repository,
+          token,
+          checkRunId,
+          failureSummary: 'Gate failed closed due to remote API or snapshot validation error after maximum retries.',
+        });
+      } catch {
+        // 若 PATCH failure 本身也遭遇暫時性網路錯誤，保留 Outbox 項目與 in_progress Check Run 繼續退避重試。
+        await this.store.releaseWithRetry(item.key, leaseToken, this.computeBackoffMs(nextSnapshotAttempts), this.nowMs());
+        return { processed: true, key: item.key, conclusion: 'requeued', checkRunId };
+      }
+      const completed = await this.store.ackComplete(item.key, leaseToken, item.dirtySeq);
+      return {
+        processed: true,
+        key: item.key,
+        conclusion: completed ? 'failure' : 'requeued',
+        checkRunId,
+      };
+    }
+
+    await this.store.releaseWithRetry(item.key, leaseToken, this.computeBackoffMs(nextSnapshotAttempts - 1), this.nowMs());
+    return { processed: true, key: item.key, conclusion: 'requeued', checkRunId };
+  }
+
   public async reconcileOpenPulls(installationId: number, repo: string): Promise<number> {
-    // 定期對帳掃描：針對所有活躍開放 PR 排入重新評估（涵蓋先前已 completed/success 的 PR），防堵 Outbox 暫停漏單。
+    // 定期對帳掃描：分頁列舉所有活躍開放 PR 並納入 pr.number 合成唯一 UUID，避免共用 headSha 的不同 PR 碰撞漏列。
     const token = await this.client.createScopedInstallationToken(installationId, repo);
-    const openPrs = await this.client.listRecentOpenPulls(repo, token, 30);
+    const openPrs = await this.client.listRecentOpenPulls(repo, token);
+    const now = this.nowMs();
     let enqueued = 0;
     for (const pr of openPrs) {
-      const syntheticDelivery = `00000000-0000-4000-8000-${String(pr.number).padStart(12, '0')}`;
-      await this.store.enqueueDirty(
+      const syntheticDelivery = buildReconcileDeliveryUuid(pr.number, pr.headSha, now);
+      const res = await this.store.enqueueDirty(
         {
+          taskKind: 'evaluate_head',
+          targetKind: 'pull_request_head',
           installationId,
           repository: repo,
           headSha: pr.headSha,
           prNumber: pr.number,
+          prNumbers: [pr.number],
           event: 'reconcile',
         },
-        `${syntheticDelivery.slice(0, 24)}${pr.headSha.slice(0, 12)}`,
-        this.nowMs(),
+        syntheticDelivery,
+        now,
       );
-      enqueued += 1;
+      if (!res.deduplicated) {
+        enqueued += 1;
+      }
     }
     return enqueued;
   }
@@ -196,12 +471,20 @@ export class ServerGateApp {
   public async pollAndRedeliverFailedWebhooks(maxAgeMs = 60 * 60 * 1000): Promise<number> {
     const deliveries = await this.client.listRecentDeliveries();
     const now = this.nowMs();
+    const knownOutboxGuids = this.store.getKnownDeliveryIds
+      ? await this.store.getKnownDeliveryIds(now)
+      : new Set<string>();
+    // 透過純規劃器過濾永久性 4xx（400/401/403/404/410/422）、已成功或已入列之 GUID，以及達重送上限之 GUID。
+    const plan = planWebhookDeliveryRecovery({
+      deliveries,
+      knownOutboxGuids,
+      nowMs: now,
+      retentionWindowMs: maxAgeMs,
+    });
     let retried = 0;
-    for (const d of deliveries) {
-      if (d.statusCode >= 400 && now - d.deliveredAtMs <= maxAgeMs) {
-        await this.client.redeliverAppDelivery(d.id);
-        retried += 1;
-      }
+    for (const deliveryId of plan.redeliverDeliveryIds) {
+      await this.client.redeliverAppDelivery(deliveryId);
+      retried += 1;
     }
     return retried;
   }

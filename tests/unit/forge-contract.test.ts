@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import {
   checkIssuerMatchesPolicy,
   FORGE_KINDS,
+  ForgeContractError,
   normalizeAllowedHost,
   parseForgeKind,
   policyIssuerFromLegacyAppId,
@@ -65,6 +66,14 @@ function detectNodeStripTypes(): NodeStripTypesInfo {
 const NODE_STRIP_TYPES = detectNodeStripTypes();
 
 describe('parseForgeKind', () => {
+  test('exposes ForgeContractError with explicit fields for Node strip-types compatibility', () => {
+    const err = new ForgeContractError('gitea', 'review.comments_count');
+    expect(err).toBeInstanceOf(Error);
+    expect(err.name).toBe('ForgeContractError');
+    expect(err.forge).toBe('gitea');
+    expect(err.field).toBe('review.comments_count');
+  });
+
   test('accepts supported forge kinds and rejects invalid values', () => {
     expect(FORGE_KINDS).toEqual(['github', 'gitlab', 'gitea']);
     expect(parseForgeKind('github')).toBe('github');

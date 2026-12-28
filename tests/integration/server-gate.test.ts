@@ -1,18 +1,21 @@
-// 檔案用途：驗證 Server-Side GitHub App Gate 之 HMAC-SHA256 驗簽、202 前 Outbox 寫入、單飛 dirtySeq 搶佔、預設分支政策隔離、SSRF 防禦與唯讀 AsyncForgeReader 邊界；所在層：整合測試；主要關聯：src/server/webhook.ts、src/server/check-run.ts、src/server/app.ts、src/adapters/http.ts。
+// 檔案用途：驗證 Server-Side GitHub App Gate 之 HMAC-SHA256 驗簽、自我迴圈防護、雙階段租約圍欄、GraphQL 討論串、頂層與行內評論、SSRF 硬化與補發規劃；所在層：整合測試；主要關聯：src/server/webhook.ts、src/server/check-run.ts、src/server/app.ts、src/adapters/http.ts。
 import { createHmac, generateKeyPairSync } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, test } from 'bun:test';
-import { isPlainObject, object, parseStrictJson } from '../../src/model.ts';
+import { InputError, isPlainObject, object, parseStrictJson } from '../../src/model.ts';
 import { isGlobalPublicUnicastIp, StrictHttpClient } from '../../src/adapters/http.ts';
 import { createWebhookHttpServer, ServerGateApp } from '../../src/server/app.ts';
-import { GitHubAppClient, signGitHubAppJwt } from '../../src/server/check-run.ts';
+import { DEFAULT_CHECK_NAME, GitHubAppClient, signGitHubAppJwt } from '../../src/server/check-run.ts';
 import { FileOutboxStore, InMemoryOutboxStore, verifyWebhookSignature, type OutboxStore } from '../../src/server/webhook.ts';
 
 const HEAD_SHA = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+const HEAD_SHA_2 = 'cccccccccccccccccccccccccccccccccccccccc';
+const MERGE_GROUP_SHA = 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
 const BASE_SHA = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+const OWN_APP_ID = 4242;
 const SECRET = 'synthetic-webhook-secret-0123456789';
 const { privateKey: TEST_PEM } = generateKeyPairSync('rsa', {
   modulusLength: 2048,
@@ -32,15 +35,38 @@ function makePrWebhookBody(headSha = HEAD_SHA, prNumber = 7): Buffer {
       repository: { full_name: 'acme-corp/checkout-svc' },
       pull_request: {
         number: prNumber,
-        head: { sha: headSha },
+        head: { sha: headSha, repo: { id: 100 } },
+        base: { ref: 'main', repo: { id: 100 } },
       },
     }),
     'utf8',
   );
 }
 
+function makeGraphqlThreadsResponse(
+  threads: ReadonlyArray<{ id: string; isResolved: boolean; path: string }> = [],
+  hasNextPage = false,
+  endCursor: string | null = null,
+  prNumber = 7,
+): string {
+  return JSON.stringify({
+    data: {
+      repository: {
+        nameWithOwner: 'acme-corp/checkout-svc',
+        pullRequest: {
+          number: prNumber,
+          reviewThreads: {
+            pageInfo: { hasNextPage, endCursor },
+            nodes: threads,
+          },
+        },
+      },
+    },
+  });
+}
+
 describe('Server-Gate SSRF & HTTP Transport Hardening', () => {
-  test('blocks private, loopback, IMDS, CGNAT, NAT64, and IPv4-mapped IPv6 addresses while allowing global unicast', () => {
+  test('blocks private, loopback, IMDS, IPv6 zone IDs, and all IPv6 transition prefixes unconditionally while allowing global unicast', () => {
     for (const blocked of [
       '127.0.0.1',
       '10.0.0.5',
@@ -56,20 +82,31 @@ describe('Server-Gate SSRF & HTTP Transport Hardening', () => {
       '::1',
       '::',
       'fe80::1',
+      'fe80::1%eth0',
+      '2606:4700:4700::1111%lo0',
+      '2606:4700:4700::1111%eth0',
+      ' 140.82.114.4 ',
       'fc00::1',
       'ff02::1',
+      '::140.82.114.4',
       '::ffff:127.0.0.1',
+      '::ffff:140.82.114.4',
       '::ffff:169.254.169.254',
       '::ffff:0:127.0.0.1',
+      '::ffff:0:140.82.114.4',
       '64:ff9b::10.0.0.1',
+      '64:ff9b::140.82.114.4',
       '64:ff9b:1::1',
+      '64:ff9b:1::140.82.114.4',
       '100::1',
       '2001::1',
+      '2001:0000:4136:e378:8000:63bf:3fff:fdd2',
       '2001:2::1',
       '2001:20::1',
       '2001:db8::1',
       '3fff::1',
       '2002:7f00:0001::1',
+      '2002:8c52:7204::1',
     ]) {
       expect(isGlobalPublicUnicastIp(blocked)).toBe(false);
     }
@@ -77,19 +114,34 @@ describe('Server-Gate SSRF & HTTP Transport Hardening', () => {
     expect(isGlobalPublicUnicastIp('2606:4700:4700::1111')).toBe(true);
   });
 
-  test('StrictHttpClient rejects DNS rebinding to private IP and blocks 3xx redirects', async () => {
+  test('StrictHttpClient enforces port 443 default, validates port range, strips spoofed Host headers, rejects DNS rebinding, and blocks 3xx redirects', async () => {
     const client = new StrictHttpClient({
+      allowedHosts: ['api.github.com'],
+      resolveHost: async () => ['140.82.114.4'],
+    });
+    await expect(client.request({ host: 'api.github.com', port: 0, path: '/zen' })).rejects.toThrow(InputError);
+    await expect(client.request({ host: 'api.github.com', port: 70_000, path: '/zen' })).rejects.toThrow(InputError);
+    await expect(client.request({ host: 'api.github.com', port: 8443, path: '/zen' })).rejects.toThrow('Disallowed outbound port 8443');
+
+    const rebindClient = new StrictHttpClient({
       allowedHosts: ['api.github.com'],
       resolveHost: async () => ['169.254.169.254'],
     });
-    await expect(client.request({ host: 'api.github.com', path: '/zen' })).rejects.toThrow('Resolved non-public IP');
+    await expect(rebindClient.request({ host: 'api.github.com', path: '/zen' })).rejects.toThrow('Resolved non-public IP');
 
-    const redirectServer = http.createServer((_req, res) => {
-      res.writeHead(302, { Location: 'http://169.254.169.254/latest/meta-data/' });
-      res.end();
+    let observedHostHeader = '';
+    const testServer = http.createServer((req, res) => {
+      observedHostHeader = String(req.headers.host ?? '');
+      if (req.url === '/redirect') {
+        res.writeHead(302, { Location: 'http://169.254.169.254/latest/meta-data/' });
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{"ok":true}');
     });
-    await new Promise<void>((resolve) => redirectServer.listen(0, '127.0.0.1', resolve));
-    const addr = redirectServer.address();
+    await new Promise<void>((resolve) => testServer.listen(0, '127.0.0.1', resolve));
+    const addr = testServer.address();
     const port = typeof addr === 'object' && addr ? addr.port : 0;
 
     try {
@@ -98,16 +150,25 @@ describe('Server-Gate SSRF & HTTP Transport Hardening', () => {
         allowInsecureTestLoopback: true,
       });
       await expect(
-        loopbackClient.request({ host: '127.0.0.1', port, path: '/api/v1/version' }),
+        loopbackClient.request({ host: '127.0.0.1', port, path: '/redirect' }),
       ).rejects.toThrow('HTTP redirect 302 blocked');
+
+      const okRes = await loopbackClient.request({
+        host: '127.0.0.1',
+        port,
+        path: '/api/v1/version',
+        headers: { host: 'evil.internal', HOST: 'spoofed.internal', 'X-Test': '1' },
+      });
+      expect(okRes.status).toBe(200);
+      expect(observedHostHeader).toBe(`127.0.0.1:${port}`);
     } finally {
-      await new Promise<void>((resolve) => redirectServer.close(() => resolve()));
+      await new Promise<void>((resolve) => testServer.close(() => resolve()));
     }
   });
 });
 
-describe('Server-Gate Webhook, Outbox, Single-Flight & Policy Isolation', () => {
-  test('verifies HMAC-SHA256 on raw bytes, deduplicates deliveries, and fails 503 when outbox write fails', async () => {
+describe('Server-Gate Webhook, Outbox, Two-Phase Fencing, GraphQL Threads & Policy Isolation', () => {
+  test('verifies HMAC-SHA256 before deliveryId (401 on unauthenticated probes), drops self check_run loops, and fails 503 when outbox write fails', async () => {
     const raw = makePrWebhookBody();
     expect(verifyWebhookSignature(raw, signBody(raw), SECRET)).toBe(true);
     expect(verifyWebhookSignature(raw, 'sha1=deadbeef', SECRET)).toBe(false);
@@ -117,11 +178,15 @@ describe('Server-Gate Webhook, Outbox, Single-Flight & Policy Isolation', () => 
     try {
       const store = new FileOutboxStore(join(dir, 'outbox.json'));
       const client = new GitHubAppClient({
-        appId: 4242,
+        appId: OWN_APP_ID,
         privateKeyPem: TEST_PEM,
         transport: async () => ({ status: 200, headers: {}, body: '{}' }),
       });
       const app = new ServerGateApp({ store, client, webhookSecret: SECRET });
+
+      // 未帶簽章且同時未帶 X-GitHub-Delivery 的未授權探測必須回傳 401 而非 400
+      const unauthProbe = await app.handleHttpWebhook(raw, { 'x-github-event': 'pull_request' });
+      expect(unauthProbe.status).toBe(401);
 
       const headers = {
         'x-github-event': 'pull_request',
@@ -136,12 +201,37 @@ describe('Server-Gate Webhook, Outbox, Single-Flight & Policy Isolation', () => 
       expect(dup.status).toBe(202);
       expect(dup.body.deduplicated).toBe(true);
 
-      const badSig = await app.handleHttpWebhook(raw, { ...headers, 'x-hub-signature-256': 'sha256=' + '0'.repeat(64) });
-      expect(badSig.status).toBe(401);
+      // 自身 App (appId: 4242) 發出的 check_run / check_suite 事件必須直接忽略，不得寫入 Outbox 造成自我重觸發迴圈
+      const memStore = new InMemoryOutboxStore();
+      const loopSafeApp = new ServerGateApp({ store: memStore, client, webhookSecret: SECRET });
+      const selfCheckRunBody = Buffer.from(
+        JSON.stringify({
+          action: 'created',
+          installation: { id: 9001 },
+          repository: { full_name: 'acme-corp/checkout-svc' },
+          check_run: {
+            app: { id: OWN_APP_ID },
+            head_sha: HEAD_SHA,
+            pull_requests: [{ number: 7 }],
+          },
+        }),
+        'utf8',
+      );
+      const selfCheckRes = await loopSafeApp.handleHttpWebhook(selfCheckRunBody, {
+        'x-github-event': 'check_run',
+        'x-github-delivery': '99999999-2222-4333-8444-555555555555',
+        'x-hub-signature-256': signBody(selfCheckRunBody),
+      });
+      expect(selfCheckRes.status).toBe(202);
+      expect(selfCheckRes.body.noop).toBe(true);
+      expect(selfCheckRes.body.reason).toBe('self_check_ignored');
+      expect(memStore.snapshotCount()).toBe(0);
 
-      // 若 Outbox 寫入失敗，絕不可回傳 202 Accepted（必須回 503）。
+      // 若 Outbox 寫入失敗，絕不可回傳 202 Accepted（必須回 503）
       const brokenStore: OutboxStore = {
-        enqueueDirty: async () => { throw new Error('disk_full'); },
+        enqueueDirty: async () => {
+          throw new Error('disk_full');
+        },
         claimNext: async () => null,
         getDirtySeq: async () => null,
         ackComplete: async () => false,
@@ -155,7 +245,7 @@ describe('Server-Gate Webhook, Outbox, Single-Flight & Policy Isolation', () => 
     }
   });
 
-  test('reads policy strictly from default branch, posts in_progress before PATCH complete, and fails closed on dirtySeq preempt', async () => {
+  test('supports .github/reviewlatch.json 404 fallback, avoids self-deadlock on BLOCKED mergeable_state while failing closed on DIRTY/draft, and enforces two-phase dirtySeq fencing', async () => {
     const store = new InMemoryOutboxStore();
     const policyCalls: string[] = [];
     const checkRunWrites: Array<{ method: string; body: Record<string, unknown> }> = [];
@@ -171,7 +261,7 @@ describe('Server-Gate Webhook, Outbox, Single-Flight & Policy Isolation', () => 
     };
 
     const client = new GitHubAppClient({
-      appId: 4242,
+      appId: OWN_APP_ID,
       privateKeyPem: TEST_PEM,
       transport: async ({ method, path, body }) => {
         if (method === 'POST' && path === '/app/installations/9001/access_tokens') {
@@ -191,12 +281,19 @@ describe('Server-Gate Webhook, Outbox, Single-Flight & Policy Isolation', () => 
         if (method === 'PATCH' && path.startsWith('/repos/acme-corp/checkout-svc/check-runs/')) {
           const parsed = object(parseStrictJson(body ?? '{}'));
           checkRunWrites.push({ method, body: parsed });
-          return { status: 200, headers: {}, body: JSON.stringify({ id: 701 }) };
+          return { status: 200, headers: {}, body: JSON.stringify({ id: 702 }) };
+        }
+        if (method === 'POST' && path === '/graphql') {
+          return { status: 200, headers: {}, body: makeGraphqlThreadsResponse([{ id: 'T_1', isResolved: true, path: 'src/a.ts' }]) };
         }
         if (method === 'GET' && path === '/repos/acme-corp/checkout-svc') {
           return { status: 200, headers: {}, body: JSON.stringify({ default_branch: 'main' }) };
         }
         if (method === 'GET' && path.startsWith('/repos/acme-corp/checkout-svc/contents/reviewlatch.json')) {
+          policyCalls.push(path);
+          return { status: 404, headers: {}, body: '{"message":"Not Found"}' };
+        }
+        if (method === 'GET' && path.startsWith('/repos/acme-corp/checkout-svc/contents/.github/reviewlatch.json')) {
           policyCalls.push(path);
           return {
             status: 200,
@@ -207,7 +304,7 @@ describe('Server-Gate Webhook, Outbox, Single-Flight & Policy Isolation', () => 
             }),
           };
         }
-        if (method === 'GET' && path === `/repos/acme-corp/checkout-svc/commits/${HEAD_SHA}/pulls`) {
+        if (method === 'GET' && path.startsWith(`/repos/acme-corp/checkout-svc/commits/${HEAD_SHA}/pulls`)) {
           return { status: 200, headers: {}, body: JSON.stringify([{ number: 7, state: 'open' }]) };
         }
         if (method === 'GET' && path === '/repos/acme-corp/checkout-svc/pulls/7') {
@@ -230,7 +327,8 @@ describe('Server-Gate Webhook, Outbox, Single-Flight & Policy Isolation', () => 
               head: { sha: HEAD_SHA, ref: 'feat/x', repo: { full_name: 'acme-corp/checkout-svc' } },
               base: { sha: BASE_SHA, ref: 'main', repo: { full_name: 'acme-corp/checkout-svc' } },
               mergeable: true,
-              mergeable_state: 'clean',
+              // GitHub 在本 App 掛上 in_progress 必要檢查時會回傳 blocked，不可自我死結
+              mergeable_state: 'blocked',
             }),
           };
         }
@@ -239,7 +337,9 @@ describe('Server-Gate Webhook, Outbox, Single-Flight & Policy Isolation', () => 
             status: 200,
             headers: {},
             body: JSON.stringify([
-              { user: { login: 'alice-reviewer' }, state: 'APPROVED', commit_id: HEAD_SHA, submitted_at: '2026-12-28T10:00:00Z', body: '' },
+              // user: null（已刪除 GitHub 帳號）必須安全映射為 ghost 不拋例外
+              { id: 10, user: null, state: 'COMMENTED', commit_id: HEAD_SHA, submitted_at: '2026-12-28T09:00:00Z', body: 'old ghost note' },
+              { id: 11, user: { login: 'alice-reviewer' }, state: 'APPROVED', commit_id: HEAD_SHA, submitted_at: '2026-12-28T10:00:00Z', body: '' },
             ]),
           };
         }
@@ -247,13 +347,23 @@ describe('Server-Gate Webhook, Outbox, Single-Flight & Policy Isolation', () => 
           return {
             status: 200,
             headers: {},
-            body: JSON.stringify({ total_count: 1, check_runs: [{ name: 'ci/test', status: 'completed', conclusion: 'success', app: { id: 15368 } }] }),
+            body: JSON.stringify({
+              total_count: 2,
+              check_runs: [
+                { name: 'ci/test', status: 'completed', conclusion: 'success', app: { id: 15368 } },
+                // 自身 in_progress Check Run 必須被排除，不可阻擋自己
+                { name: DEFAULT_CHECK_NAME, status: 'in_progress', conclusion: null, app: { id: OWN_APP_ID } },
+              ],
+            }),
           };
         }
         if (method === 'GET' && path.startsWith(`/repos/acme-corp/checkout-svc/commits/${HEAD_SHA}/status`)) {
           return { status: 200, headers: {}, body: JSON.stringify({ total_count: 0, statuses: [] }) };
         }
         if (method === 'GET' && path.startsWith('/repos/acme-corp/checkout-svc/pulls/7/comments')) {
+          return { status: 200, headers: {}, body: '[]' };
+        }
+        if (method === 'GET' && path.startsWith('/repos/acme-corp/checkout-svc/issues/7/comments')) {
           return { status: 200, headers: {}, body: '[]' };
         }
         if (method === 'GET' && path.startsWith('/repos/acme-corp/checkout-svc/issues/7/events')) {
@@ -275,22 +385,24 @@ describe('Server-Gate Webhook, Outbox, Single-Flight & Policy Isolation', () => 
     });
     expect(res.status).toBe(202);
 
-    // 第一次處理：途中偵測到新事件，必須重排為 in_progress 而不可蓋上過時 success。
+    // 第 1 輪：評估途中 dirtySeq 推進，雙階段圍欄必須中止 PATCH 且不發送無圍欄 POST，保留給下一輪持有租約者處理
     const round1 = await app.processNextOutboxItem();
     expect(round1.conclusion).toBe('requeued');
-    expect(checkRunWrites.every((w) => w.method === 'POST' && w.body.status === 'in_progress')).toBe(true);
+    expect(checkRunWrites.length).toBe(1);
+    expect(checkRunWrites[0]?.method).toBe('POST');
+    expect(checkRunWrites[0]?.body.status).toBe('in_progress');
 
-    // 第二次處理：無新事件搶佔，正常完成 PATCH completed/success。
+    // 第 2 輪：新租約發送受圍欄保護之 POST in_progress 並完成 PATCH completed/success
     const round2 = await app.processNextOutboxItem();
     expect(round2.conclusion).toBe('success');
-    expect(policyCalls.every((p) => p.includes('ref=main'))).toBe(true);
+    expect(policyCalls.some((p) => p.includes('/contents/.github/reviewlatch.json?ref=main'))).toBe(true);
     const lastWrite = checkRunWrites[checkRunWrites.length - 1]!;
     expect(lastWrite.method).toBe('PATCH');
     expect(lastWrite.body.conclusion).toBe('success');
     expect(store.snapshotCount()).toBe(0);
 
-    // 驗證 JWT 格式正確（header.payload.sig）與 HTTP 伺服器 /healthz 端點。
-    expect(signGitHubAppJwt(4242, TEST_PEM).split('.').length).toBe(3);
+    // 驗證 JWT 格式正確與 HTTP /healthz 端點
+    expect(signGitHubAppJwt(OWN_APP_ID, TEST_PEM).split('.').length).toBe(3);
     const srv = createWebhookHttpServer(app);
     await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
     const srvAddr = srv.address();
@@ -301,5 +413,566 @@ describe('Server-Gate Webhook, Outbox, Single-Flight & Policy Isolation', () => 
     } finally {
       await new Promise<void>((resolve) => srv.close(() => resolve()));
     }
+  });
+
+  test('queries GraphQL reviewThreads with pagination, computes inlineCommentCount for Gemini, and enforces Codex top-level issue_comment quota overrides', async () => {
+    let prMergeable = true;
+    let prMergeState = 'blocked';
+    let prDraft = false;
+    let unresolvedGraphqlThread = true;
+    let inlinePullComments: Array<Record<string, unknown>> = [
+      { id: 91, pull_request_review_id: 301, user: { login: 'gemini-code-assist[bot]' }, path: 'src/x.ts' },
+    ];
+    let issueComments: Array<Record<string, unknown>> = [];
+    let currentPolicy: Record<string, unknown> = {
+      schemaVersion: 1,
+      baseBranches: ['main'],
+      releaseBranches: [],
+      requiredChecks: [{ name: 'ci/test', appId: 15368 }],
+      review: { kind: 'gemini', logins: ['gemini-code-assist[bot]'], minimum: 1 },
+      mergeMethod: 'squash',
+    };
+
+    const client = new GitHubAppClient({
+      appId: OWN_APP_ID,
+      privateKeyPem: TEST_PEM,
+      transport: async ({ method, path, body }) => {
+        if (method === 'POST' && path === '/app/installations/9001/access_tokens') {
+          return { status: 201, headers: {}, body: JSON.stringify({ token: 'ghs_tok' }) };
+        }
+        if (method === 'POST' && path === '/repos/acme-corp/checkout-svc/check-runs') {
+          return { status: 201, headers: {}, body: JSON.stringify({ id: 901 }) };
+        }
+        if (method === 'PATCH' && path.startsWith('/repos/acme-corp/checkout-svc/check-runs/')) {
+          return { status: 200, headers: {}, body: JSON.stringify({ id: 901 }) };
+        }
+        if (method === 'POST' && path === '/graphql') {
+          const parsed = object(parseStrictJson(body ?? '{}'));
+          const vars = isPlainObject(parsed.variables) ? parsed.variables : {};
+          if (!vars.cursor) {
+            return {
+              status: 200,
+              headers: {},
+              body: makeGraphqlThreadsResponse([{ id: 'T_PAGE1', isResolved: true, path: 'src/p1.ts' }], true, 'cur-2'),
+            };
+          }
+          return {
+            status: 200,
+            headers: {},
+            body: makeGraphqlThreadsResponse(
+              [{ id: 'T_PAGE2', isResolved: !unresolvedGraphqlThread, path: 'src/p2.ts' }],
+              false,
+              null,
+            ),
+          };
+        }
+        if (method === 'GET' && path === '/repos/acme-corp/checkout-svc') {
+          return { status: 200, headers: {}, body: JSON.stringify({ default_branch: 'main' }) };
+        }
+        if (method === 'GET' && path.startsWith('/repos/acme-corp/checkout-svc/contents/reviewlatch.json')) {
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify({
+              encoding: 'base64',
+              content: Buffer.from(JSON.stringify(currentPolicy), 'utf8').toString('base64'),
+            }),
+          };
+        }
+        if (method === 'GET' && path.startsWith(`/repos/acme-corp/checkout-svc/commits/${HEAD_SHA}/pulls`)) {
+          return { status: 200, headers: {}, body: JSON.stringify([{ number: 7, state: 'open' }]) };
+        }
+        if (method === 'GET' && path === '/repos/acme-corp/checkout-svc/pulls/7') {
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify({
+              number: 7,
+              state: 'open',
+              merged: false,
+              draft: prDraft,
+              user: { login: 'bob-author' },
+              head: { sha: HEAD_SHA, ref: 'feat/bot', repo: { full_name: 'acme-corp/checkout-svc' } },
+              base: { sha: BASE_SHA, ref: 'main', repo: { full_name: 'acme-corp/checkout-svc' } },
+              mergeable: prMergeable,
+              mergeable_state: prMergeState,
+            }),
+          };
+        }
+        if (method === 'GET' && path.startsWith('/repos/acme-corp/checkout-svc/pulls/7/reviews')) {
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify([
+              {
+                id: 301,
+                user: { login: 'gemini-code-assist[bot]' },
+                state: 'COMMENTED',
+                commit_id: HEAD_SHA,
+                submitted_at: '2026-12-28T10:00:00Z',
+                body: '## Code Review\n\nLooks clean overall.',
+              },
+            ]),
+          };
+        }
+        if (method === 'GET' && path.startsWith(`/repos/acme-corp/checkout-svc/commits/${HEAD_SHA}/check-runs`)) {
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify({
+              total_count: 1,
+              check_runs: [{ name: 'ci/test', status: 'completed', conclusion: 'success', app: { id: 15368 } }],
+            }),
+          };
+        }
+        if (method === 'GET' && path.startsWith(`/repos/acme-corp/checkout-svc/commits/${HEAD_SHA}/status`)) {
+          return { status: 200, headers: {}, body: JSON.stringify({ total_count: 0, statuses: [] }) };
+        }
+        if (method === 'GET' && path.startsWith('/repos/acme-corp/checkout-svc/pulls/7/comments')) {
+          return { status: 200, headers: {}, body: JSON.stringify(inlinePullComments) };
+        }
+        if (method === 'GET' && path.startsWith('/repos/acme-corp/checkout-svc/issues/7/comments')) {
+          return { status: 200, headers: {}, body: JSON.stringify(issueComments) };
+        }
+        if (method === 'GET' && path.startsWith('/repos/acme-corp/checkout-svc/issues/7/events')) {
+          return { status: 200, headers: {}, body: '[]' };
+        }
+        if (method === 'GET' && path.startsWith('/repos/acme-corp/checkout-svc/pulls?state=open')) {
+          if (path.includes('&base=')) {
+            return { status: 200, headers: {}, body: '[]' };
+          }
+          return { status: 200, headers: {}, body: JSON.stringify([{ number: 7, head: { sha: HEAD_SHA } }]) };
+        }
+        return { status: 404, headers: {}, body: '{}' };
+      },
+    });
+
+    const store = new InMemoryOutboxStore();
+    const app = new ServerGateApp({ store, client, webhookSecret: SECRET });
+
+    // 1) GraphQL 未解決討論串 + Gemini inlineCommentCount === 1 -> 必須阻擋 failure
+    await store.enqueueDirty(
+      { installationId: 9001, repository: 'acme-corp/checkout-svc', headSha: HEAD_SHA, prNumber: 7, event: 'pull_request' },
+      '11111111-1111-4111-8111-111111111111',
+    );
+    expect((await app.processNextOutboxItem()).conclusion).toBe('failure');
+
+    // 2) 解決 GraphQL 討論串且無行內評論 (inlineCommentCount === 0) -> 通過 success
+    unresolvedGraphqlThread = false;
+    inlinePullComments = [];
+    await store.enqueueDirty(
+      { installationId: 9001, repository: 'acme-corp/checkout-svc', headSha: HEAD_SHA, prNumber: 7, event: 'pull_request_review_thread' },
+      '11111111-1111-4111-8111-222222222222',
+    );
+    expect((await app.processNextOutboxItem()).conclusion).toBe('success');
+
+    // 3) DIRTY 合併衝突或 draft PR 仍必須嚴格 fail closed
+    prMergeable = false;
+    prMergeState = 'dirty';
+    await store.enqueueDirty(
+      { installationId: 9001, repository: 'acme-corp/checkout-svc', headSha: HEAD_SHA, prNumber: 7, event: 'pull_request' },
+      '11111111-1111-4111-8111-333333333333',
+    );
+    expect((await app.processNextOutboxItem()).conclusion).toBe('failure');
+
+    prMergeable = true;
+    prMergeState = 'blocked';
+    prDraft = true;
+    await store.enqueueDirty(
+      { installationId: 9001, repository: 'acme-corp/checkout-svc', headSha: HEAD_SHA, prNumber: 7, event: 'pull_request' },
+      '11111111-1111-4111-8111-444444444444',
+    );
+    expect((await app.processNextOutboxItem()).conclusion).toBe('failure');
+    prDraft = false;
+
+    // 4) Codex 模式：收到 issue_comment webhook 後查出 PR head 並採計頂層配額耗盡留言覆寫先前乾淨摘要
+    currentPolicy = {
+      schemaVersion: 1,
+      baseBranches: ['main'],
+      releaseBranches: [],
+      requiredChecks: [{ name: 'ci/test', appId: 15368 }],
+      review: { kind: 'codex', logins: ['chatgpt-codex-connector[bot]'], minimum: 1 },
+      mergeMethod: 'squash',
+    };
+    const cleanCodexState = JSON.stringify({
+      code_review: {
+        status: 'completed',
+        commit_sha: HEAD_SHA,
+        has_any_findings: false,
+        has_unresolved_findings: false,
+      },
+      security_review: null,
+    });
+    issueComments = [
+      {
+        id: 1,
+        user: { login: 'chatgpt-codex-connector[bot]' },
+        created_at: '2026-12-28T10:00:00Z',
+        updated_at: '2026-12-28T10:00:00Z',
+        body: [
+          '<!-- codex-pull-request-review-summary -->',
+          `<!-- codex-review-state:v1 ${cleanCodexState} -->`,
+          '| Job | Status | Commit |',
+          '| --- | --- | --- |',
+          `| **Code Review** | ✅ **Completed** <relative-time datetime="2026-12-28T10:00:00Z">2026-12-28T10:00:00Z</relative-time> | \`${HEAD_SHA.slice(0, 7)}\` |`,
+        ].join('\n'),
+      },
+      {
+        id: 2,
+        user: { login: 'chatgpt-codex-connector[bot]' },
+        created_at: '2026-12-28T10:05:00Z',
+        updated_at: '2026-12-28T10:05:00Z',
+        body: 'You have reached your Codex usage limits for code reviews.',
+      },
+    ];
+
+    const issueCommentWebhook = Buffer.from(
+      JSON.stringify({
+        action: 'created',
+        installation: { id: 9001 },
+        repository: { full_name: 'acme-corp/checkout-svc' },
+        issue: { number: 7, pull_request: { url: 'https://api.github.com/repos/acme-corp/checkout-svc/pulls/7' } },
+      }),
+      'utf8',
+    );
+    const icRes = await app.handleHttpWebhook(issueCommentWebhook, {
+      'x-github-event': 'issue_comment',
+      'x-github-delivery': '11111111-1111-4111-8111-555555555555',
+      'x-hub-signature-256': signBody(issueCommentWebhook),
+    });
+    expect(icRes.status).toBe(202);
+    expect((await app.processNextOutboxItem()).conclusion).toBe('failure');
+
+    // 5) 預設分支 push 修改 reviewlatch.json -> 扇出重驗所有開放 PR
+    issueComments = [issueComments[0]!];
+    const pushPolicyWebhook = Buffer.from(
+      JSON.stringify({
+        ref: 'refs/heads/main',
+        after: BASE_SHA,
+        forced: false,
+        installation: { id: 9001 },
+        repository: { full_name: 'acme-corp/checkout-svc', default_branch: 'main' },
+        commits: [{ modified: ['.github/reviewlatch.json'], added: [], removed: [] }],
+      }),
+      'utf8',
+    );
+    const pushRes = await app.handleHttpWebhook(pushPolicyWebhook, {
+      'x-github-event': 'push',
+      'x-github-delivery': '11111111-1111-4111-8111-666666666666',
+      'x-hub-signature-256': signBody(pushPolicyWebhook),
+    });
+    expect(pushRes.status).toBe(202);
+    expect((await app.processNextOutboxItem()).conclusion).toBe('success');
+  });
+
+  test('never drops dirty outbox item when POST check-run fails, fences expired zombie leases, handles merge_group head_ref, preserves attempts, reconciles shared-head PRs, and filters webhook redeliveries', async () => {
+    let nowClock = 10_000;
+    let failCheckRunPost = true;
+    let currentHeadForPr7: string | null = HEAD_SHA_2;
+    const patchPayloads: Array<{ path: string; body: Record<string, unknown> }> = [];
+    const redeliveredIds: number[] = [];
+
+    const policy = {
+      schemaVersion: 1,
+      baseBranches: ['main'],
+      releaseBranches: [],
+      requiredChecks: [{ name: 'ci/test', appId: 15368 }],
+      review: { kind: 'approval', logins: ['alice-reviewer'], minimum: 1 },
+      mergeMethod: 'squash',
+    };
+
+    const guidPermanent401 = 'aaaaaaaa-1111-4111-8111-111111111111';
+    const guidSucceeded = 'bbbbbbbb-2222-4222-8222-222222222222';
+    const guidTransient503 = 'cccccccc-3333-4333-8333-333333333333';
+
+    const client = new GitHubAppClient({
+      appId: OWN_APP_ID,
+      privateKeyPem: TEST_PEM,
+      transport: async ({ method, path, body }) => {
+        if (method === 'POST' && path === '/app/installations/9001/access_tokens') {
+          return { status: 201, headers: {}, body: JSON.stringify({ token: 'ghs_tok' }) };
+        }
+        if (method === 'POST' && path === '/repos/acme-corp/checkout-svc/check-runs') {
+          if (failCheckRunPost) {
+            return { status: 503, headers: {}, body: '{"message":"Service Unavailable"}' };
+          }
+          return { status: 201, headers: {}, body: JSON.stringify({ id: 950 }) };
+        }
+        if (method === 'PATCH' && path.startsWith('/repos/acme-corp/checkout-svc/check-runs/')) {
+          patchPayloads.push({ path, body: object(parseStrictJson(body ?? '{}')) });
+          return { status: 200, headers: {}, body: JSON.stringify({ id: 950 }) };
+        }
+        if (method === 'POST' && path === '/graphql') {
+          const gqlBody = object(parseStrictJson(body ?? '{}'));
+          const gqlVars = isPlainObject(gqlBody.variables) ? gqlBody.variables : {};
+          const gqlPr = typeof gqlVars.pr === 'number' ? gqlVars.pr : 7;
+          return { status: 200, headers: {}, body: makeGraphqlThreadsResponse([], false, null, gqlPr) };
+        }
+        if (method === 'GET' && path === '/repos/acme-corp/checkout-svc') {
+          return { status: 200, headers: {}, body: JSON.stringify({ default_branch: 'main' }) };
+        }
+        if (method === 'GET' && path.startsWith('/repos/acme-corp/checkout-svc/contents/reviewlatch.json')) {
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify({
+              encoding: 'base64',
+              content: Buffer.from(JSON.stringify(policy), 'utf8').toString('base64'),
+            }),
+          };
+        }
+        if (method === 'GET' && path.includes('/commits/') && path.includes('/pulls')) {
+          return { status: 200, headers: {}, body: '[]' };
+        }
+        if (method === 'GET' && (path === '/repos/acme-corp/checkout-svc/pulls/7' || path === '/repos/acme-corp/checkout-svc/pulls/8')) {
+          const num = path.endsWith('/8') ? 8 : 7;
+          const prSha = currentHeadForPr7 && num === 7 ? currentHeadForPr7 : HEAD_SHA;
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify({
+              number: num,
+              state: 'open',
+              merged: false,
+              draft: false,
+              user: { login: 'bob-author' },
+              head: { sha: prSha, ref: `feat/p${num}`, repo: { full_name: 'acme-corp/checkout-svc' } },
+              base: { sha: BASE_SHA, ref: 'main', repo: { full_name: 'acme-corp/checkout-svc' } },
+              mergeable: true,
+              mergeable_state: 'clean',
+            }),
+          };
+        }
+        if (method === 'GET' && (path.includes('/pulls/7/reviews') || path.includes('/pulls/8/reviews'))) {
+          const approved = path.includes('/pulls/7/reviews');
+          const prSha = currentHeadForPr7 ?? HEAD_SHA;
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify(
+              approved
+                ? [{ id: 1, user: { login: 'alice-reviewer' }, state: 'APPROVED', commit_id: prSha, submitted_at: '2026-12-28T10:00:00Z', body: '' }]
+                : [],
+            ),
+          };
+        }
+        if (method === 'GET' && path.includes('/check-runs')) {
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify({
+              total_count: 1,
+              check_runs: [{ name: 'ci/test', status: 'completed', conclusion: 'success', app: { id: 15368 } }],
+            }),
+          };
+        }
+        if (method === 'GET' && path.includes('/status')) {
+          return { status: 200, headers: {}, body: JSON.stringify({ total_count: 0, statuses: [] }) };
+        }
+        if (method === 'GET' && (path.includes('/comments') || path.includes('/events'))) {
+          return { status: 200, headers: {}, body: '[]' };
+        }
+        if (method === 'GET' && path.startsWith('/repos/acme-corp/checkout-svc/pulls?state=open')) {
+          if (path.includes('&base=')) {
+            return { status: 200, headers: {}, body: '[]' };
+          }
+          // 兩個開放 PR (#7 與 #8) 共用同一 HEAD_SHA：reconcileOpenPulls 絕不可因合成 UUID 碰撞而漏掉 #8
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify([
+              { number: 7, head: { sha: HEAD_SHA } },
+              { number: 8, head: { sha: HEAD_SHA } },
+            ]),
+          };
+        }
+        if (method === 'GET' && path.startsWith('/app/hook/deliveries')) {
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify([
+              { id: 10, guid: guidPermanent401, status_code: 401, delivered_at: '1970-01-01T00:00:05Z', redelivery: false },
+              { id: 20, guid: guidSucceeded, status_code: 503, delivered_at: '1970-01-01T00:00:06Z', redelivery: false },
+              { id: 21, guid: guidSucceeded, status_code: 202, delivered_at: '1970-01-01T00:00:07Z', redelivery: true },
+              { id: 30, guid: guidTransient503, status_code: 503, delivered_at: '1970-01-01T00:00:08Z', redelivery: false },
+            ]),
+          };
+        }
+        if (method === 'POST' && path.startsWith('/app/hook/deliveries/') && path.endsWith('/attempts')) {
+          const idPart = Number(path.split('/')[4]);
+          redeliveredIds.push(idPart);
+          return { status: 202, headers: {}, body: '{}' };
+        }
+        return { status: 404, headers: {}, body: '{}' };
+      },
+    });
+
+    const dir = mkdtempSync(join(tmpdir(), 'rl-fenced-outbox-'));
+    try {
+      const fileStore = new FileOutboxStore(join(dir, 'outbox.json'));
+      const app = new ServerGateApp({
+        store: fileStore,
+        client,
+        webhookSecret: SECRET,
+        maxAttempts: 2,
+        retryBackoffMs: 100,
+        nowMs: () => nowClock,
+      });
+
+      // 1) POST /check-runs 連續失敗超過 maxAttempts (2) 次時，絕不可刪除 Outbox 項目，且中間 enqueueDirty 不可把 attempts 歸零
+      await fileStore.enqueueDirty(
+        { installationId: 9001, repository: 'acme-corp/checkout-svc', headSha: HEAD_SHA_2, prNumber: 7, event: 'pull_request' },
+        '33333333-1111-4111-8111-111111111111',
+        nowClock,
+      );
+      for (let i = 1; i <= 4; i++) {
+        const r = await app.processNextOutboxItem();
+        expect(r.conclusion).toBe('requeued');
+        nowClock += 100_000;
+      }
+      await fileStore.enqueueDirty(
+        { installationId: 9001, repository: 'acme-corp/checkout-svc', headSha: HEAD_SHA_2, prNumber: 7, event: 'pull_request' },
+        '33333333-1111-4111-8111-222222222222',
+        nowClock,
+      );
+      const inspectClaim = await fileStore.claimNext(nowClock, 1_000);
+      expect(inspectClaim).not.toBeNull();
+      expect(inspectClaim!.attempts).toBeGreaterThanOrEqual(4);
+      expect(inspectClaim!.needsInvalidation).toBe(true);
+      // 讓剛才手動觀察的租約過期，恢復 POST check-runs 後即可順利完成
+      nowClock += 5_000;
+      failCheckRunPost = false;
+      const recovered = await app.processNextOutboxItem();
+      expect(recovered.conclusion).toBe('success');
+      currentHeadForPr7 = null;
+
+      // 2) merge_group：從 head_ref 解出 PR #7 並通過；若 head_ref 無法解析出 PR 編號則回報 merge_group_unresolvable 而非 closed
+      const mgResolvedBody = Buffer.from(
+        JSON.stringify({
+          action: 'checks_requested',
+          installation: { id: 9001 },
+          repository: { full_name: 'acme-corp/checkout-svc' },
+          merge_group: {
+            head_sha: MERGE_GROUP_SHA,
+            base_ref: 'refs/heads/main',
+            head_ref: `refs/heads/gh-readonly-queue/main/pr-7-${HEAD_SHA}`,
+          },
+        }),
+        'utf8',
+      );
+      await app.handleHttpWebhook(mgResolvedBody, {
+        'x-github-event': 'merge_group',
+        'x-github-delivery': '44444444-1111-4111-8111-111111111111',
+        'x-hub-signature-256': signBody(mgResolvedBody),
+      });
+      expect((await app.processNextOutboxItem()).conclusion).toBe('success');
+
+      const unresolvableMgSha = 'dddddddddddddddddddddddddddddddddddddddd';
+      const mgUnresolvableBody = Buffer.from(
+        JSON.stringify({
+          action: 'checks_requested',
+          installation: { id: 9001 },
+          repository: { full_name: 'acme-corp/checkout-svc' },
+          merge_group: {
+            head_sha: unresolvableMgSha,
+            base_ref: 'refs/heads/main',
+            head_ref: 'refs/heads/unknown-queue-format',
+          },
+        }),
+        'utf8',
+      );
+      await app.handleHttpWebhook(mgUnresolvableBody, {
+        'x-github-event': 'merge_group',
+        'x-github-delivery': '44444444-1111-4111-8111-222222222222',
+        'x-hub-signature-256': signBody(mgUnresolvableBody),
+      });
+      patchPayloads.length = 0;
+      expect((await app.processNextOutboxItem()).conclusion).toBe('failure');
+      const mgPatchOut = isPlainObject(patchPayloads[0]?.body.output) ? patchPayloads[0]!.body.output : {};
+      expect(String(mgPatchOut.summary ?? '')).toContain('merge_group_unresolvable');
+      expect(String(mgPatchOut.summary ?? '')).not.toContain('Blocked reasons: closed');
+
+      // 3) reconcileOpenPulls：PR #7 (已通過審查) 與 PR #8 (未審查) 共用同一 HEAD_SHA，合成 UUID 含 pr.number 不碰撞，故整體必須 fail closed
+      const enqueuedCount = await app.reconcileOpenPulls(9001, 'acme-corp/checkout-svc');
+      expect(enqueuedCount).toBe(2);
+      expect((await app.processNextOutboxItem()).conclusion).toBe('failure');
+
+      // 4) pollAndRedeliverFailedWebhooks：僅重送暫時性 503 (id: 30)，跳過永久性 401 (id: 10) 與已 202 成功之 GUID (id: 20/21)
+      nowClock = 20_000;
+      const redelivered = await app.pollAndRedeliverFailedWebhooks(60_000);
+      expect(redelivered).toBe(1);
+      expect(redeliveredIds).toEqual([30]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('fences expired zombie leases in OutboxStore, paginates open pulls and Link-cursor deliveries, and fails closed on GraphQL errors', async () => {
+    const store = new InMemoryOutboxStore();
+    await store.enqueueDirty(
+      { installationId: 9001, repository: 'acme-corp/checkout-svc', headSha: HEAD_SHA, prNumber: 7, event: 'pull_request' },
+      '55555555-1111-4111-8111-111111111111',
+      1_000,
+    );
+    const claim1 = await store.claimNext(1_000, 5_000);
+    expect(claim1).not.toBeNull();
+    expect(await store.recordInProgress(claim1!.key, claim1!.leaseToken!, 801, claim1!.dirtySeq, 1_500)).toBe(true);
+
+    // 租約逾時後由第 2 位 Worker 接手；舊 Worker 的圍欄驗證必須回傳 stale_lease
+    const claim2 = await store.claimNext(7_000, 5_000);
+    expect(claim2).not.toBeNull();
+    expect(claim2!.leaseEpoch).toBe(2);
+    expect(
+      await store.verifyFenceBeforeComplete(claim1!.key, claim1!.leaseToken!, claim1!.dirtySeq, 801, 7_500),
+    ).toBe('stale_lease');
+
+    const paginatedClient = new GitHubAppClient({
+      appId: OWN_APP_ID,
+      privateKeyPem: TEST_PEM,
+      transport: async ({ method, path }) => {
+        if (method === 'GET' && path.includes('/pulls?state=open') && path.includes('page=1')) {
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify([{ number: 1, head: { sha: HEAD_SHA } }, { number: 2, head: { sha: HEAD_SHA_2 } }]),
+          };
+        }
+        if (method === 'GET' && path.includes('/pulls?state=open') && path.includes('page=2')) {
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify([{ number: 3, head: { sha: MERGE_GROUP_SHA } }]),
+          };
+        }
+        if (method === 'GET' && path === '/app/hook/deliveries?per_page=100') {
+          return {
+            status: 200,
+            headers: { link: '<https://api.github.com/app/hook/deliveries?per_page=100&cursor=v1_next>; rel="next"' },
+            body: JSON.stringify([
+              { id: 101, guid: '66666666-1111-4111-8111-111111111111', status_code: 503, delivered_at: '2026-12-28T10:00:00Z', redelivery: false },
+            ]),
+          };
+        }
+        if (method === 'GET' && path === '/app/hook/deliveries?per_page=100&cursor=v1_next') {
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify([
+              { id: 102, guid: '66666666-1111-4111-8111-222222222222', status_code: 202, delivered_at: '2026-12-28T09:59:00Z', redelivery: false },
+            ]),
+          };
+        }
+        if (method === 'POST' && path === '/graphql') {
+          return { status: 200, headers: {}, body: JSON.stringify({ errors: [{ message: 'GraphQL rate limited' }] }) };
+        }
+        return { status: 200, headers: {}, body: JSON.stringify({ number: 7, state: 'open', merged: false, draft: false, user: { login: 'bob' }, head: { sha: HEAD_SHA, ref: 'f', repo: { full_name: 'acme-corp/checkout-svc' } }, base: { sha: BASE_SHA, ref: 'main', repo: { full_name: 'acme-corp/checkout-svc' } }, mergeable: true, mergeable_state: 'clean' }) };
+      },
+    });
+
+    const openPulls = await paginatedClient.listRecentOpenPulls('acme-corp/checkout-svc', 'ghs_tok', 2);
+    expect(openPulls.map((p) => p.number)).toEqual([1, 2, 3]);
+    const deliveries = await paginatedClient.listRecentDeliveries();
+    expect(deliveries.map((d) => d.id)).toEqual([101, 102]);
+    await expect(paginatedClient.postGraphql('query { viewer { login } }', {}, 'ghs_tok')).rejects.toThrow();
   });
 });

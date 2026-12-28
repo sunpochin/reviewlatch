@@ -1,5 +1,6 @@
 // 檔案用途：提供 Gitea REST v1 唯讀證據蒐集（AsyncForgeReader）與 head_commit_id 鎖定合併（AsyncForgeAdapter）；所在層：平台配接器層（不匯入至 src/index.ts）；主要關聯：src/adapters/contract.ts、src/adapters/http.ts、docs/rfc-gitlab-gitea-adapter.md。
 import {
+  ForgeContractError,
   normalizeAllowedHost,
   validateRepositoryPath,
   type AsyncForgeAdapter,
@@ -8,6 +9,8 @@ import {
   type RevisionIdentity,
   type SnapshotCollectOptions,
 } from './contract.ts';
+
+export { ForgeContractError };
 import { StrictHttpClient, type HttpResponse } from './http.ts';
 import { OperationError } from '../github.ts';
 import {
@@ -279,12 +282,26 @@ export class GiteaForgeReader implements AsyncForgeReader {
     ]);
 
     const commentRows: Record<string, unknown>[] = [];
+    const perReviewCommentCounts = new Map<number, number>();
     for (const r of reviewRows) {
-      if (typeof r.comments_count === 'number' && r.comments_count > 0 && typeof r.id === 'number') {
+      // 缺漏或畸形的 review.id / comments_count 一律 fail closed，禁止靜默跳過行內評論抓取。
+      if (typeof r.id !== 'number' || !Number.isSafeInteger(r.id) || r.id < 1) {
+        throw new ForgeContractError('gitea', 'review.id');
+      }
+      if (typeof r.comments_count !== 'number' || !Number.isSafeInteger(r.comments_count) || r.comments_count < 0) {
+        throw new ForgeContractError('gitea', 'review.comments_count');
+      }
+      if (r.comments_count > 0) {
         const perReviewComments = await this.fetchPaginated(
           `/api/v1/repos/${repo}/pulls/${prNumber}/reviews/${r.id}/comments`,
         );
+        if (perReviewComments.length < r.comments_count) {
+          throw new ForgeContractError('gitea', 'review.comments_count.shortfall');
+        }
+        perReviewCommentCounts.set(r.id, perReviewComments.length);
         commentRows.push(...perReviewComments);
+      } else {
+        perReviewCommentCounts.set(r.id, 0);
       }
     }
 
@@ -292,6 +309,7 @@ export class GiteaForgeReader implements AsyncForgeReader {
     for (const r of reviewRows) {
       const mapped = mapGiteaReviewState(r.state);
       if (mapped === 'PENDING') continue;
+      const reviewId = integer(r.id, 'review.id', 1);
       const rUser = object(r.user, 'review.user');
       const login = assertAsciiLogin(rUser.login, 'review.user.login');
       const at = nonBlankString(r.submitted_at, 'review.submitted_at');
@@ -305,7 +323,14 @@ export class GiteaForgeReader implements AsyncForgeReader {
         commit = r.stale === true && mapped !== 'CHANGES_REQUESTED' ? UNKNOWN_COMMIT_SHA : parsedSha;
       }
       const body = typeof r.body === 'string' ? r.body : '';
-      reviews.push({ login, state: mapped, commit, body, at });
+      reviews.push({
+        login,
+        state: mapped,
+        commit,
+        body,
+        at,
+        inlineCommentCount: perReviewCommentCounts.get(reviewId) ?? 0,
+      });
     }
 
     const checks: Check[] = statusRows.map((s) => ({
@@ -316,12 +341,20 @@ export class GiteaForgeReader implements AsyncForgeReader {
 
     const threads: Thread[] = [];
     for (const c of commentRows) {
-      // Gitea 評論若含明確布林 resolved 則直接映射；若無 resolved 欄位且為非審查結案型評論則預設未結案 fail closed。
+      const commentId = String(integer(c.id, 'comment.id'));
+      const commentPath = typeof c.path === 'string' && c.path.length ? c.path : 'unknown';
+      // Gitea 評論若含明確布林 resolved 則直接映射；缺少布林 resolved 欄位時一律預設 false（未結案 fail closed）。
       if (typeof c.resolved === 'boolean') {
         threads.push({
-          id: String(integer(c.id, 'comment.id')),
+          id: commentId,
           resolved: c.resolved,
-          path: typeof c.path === 'string' && c.path.length ? c.path : 'unknown',
+          path: commentPath,
+        });
+      } else {
+        threads.push({
+          id: commentId,
+          resolved: false,
+          path: commentPath,
         });
       }
     }

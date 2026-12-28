@@ -14,6 +14,18 @@ import type { Policy } from '../policy.ts';
 export const FORGE_KINDS = ['github', 'gitlab', 'gitea'] as const;
 export type ForgeKind = (typeof FORGE_KINDS)[number];
 
+export class ForgeContractError extends Error {
+  // 顯式宣告欄位而非使用建構子參數屬性，確保 Node >= 22.6 strip-types 原生相容。
+  public readonly forge: ForgeKind;
+  public readonly field: string;
+  constructor(forge: ForgeKind, field: string, message?: string) {
+    super(message ?? `${forge} contract violation: ${field}`);
+    this.name = 'ForgeContractError';
+    this.forge = forge;
+    this.field = field;
+  }
+}
+
 export type RevisionState = 'OPEN' | 'CLOSED' | 'MERGED';
 
 export type RevisionIdentity = {

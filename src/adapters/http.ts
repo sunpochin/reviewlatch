@@ -19,6 +19,7 @@ export type HttpResponse = {
 
 export type HttpTransportOptions = {
   readonly allowedHosts: readonly string[];
+  readonly allowedPorts?: readonly number[];
   readonly timeoutMs?: number;
   readonly maxBytes?: number;
   readonly resolveHost?: DnsResolveFn;
@@ -89,9 +90,8 @@ function isSpecialPurposeIpv4Int(ipInt: number): boolean {
 }
 
 function expandIpv6Words(rawIp: string): number[] | null {
-  const zoneIdx = rawIp.indexOf('%');
-  const ip = zoneIdx >= 0 ? rawIp.slice(0, zoneIdx) : rawIp;
-  if (!ip) return null;
+  if (!rawIp || rawIp.includes('%')) return null;
+  const ip = rawIp;
 
   const halves = ip.split('::');
   if (halves.length > 2) return null;
@@ -127,39 +127,41 @@ function expandIpv6Words(rawIp: string): number[] | null {
 }
 
 export function isGlobalPublicUnicastIp(rawIp: string): boolean {
-  const family = isIP(rawIp);
+  if (typeof rawIp !== 'string') return false;
+  const trimmed = rawIp.trim();
+  // 嚴格拒絕前後空白與 IPv6 Zone ID（%eth0 / %lo0），避免 Node isIP() 放行帶介面索引之鏈路或本機位址。
+  if (!trimmed.length || trimmed !== rawIp || trimmed.includes('%')) return false;
+
+  const family = isIP(trimmed);
   if (family === 4) {
-    const v4 = parseIpv4Int(rawIp);
+    const v4 = parseIpv4Int(trimmed);
     return v4 !== null && !isSpecialPurposeIpv4Int(v4);
   }
   if (family === 6) {
-    const words = expandIpv6Words(rawIp);
+    const words = expandIpv6Words(trimmed);
     if (!words) return false;
     const isAllZero = words.every((w) => w === 0);
     // ::/128 與 ::1/128
     if (isAllZero || (words.slice(0, 7).every((w) => w === 0) && words[7] === 1)) return false;
-    // ::/96 (IPv4-compatible)、::ffff:0:0/96 (IPv4-mapped) 與 ::ffff:0:0:0/96 (SIIT IPv4-translated)
+    // 依 RFC §5 無條件封鎖 IPv4 相容／映射／轉譯過渡前綴（::/96、::ffff:0:0/96、::ffff:0:0:0/96），防止 NAT/轉譯器繞過。
     const prefixZero96 = words.slice(0, 6).every((w) => w === 0);
     const isV4Mapped = words.slice(0, 5).every((w) => w === 0) && words[5] === 0xffff;
     const isSiitTranslated = words.slice(0, 4).every((w) => w === 0) && words[4] === 0xffff && words[5] === 0;
     if (prefixZero96 || isV4Mapped || isSiitTranslated) {
-      const embeddedV4 = ((words[6]! << 16) | words[7]!) >>> 0;
-      return !isSpecialPurposeIpv4Int(embeddedV4);
+      return false;
     }
     // Discard-only 100::/64 (RFC 6666)
     if (words[0] === 0x0100 && words[1] === 0 && words[2] === 0 && words[3] === 0) return false;
-    // NAT64 well-known prefix 64:ff9b::/96 與 local-use 64:ff9b:1::/48 (RFC 8215)
+    // 依 RFC §5 無條件封鎖 NAT64 well-known prefix 64:ff9b::/96 與 local-use 64:ff9b:1::/48 (RFC 8215)
     if (words[0] === 0x0064 && words[1] === 0xff9b && words[2] === 0 && words[3] === 0 && words[4] === 0 && words[5] === 0) {
-      const embeddedV4 = ((words[6]! << 16) | words[7]!) >>> 0;
-      return !isSpecialPurposeIpv4Int(embeddedV4);
+      return false;
     }
     if (words[0] === 0x0064 && words[1] === 0xff9b && words[2] === 0x0001) return false;
-    // 6to4 2002::/16 內嵌 IPv4
+    // 依 RFC §5 無條件封鎖 6to4 2002::/16 過渡前綴
     if (words[0] === 0x2002) {
-      const embeddedV4 = ((words[1]! << 16) | words[2]!) >>> 0;
-      return !isSpecialPurposeIpv4Int(embeddedV4);
+      return false;
     }
-    // 2001::/23 IETF Protocol Assignments (含 Teredo 2001::/32、Benchmarking 2001:2::/48)、ORCHID/ORCHIDv2 (2001:10::/28, 2001:20::/28) 與 Documentation 2001:db8::/32
+    // 2001::/23 IETF Protocol Assignments (含 Teredo 2001:0000::/32、Benchmarking 2001:2::/48)、ORCHID/ORCHIDv2 (2001:10::/28, 2001:20::/28) 與 Documentation 2001:db8::/32
     if (words[0] === 0x2001) {
       const w1 = words[1]!;
       if ((w1 & 0xfe00) === 0x0000 || (w1 & 0xfff0) === 0x0010 || (w1 & 0xfff0) === 0x0020 || w1 === 0x0db8) {
@@ -194,6 +196,7 @@ function normalizeHeaders(raw: http.IncomingHttpHeaders): Record<string, string>
 
 export class StrictHttpClient {
   private readonly allowedHosts: readonly string[];
+  private readonly allowedPorts: readonly number[];
   private readonly timeoutMs: number;
   private readonly maxBytes: number;
   private readonly resolveHost: DnsResolveFn;
@@ -204,6 +207,18 @@ export class StrictHttpClient {
       throw new InputError('allowedHosts');
     }
     this.allowedHosts = options.allowedHosts.map((h) => normalizeAllowedHost(h, options.allowedHosts));
+    const rawPorts = options.allowedPorts ?? [443];
+    if (!Array.isArray(rawPorts) || rawPorts.length === 0) {
+      throw new InputError('allowedPorts');
+    }
+    const validPorts: number[] = [];
+    for (const p of rawPorts) {
+      if (typeof p !== 'number' || !Number.isSafeInteger(p) || p < 1 || p > 65535) {
+        throw new InputError('allowedPorts');
+      }
+      if (!validPorts.includes(p)) validPorts.push(p);
+    }
+    this.allowedPorts = validPorts;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
     this.maxBytes = options.maxBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
     this.resolveHost = options.resolveHost ?? defaultDnsResolve;
@@ -214,6 +229,11 @@ export class StrictHttpClient {
     if (!input.path.startsWith('/') || input.path.includes('..') || /[\x00-\x1f\x7f\s]/.test(input.path)) {
       throw new InputError('path');
     }
+    if (input.port !== undefined) {
+      if (typeof input.port !== 'number' || !Number.isSafeInteger(input.port) || input.port < 1 || input.port > 65535) {
+        throw new InputError('port');
+      }
+    }
     const method = input.method ?? 'GET';
 
     // 僅限本機整合測試顯式啟用 allowInsecureTestLoopback 且主機為 127.0.0.1 / localhost 時，才允許本機明文迴路連線。
@@ -221,12 +241,19 @@ export class StrictHttpClient {
     let tlsServername: string | undefined;
     let hostHeader: string;
     let useHttp = false;
+    let port: number;
 
     if (this.allowInsecureTestLoopback && (input.host === '127.0.0.1' || input.host === 'localhost')) {
       connectIp = '127.0.0.1';
-      hostHeader = input.port ? `${input.host}:${input.port}` : input.host;
+      port = input.port ?? 80;
+      hostHeader = input.port !== undefined ? `${input.host}:${port}` : input.host;
       useHttp = true;
     } else {
+      port = input.port ?? 443;
+      // 生產連線強制鎖定 443（或顯式配置的 allowedPorts），阻絕跨連接埠探測內部服務。
+      if (!this.allowedPorts.includes(port)) {
+        throw new HttpTransportError('ssrfBlocked', `Disallowed outbound port ${port}`);
+      }
       const canonicalHost = normalizeAllowedHost(input.host, this.allowedHosts);
       const ips = await this.resolveHost(canonicalHost);
       if (!ips.length) {
@@ -240,18 +267,21 @@ export class StrictHttpClient {
       }
       connectIp = ips[0]!;
       tlsServername = canonicalHost;
-      hostHeader = input.port ? `${canonicalHost}:${input.port}` : canonicalHost;
+      hostHeader = port === 443 ? canonicalHost : `${canonicalHost}:${port}`;
     }
 
-    const reqHeaders: Record<string, string> = {
-      ...(input.headers ?? {}),
-      Host: hostHeader,
-    };
+    // 先剔除呼叫端可能夾帶的任何大小寫 host 標頭，防止重複或偽造 Host 標頭繞過白名單主機綁定。
+    const reqHeaders: Record<string, string> = {};
+    if (input.headers) {
+      for (const [k, v] of Object.entries(input.headers)) {
+        if (k.toLowerCase() === 'host') continue;
+        reqHeaders[k] = v;
+      }
+    }
+    reqHeaders.Host = hostHeader;
     if (input.body !== undefined && !Object.keys(reqHeaders).some((k) => k.toLowerCase() === 'content-length')) {
       reqHeaders['Content-Length'] = String(Buffer.byteLength(input.body, 'utf8'));
     }
-
-    const port = input.port ?? (useHttp ? 80 : 443);
 
     return await new Promise<HttpResponse>((resolvePromise, rejectPromise) => {
       let settled = false;

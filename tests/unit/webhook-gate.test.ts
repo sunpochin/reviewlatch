@@ -177,6 +177,25 @@ describe('pure SHA-256, HMAC-SHA256, UTF-8, and signature verification', () => {
         deliveryIdHeader: DELIVERY_1,
       }),
     ).toEqual({ ok: false, status: 401, code: 'signature_mismatch' });
+
+    // 未授權探測即使同時缺少或帶無效 X-GitHub-Delivery，也必須優先回傳 401 而非 400
+    expect(
+      verifyGitHubWebhookSignature({
+        secret: TEST_SECRET,
+        rawBody,
+        signature256Header: undefined,
+        deliveryIdHeader: undefined,
+      }),
+    ).toEqual({ ok: false, status: 401, code: 'missing_or_malformed_signature' });
+
+    expect(
+      verifyGitHubWebhookSignature({
+        secret: TEST_SECRET,
+        rawBody,
+        signature256Header: 'sha256=' + '0'.repeat(64),
+        deliveryIdHeader: 'not-a-uuid',
+      }),
+    ).toEqual({ ok: false, status: 401, code: 'signature_mismatch' });
   });
 });
 
@@ -391,7 +410,7 @@ describe('classifyGitHubWebhook', () => {
       forced: false,
     });
 
-    // merge_group.checks_requested
+    // merge_group.checks_requested（無 head_ref 與含 gh-readonly-queue head_ref）
     expect(
       classifyGitHubWebhook({
         eventName: 'merge_group',
@@ -408,8 +427,60 @@ describe('classifyGitHubWebhook', () => {
       }),
     ).toMatchObject({
       kind: 'enqueue_dirty',
-      target: { targetKind: 'merge_group', headSha: HEAD_SHA, baseBranch: 'main' },
+      target: { targetKind: 'merge_group', headSha: HEAD_SHA, baseBranch: 'main', prNumbers: [] },
     });
+
+    expect(
+      classifyGitHubWebhook({
+        eventName: 'merge_group',
+        deliveryId: DELIVERY_3,
+        ownAppId: OWN_APP_ID,
+        rawBody: encodeUtf8Strict(
+          JSON.stringify({
+            action: 'checks_requested',
+            installation: { id: 9001 },
+            repository: { full_name: 'acme-corp/billing-api' },
+            merge_group: {
+              head_sha: HEAD_SHA,
+              base_ref: 'refs/heads/release/2026',
+              head_ref: `refs/heads/gh-readonly-queue/release/2026/pr-108-${PREV_SHA}`,
+            },
+          }),
+        ),
+      }),
+    ).toMatchObject({
+      kind: 'enqueue_dirty',
+      target: { targetKind: 'merge_group', headSha: HEAD_SHA, baseBranch: 'release/2026', prNumbers: [108] },
+    });
+
+    // pull_request_review / comment / thread 缺少 head.repo 或 base.repo 時必須 fail closed 標記 isFork: true
+    for (const reviewEvent of [
+      'pull_request_review',
+      'pull_request_review_comment',
+      'pull_request_review_thread',
+    ] as const) {
+      const classifiedReview = classifyGitHubWebhook({
+        eventName: reviewEvent,
+        deliveryId: DELIVERY_1,
+        ownAppId: OWN_APP_ID,
+        rawBody: encodeUtf8Strict(
+          JSON.stringify({
+            action: 'submitted',
+            installation: { id: 9001 },
+            repository: { full_name: 'acme-corp/billing-api' },
+            pull_request: {
+              number: 42,
+              head: { sha: HEAD_SHA, repo: null },
+              base: { ref: 'main', repo: { id: 100 } },
+            },
+          }),
+        ),
+      });
+      expect(classifiedReview).toMatchObject({
+        kind: 'enqueue_dirty',
+        target: { prNumbers: [42], isFork: true },
+      });
+    }
   });
 });
 
@@ -595,6 +666,63 @@ describe('durable dirty outbox, pre-read invalidation retries, rate-limit headro
       conclusion: 'failure',
       reason: 'snapshot_retries_exhausted',
     });
+  });
+
+  test('retains >128 delivery IDs across full 24h TTL window, prunes entries older than 24h, supports legacy snapshots, and fails closed at capacity cap', () => {
+    const makeUuid = (idx: number): string =>
+      `00000000-0000-4000-8000-${idx.toString(16).padStart(12, '0')}`;
+
+    let current = upsertDirtyTarget(null, {
+      deliveryId: makeUuid(1),
+      target: SAMPLE_TARGET,
+      nowMs: 1_000,
+    }).state;
+
+    for (let i = 2; i <= 200; i++) {
+      current = upsertDirtyTarget(current, {
+        deliveryId: makeUuid(i),
+        target: SAMPLE_TARGET,
+        nowMs: 1_000 + i,
+      }).state;
+    }
+
+    // 超過舊版 128 筆上限後，24 小時內的第 1 筆投遞仍必須被識別為重複，不得靜默驅逐
+    const replayFirstWithin24h = upsertDirtyTarget(current, {
+      deliveryId: makeUuid(1),
+      target: SAMPLE_TARGET,
+      nowMs: 50_000,
+    });
+    expect(replayFirstWithin24h.duplicateDelivery).toBe(true);
+    expect(current.seenDeliveryIds.length).toBe(200);
+
+    // 超過 24 小時後，舊投遞紀錄應被修剪清理
+    const after24h = 1_000 + 24 * 60 * 60 * 1_000 + 5_000;
+    const postWindow = upsertDirtyTarget(current, {
+      deliveryId: makeUuid(999),
+      target: SAMPLE_TARGET,
+      nowMs: after24h,
+    });
+    expect(postWindow.duplicateDelivery).toBe(false);
+    expect(postWindow.state.seenDeliveryIds).toEqual([makeUuid(999)]);
+
+    // 向下相容不含 seenDeliveries 時間戳表的舊版快照
+    const legacyState = { ...postWindow.state, seenDeliveries: undefined };
+    const legacyDup = upsertDirtyTarget(legacyState, {
+      deliveryId: makeUuid(999),
+      target: SAMPLE_TARGET,
+      nowMs: after24h + 100,
+    });
+    expect(legacyDup.duplicateDelivery).toBe(true);
+
+    // 24 小時內達到硬上限時必須 fail closed 拋出 InputError 而非驅逐未過期紀錄
+    expect(() =>
+      upsertDirtyTarget(current, {
+        deliveryId: makeUuid(500),
+        target: SAMPLE_TARGET,
+        nowMs: 50_000,
+        maxSeenDeliveries: 200,
+      }),
+    ).toThrow(InputError);
   });
 });
 

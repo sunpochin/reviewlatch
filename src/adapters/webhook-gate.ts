@@ -12,11 +12,13 @@ import { validateRepositoryPath } from './contract.ts';
 export const DEFAULT_MAX_WEBHOOK_BODY_BYTES = 5 * 1024 * 1024;
 export const HARD_MAX_WEBHOOK_BODY_BYTES = 25 * 1024 * 1024;
 export const MIN_WEBHOOK_SECRET_BYTES = 16;
-export const DEFAULT_SEEN_DELIVERY_CAPACITY = 128;
+export const DEFAULT_DELIVERY_IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1_000;
+export const DEFAULT_SEEN_DELIVERY_CAPACITY = 65_536;
 
 const DELIVERY_UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 const GIT_SHA40_RE = /^[0-9a-fA-F]{40}$/;
 const SIGNATURE_256_HEADER_RE = /^sha256=([0-9a-f]{64})$/;
+const MERGE_GROUP_HEAD_REF_PR_RE = /^(?:refs\/heads\/)?gh-readonly-queue\/.+\/pr-([1-9]\d*)-[0-9a-fA-F]{7,64}$/;
 const POLICY_PATHS = new Set(['reviewlatch.json', '.github/reviewlatch.json']);
 const PERMANENT_DELIVERY_HTTP_CODES = new Set([400, 401, 403, 404, 410, 422]);
 
@@ -190,6 +192,7 @@ export type OutboxTargetState = {
   readonly snapshotReadEligibleAtMs: number;
   readonly operatorAlertRequired: boolean;
   readonly seenDeliveryIds: readonly string[];
+  readonly seenDeliveries?: Readonly<Record<string, number>>;
 };
 
 export type UpsertDirtyInput = {
@@ -197,6 +200,8 @@ export type UpsertDirtyInput = {
   readonly target: DirtyTargetDescriptor;
   readonly nowMs: number;
   readonly retryPolicy?: OutboxRetryPolicy;
+  readonly deliveryRetentionMs?: number;
+  readonly maxSeenDeliveries?: number;
 };
 
 export type UpsertDirtyResult = {
@@ -561,15 +566,7 @@ export function verifyGitHubWebhookSignature(
     return { ok: false, status: 500, code: 'invalid_secret_config' };
   }
 
-  if (
-    typeof options.deliveryIdHeader !== 'string'
-    || !DELIVERY_UUID_RE.test(options.deliveryIdHeader)
-  ) {
-    return { ok: false, status: 400, code: 'missing_or_invalid_delivery_id' };
-  }
-  const deliveryId = options.deliveryIdHeader.toLowerCase();
-
-  // 先攔截超大 payload 再計算 HMAC，避免惡意大請求耗盡 CPU。
+  // 先攔截超大 payload，再驗證 HMAC-SHA256 簽章；簽章通過後才檢查 X-GitHub-Delivery，確保未授權探測永遠回傳 401 而非 400。
   if (!(options.rawBody instanceof Uint8Array) || options.rawBody.byteLength > maxBodyBytes) {
     return { ok: false, status: 413, code: 'payload_too_large' };
   }
@@ -593,6 +590,14 @@ export function verifyGitHubWebhookSignature(
     return { ok: false, status: 401, code: 'signature_mismatch' };
   }
 
+  if (
+    typeof options.deliveryIdHeader !== 'string'
+    || !DELIVERY_UUID_RE.test(options.deliveryIdHeader)
+  ) {
+    return { ok: false, status: 400, code: 'missing_or_invalid_delivery_id' };
+  }
+  const deliveryId = options.deliveryIdHeader.toLowerCase();
+
   return { ok: true, deliveryId };
 }
 
@@ -601,7 +606,7 @@ function assertCleanEventName(value: unknown, field = 'eventName'): string {
     typeof value !== 'string'
     || value.length === 0
     || value.length > 64
-    || !/^[a-z_]+$/.test(value)
+    || !/^[a-z][a-z0-9_]*$/.test(value)
   ) {
     throw new InputError(field);
   }
@@ -780,7 +785,8 @@ export function classifyGitHubWebhook(options: {
       isPlainObject(pr.base) && isPlainObject(pr.base.repo) && typeof pr.base.repo.id === 'number'
         ? pr.base.repo.id
         : null;
-    const isFork = headRepoId !== null && baseRepoId !== null ? headRepoId !== baseRepoId : false;
+    // 若 head.repo 或 base.repo 缺漏（例如已刪除之 fork 倉庫回傳 null），一律 fail closed 視為跨倉庫 fork 啟用讀取冷卻保護。
+    const isFork = headRepoId === null || baseRepoId === null || headRepoId !== baseRepoId;
 
     return {
       kind: 'enqueue_dirty',
@@ -883,6 +889,15 @@ export function classifyGitHubWebhook(options: {
     const baseBranch = rawBaseRef.startsWith('refs/heads/')
       ? rawBaseRef.slice('refs/heads/'.length)
       : rawBaseRef || null;
+    const rawHeadRef = typeof payload.merge_group.head_ref === 'string' ? payload.merge_group.head_ref : '';
+    const headRefMatch = MERGE_GROUP_HEAD_REF_PR_RE.exec(rawHeadRef);
+    const extractedPrs: number[] = [];
+    if (headRefMatch && headRefMatch[1] !== undefined) {
+      const parsedPr = Number(headRefMatch[1]);
+      if (Number.isSafeInteger(parsedPr) && parsedPr >= 1) {
+        extractedPrs.push(parsedPr);
+      }
+    }
     return {
       kind: 'enqueue_dirty',
       deliveryId,
@@ -892,7 +907,7 @@ export function classifyGitHubWebhook(options: {
         installationId,
         repository,
         headSha,
-        prNumbers: [],
+        prNumbers: extractedPrs,
         supersededHeadSha: null,
         baseBranch,
         actorLogin,
@@ -985,6 +1000,18 @@ export function upsertDirtyTarget(
   const repository = validateRepositoryPath('github', target.repository, 'target.repository');
   const headSha = assertGitSha40(target.headSha, 'target.headSha');
 
+  const retentionMs = integer(
+    input.deliveryRetentionMs ?? DEFAULT_DELIVERY_IDEMPOTENCY_TTL_MS,
+    'deliveryRetentionMs',
+    1_000,
+  );
+  const maxSeenDeliveries = integer(
+    input.maxSeenDeliveries ?? DEFAULT_SEEN_DELIVERY_CAPACITY,
+    'maxSeenDeliveries',
+    1,
+  );
+
+  const activeDeliveries = new Map<string, number>();
   if (previous !== null) {
     if (
       previous.installationId !== installationId
@@ -993,14 +1020,33 @@ export function upsertDirtyTarget(
     ) {
       throw new InputError('target.identityMismatch');
     }
-    if (previous.seenDeliveryIds.includes(deliveryId)) {
+    // 優先依據帶時間戳的 seenDeliveries 保留完整 24h 視窗並修剪逾時項目；若收到僅含 seenDeliveryIds 的舊快照則向下相容視為當前時間。
+    if (isPlainObject(previous.seenDeliveries)) {
+      for (const [rawId, rawTs] of Object.entries(previous.seenDeliveries)) {
+        const normId = rawId.toLowerCase();
+        const ts = integer(rawTs, 'seenDeliveries.timestamp', 0);
+        if (nowMs - ts <= retentionMs) {
+          activeDeliveries.set(normId, ts);
+        }
+      }
+    } else {
+      for (const rawId of previous.seenDeliveryIds) {
+        activeDeliveries.set(rawId.toLowerCase(), nowMs);
+      }
+    }
+
+    if (activeDeliveries.has(deliveryId)) {
       return { state: previous, duplicateDelivery: true };
     }
   }
 
-  const nextDeliveryIds = previous === null
-    ? [deliveryId]
-    : [...previous.seenDeliveryIds.slice(-(DEFAULT_SEEN_DELIVERY_CAPACITY - 1)), deliveryId];
+  // 若 24 小時視窗內的活躍去重紀錄已達硬上限，絕不靜默驅逐尚未過期的 deliveryId，直接 fail closed 拒絕寫入。
+  if (activeDeliveries.size >= maxSeenDeliveries) {
+    throw new InputError('seenDeliveries.capacityExceeded');
+  }
+  activeDeliveries.set(deliveryId, nowMs);
+  const nextDeliveryIds = [...activeDeliveries.keys()];
+  const nextSeenDeliveries = Object.fromEntries(activeDeliveries);
 
   const readCooldown = target.isFork ? integer(retryPolicy.forkReadCooldownMs, 'retryPolicy.forkReadCooldownMs', 0) : 0;
   const nextReadEligible = Math.max(previous?.snapshotReadEligibleAtMs ?? 0, nowMs + readCooldown);
@@ -1031,6 +1077,7 @@ export function upsertDirtyTarget(
         snapshotReadEligibleAtMs: nextReadEligible,
         operatorAlertRequired: false,
         seenDeliveryIds: nextDeliveryIds,
+        seenDeliveries: nextSeenDeliveries,
       },
     };
   }
@@ -1038,12 +1085,16 @@ export function upsertDirtyTarget(
   // 若先前沒有進行中的 in_progress Check Run（例如曾完成為 success），新事件抵達必須立刻設為 needsInvalidation = true，絕不在 POST 成功前丟棄。
   const requiresFreshInvalidation =
     previous.needsInvalidation || previous.activeInProgressCheckRunId === null;
+  const mergedTargetKind: DirtyTargetKind =
+    previous.targetKind === 'merge_group' && target.targetKind === 'commit_head'
+      ? 'merge_group'
+      : target.targetKind;
 
   return {
     duplicateDelivery: false,
     state: {
       ...previous,
-      targetKind: target.targetKind,
+      targetKind: mergedTargetKind,
       prNumbers: mergeSortedNumbers(previous.prNumbers, target.prNumbers),
       dirtySeq: previous.dirtySeq + 1,
       needsInvalidation: requiresFreshInvalidation,
@@ -1054,6 +1105,7 @@ export function upsertDirtyTarget(
         : previous.invalidationEligibleAtMs,
       snapshotReadEligibleAtMs: nextReadEligible,
       seenDeliveryIds: nextDeliveryIds,
+      seenDeliveries: nextSeenDeliveries,
     },
   };
 }

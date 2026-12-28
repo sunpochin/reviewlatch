@@ -1,4 +1,4 @@
-// 檔案用途：實作最小權限 GitHub App JWT 簽章、單一儲存庫安裝權杖交換、Check Run POST/PATCH 發佈與唯讀快照蒐集；所在層：伺服器端閘門層（不匯入至 src/index.ts）；主要關聯：src/adapters/contract.ts、src/adapters/http.ts、src/server/app.ts、src/gate.ts。
+// 檔案用途：實作最小權限 GitHub App JWT 簽章、單一儲存庫安裝權杖交換、Check Run POST/PATCH 發佈、GraphQL 討論串分頁與唯讀快照蒐集；所在層：伺服器端閘門層（不匯入至 src/index.ts）；主要關聯：src/adapters/contract.ts、src/adapters/http.ts、src/adapters/webhook-gate.ts、src/server/app.ts、src/gate.ts。
 import { createSign } from 'node:crypto';
 import {
   normalizeAllowedHost,
@@ -8,7 +8,15 @@ import {
   type SnapshotCollectOptions,
 } from '../adapters/contract.ts';
 import { StrictHttpClient, type HttpResponse } from '../adapters/http.ts';
-import type { Decision } from '../gate.ts';
+import type { AppHookDeliveryAttemptRecord } from '../adapters/webhook-gate.ts';
+import {
+  completedCodexSummary,
+  isBotFailureForKind,
+  isCodexSummary,
+  isInlineCountReviewKind,
+  reviewedCommit,
+  type Decision,
+} from '../gate.ts';
 import { OperationError } from '../github.ts';
 import {
   array,
@@ -31,6 +39,37 @@ import {
 import { parsePolicy, type Policy } from '../policy.ts';
 
 export const DEFAULT_CHECK_NAME = 'reviewlatch/gate';
+
+const MAX_PAGINATION_PAGES = 100;
+const DELIVERY_UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+const INVISIBLE_STRIP_RE = /[\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g;
+const CODEX_ISSUE_FAILURE_RE =
+  /reached your Codex usage limit|(?:quota|usage|rate)\s+limit(?:s)?\s+(?:has\s+been\s+|have\s+been\s+)?(?:reached|exceeded)|(?:unable|could not|failed) to (?:complete|perform|generate) (?:the |this )?(?:code )?review|code review (?:was )?(?:skipped|aborted|failed|incomplete)/i;
+
+const REVIEW_THREADS_QUERY = [
+  'query($owner:String!,$name:String!,$pr:Int!,$cursor:String){',
+  '  repository(owner:$owner,name:$name){',
+  '    nameWithOwner',
+  '    pullRequest(number:$pr){',
+  '      number',
+  '      reviewThreads(first:100,after:$cursor){',
+  '        pageInfo{ hasNextPage endCursor }',
+  '        nodes{ id isResolved path }',
+  '      }',
+  '    }',
+  '  }',
+  '}',
+].join(' ');
+
+export class GitHubApiError extends OperationError {
+  // 顯式宣告狀態碼欄位以相容 Node >= 22.6 strip-types，供 404 政策檔回退與重試分類判別。
+  public readonly status: number;
+  constructor(status: number) {
+    super('github');
+    this.name = 'GitHubApiError';
+    this.status = status;
+  }
+}
 
 export type GitHubAppApiTransport = (input: {
   method: 'GET' | 'POST' | 'PATCH';
@@ -98,6 +137,62 @@ function mapGitHubStatusState(rawState: unknown): string {
   return upper === 'ERROR' ? 'FAILURE' : upper;
 }
 
+function extractGitHubUserLogin(rawUser: unknown, field: string): string {
+  if (rawUser === null) {
+    // GitHub 已刪除帳號在 REST 回應中為 user: null，轉為官方保留名稱 ghost 避免阻斷快照解析。
+    return 'ghost';
+  }
+  const userObj = object(rawUser, field);
+  const login = nonBlankString(userObj.login, `${field}.login`);
+  if (!ASCII_LOGIN_RE.test(login)) throw new OperationError('github');
+  return login.toLowerCase();
+}
+
+function parseOptionalInstant(raw: unknown): number | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'string') throw new OperationError('github');
+  const parsed = parseIsoInstant(raw, { allowSubMsNonZero: true });
+  if (parsed === null) throw new OperationError('github');
+  return parsed;
+}
+
+function matchesRepoAscii(actual: unknown, expected: string): boolean {
+  return (
+    typeof actual === 'string'
+    && /^[a-zA-Z0-9._/-]+$/.test(actual)
+    && actual.toLowerCase() === expected.toLowerCase()
+  );
+}
+
+function extractNextDeliveriesRestPath(linkHeader: string | undefined): string | null {
+  if (typeof linkHeader !== 'string' || !linkHeader.length) return null;
+  for (const segment of linkHeader.split(',')) {
+    const relNext = /<([^>]+)>;\s*rel="next"/i.exec(segment);
+    if (!relNext || relNext[1] === undefined) continue;
+    const rawTarget = relNext[1].trim();
+    let pathnameAndSearch: string;
+    if (rawTarget.startsWith('/')) {
+      pathnameAndSearch = rawTarget;
+    } else {
+      try {
+        const parsed = new URL(rawTarget);
+        pathnameAndSearch = `${parsed.pathname}${parsed.search}`;
+      } catch {
+        throw new OperationError('github');
+      }
+    }
+    const stripped = pathnameAndSearch.startsWith('/api/v3/')
+      ? pathnameAndSearch.slice('/api/v3'.length)
+      : pathnameAndSearch;
+    // 嚴格鎖定 /app/hook/deliveries 路徑前綴，防止惡意或異常 Link 標頭誘導跨端點請求。
+    if (!stripped.startsWith('/app/hook/deliveries')) {
+      throw new OperationError('github');
+    }
+    return stripped;
+  }
+  return null;
+}
+
 export class GitHubAppClient {
   public readonly host: string;
   public readonly appId: number;
@@ -142,12 +237,16 @@ export class GitHubAppClient {
     return this.isApiSubdomain ? restPath : `/api/v3${restPath}`;
   }
 
-  private async requestJson(
+  private graphqlPath(): string {
+    return this.isApiSubdomain ? '/graphql' : '/api/graphql';
+  }
+
+  private async requestRawJson(
     method: 'GET' | 'POST' | 'PATCH',
-    restPath: string,
+    targetPath: string,
     bearerToken: string,
     body?: unknown,
-  ): Promise<unknown> {
+  ): Promise<{ data: unknown; headers: Readonly<Record<string, string>> }> {
     const headers: Record<string, string> = {
       Accept: 'application/vnd.github+json',
       Authorization: `Bearer ${bearerToken}`,
@@ -157,18 +256,45 @@ export class GitHubAppClient {
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     const res = await this.transport({
       method,
-      path: this.apiPath(restPath),
+      path: targetPath,
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     if (res.status < 200 || res.status >= 300) {
-      throw new OperationError('github');
+      throw new GitHubApiError(res.status);
     }
     try {
-      return parseStrictJson(res.body, 'github.api');
+      return {
+        data: parseStrictJson(res.body, 'github.api'),
+        headers: res.headers,
+      };
     } catch {
       throw new OperationError('github');
     }
+  }
+
+  private async requestJson(
+    method: 'GET' | 'POST' | 'PATCH',
+    restPath: string,
+    bearerToken: string,
+    body?: unknown,
+  ): Promise<unknown> {
+    const { data } = await this.requestRawJson(method, this.apiPath(restPath), bearerToken, body);
+    return data;
+  }
+
+  public async postGraphql(
+    query: string,
+    variables: Readonly<Record<string, unknown>>,
+    token: string,
+  ): Promise<Record<string, unknown>> {
+    const { data } = await this.requestRawJson('POST', this.graphqlPath(), token, { query, variables });
+    const response = object(data, 'github.graphql');
+    // GraphQL 即使回傳 HTTP 200，只要帶有 errors 欄位就代表部分或全部欄位解析失敗，必須立即 fail closed。
+    if (Object.hasOwn(response, 'errors') && response.errors !== undefined) {
+      throw new OperationError('github');
+    }
+    return object(response.data, 'github.graphql.data');
   }
 
   public async createScopedInstallationToken(installationId: number, repoFullName: string): Promise<string> {
@@ -195,15 +321,21 @@ export class GitHubAppClient {
     const repo = validateRepositoryPath('github', repoFullName);
     const repoMeta = object(await this.requestJson('GET', `/repos/${repo}`, token), 'repo');
     const defaultBranch = nonBlankString(repoMeta.default_branch, 'repo.default_branch');
-    // 政策檔必須嚴格從預設分支讀取，絕不可從不受信任的 PR head 分支讀取。
-    const contentObj = object(
-      await this.requestJson(
-        'GET',
-        `/repos/${repo}/contents/reviewlatch.json?ref=${encodeURIComponent(defaultBranch)}`,
-        token,
-      ),
-      'policy.content',
-    );
+    const refQuery = `ref=${encodeURIComponent(defaultBranch)}`;
+
+    // 政策檔必須嚴格從預設分支讀取；僅在根目錄 reviewlatch.json 明確回傳 404 時才允許回退至 .github/reviewlatch.json（RFC §4.2.4）。
+    let rawContent: unknown;
+    try {
+      rawContent = await this.requestJson('GET', `/repos/${repo}/contents/reviewlatch.json?${refQuery}`, token);
+    } catch (err) {
+      if (err instanceof GitHubApiError && err.status === 404) {
+        rawContent = await this.requestJson('GET', `/repos/${repo}/contents/.github/reviewlatch.json?${refQuery}`, token);
+      } else {
+        throw err;
+      }
+    }
+
+    const contentObj = object(rawContent, 'policy.content');
     if (contentObj.encoding !== 'base64' || typeof contentObj.content !== 'string') {
       throw new InputError('policy.content');
     }
@@ -241,6 +373,7 @@ export class GitHubAppClient {
     token: string;
     checkRunId: number;
     decision?: Decision;
+    failureTitle?: string;
     failureSummary?: string;
   }): Promise<void> {
     const repo = validateRepositoryPath('github', input.repo);
@@ -248,7 +381,7 @@ export class GitHubAppClient {
     const out = input.decision
       ? summarizeDecision(input.decision)
       : {
-          title: 'ReviewLatch gate failed closed',
+          title: input.failureTitle ?? 'ReviewLatch gate failed closed',
           summary: input.failureSummary ?? 'Evaluation failed closed.',
           conclusion: 'failure' as const,
         };
@@ -265,48 +398,90 @@ export class GitHubAppClient {
   public async listOpenPullNumbersForHead(repoFullName: string, headSha: string, token: string): Promise<number[]> {
     const repo = validateRepositoryPath('github', repoFullName);
     const targetSha = sha(headSha, 'headSha');
-    const rows = array(await this.requestJson('GET', `/repos/${repo}/commits/${targetSha}/pulls`, token), 'commit.pulls');
-    const numbers: number[] = [];
-    for (const rawPr of rows) {
-      const pr = object(rawPr, 'pr');
-      if (pr.state === 'open') {
-        numbers.push(integer(pr.number, 'pr.number', 1));
+    const seen = new Set<number>();
+    for (let page = 1; page <= MAX_PAGINATION_PAGES; page++) {
+      const rows = array(
+        await this.requestJson('GET', `/repos/${repo}/commits/${targetSha}/pulls?per_page=100&page=${page}`, token),
+        'commit.pulls',
+      );
+      for (const rawPr of rows) {
+        const pr = object(rawPr, 'pr');
+        if (pr.state === 'open') {
+          seen.add(integer(pr.number, 'pr.number', 1));
+        }
+      }
+      if (rows.length < 100) {
+        return [...seen].sort((a, b) => a - b);
       }
     }
-    return numbers;
+    throw new OperationError('github');
   }
 
-  public async listRecentOpenPulls(repoFullName: string, token: string, perPage = 30): Promise<Array<{ number: number; headSha: string }>> {
+  public async listRecentOpenPulls(
+    repoFullName: string,
+    token: string,
+    perPage = 100,
+  ): Promise<Array<{ number: number; headSha: string }>> {
     const repo = validateRepositoryPath('github', repoFullName);
     const limit = integer(perPage, 'perPage', 1);
-    const rows = array(
-      await this.requestJson('GET', `/repos/${repo}/pulls?state=open&sort=updated&direction=desc&per_page=${limit}`, token),
-      'pulls',
-    );
     const result: Array<{ number: number; headSha: string }> = [];
-    for (const rawPr of rows) {
-      const pr = object(rawPr, 'pr');
-      const head = object(pr.head, 'pr.head');
-      result.push({
-        number: integer(pr.number, 'pr.number', 1),
-        headSha: sha(head.sha, 'pr.head.sha'),
-      });
+    const seenNumbers = new Set<number>();
+
+    for (let page = 1; page <= MAX_PAGINATION_PAGES; page++) {
+      const rows = array(
+        await this.requestJson(
+          'GET',
+          `/repos/${repo}/pulls?state=open&sort=updated&direction=desc&per_page=${limit}&page=${page}`,
+          token,
+        ),
+        'pulls',
+      );
+      for (const rawPr of rows) {
+        const pr = object(rawPr, 'pr');
+        const prNumber = integer(pr.number, 'pr.number', 1);
+        if (seenNumbers.has(prNumber)) continue;
+        seenNumbers.add(prNumber);
+        const head = object(pr.head, 'pr.head');
+        result.push({
+          number: prNumber,
+          headSha: sha(head.sha, 'pr.head.sha'),
+        });
+      }
+      if (rows.length < limit) {
+        return result;
+      }
     }
-    return result;
+    throw new OperationError('github');
   }
 
-  public async listRecentDeliveries(): Promise<Array<{ id: number; statusCode: number; deliveredAtMs: number }>> {
+  public async listRecentDeliveries(maxPages = 10): Promise<AppHookDeliveryAttemptRecord[]> {
+    const pageCap = integer(maxPages, 'maxPages', 1);
     const jwt = signGitHubAppJwt(this.appId, this.privateKeyPem);
-    const rows = array(await this.requestJson('GET', '/app/hook/deliveries?per_page=50', jwt), 'deliveries');
-    const out: Array<{ id: number; statusCode: number; deliveredAtMs: number }> = [];
-    for (const rawRow of rows) {
-      const row = object(rawRow, 'delivery');
-      const id = integer(row.id, 'delivery.id', 1);
-      const statusCode = integer(row.status_code, 'delivery.status_code', 0);
-      const deliveredAt = nonBlankString(row.delivered_at, 'delivery.delivered_at');
-      const deliveredAtMs = parseIsoInstant(deliveredAt, { allowSubMsNonZero: true });
-      if (deliveredAtMs === null) throw new OperationError('github');
-      out.push({ id, statusCode, deliveredAtMs });
+    const out: AppHookDeliveryAttemptRecord[] = [];
+    const seenPaths = new Set<string>();
+    let nextPath: string | null = '/app/hook/deliveries?per_page=100';
+
+    for (let page = 1; page <= pageCap && nextPath !== null; page++) {
+      if (seenPaths.has(nextPath)) throw new OperationError('github');
+      seenPaths.add(nextPath);
+      const { data, headers } = await this.requestRawJson('GET', this.apiPath(nextPath), jwt);
+      const rows = array(data, 'deliveries');
+      for (const rawRow of rows) {
+        const row = object(rawRow, 'delivery');
+        const id = integer(row.id, 'delivery.id', 1);
+        const rawGuid = nonBlankString(row.guid, 'delivery.guid').trim().toLowerCase();
+        if (!DELIVERY_UUID_RE.test(rawGuid)) throw new OperationError('github');
+        const statusCode =
+          row.status_code === null || row.status_code === undefined || row.status_code === 0
+            ? null
+            : integer(row.status_code, 'delivery.status_code', 100);
+        const redelivery = typeof row.redelivery === 'boolean' ? row.redelivery : false;
+        const deliveredAt = nonBlankString(row.delivered_at, 'delivery.delivered_at');
+        const deliveredAtMs = parseIsoInstant(deliveredAt, { allowSubMsNonZero: true });
+        if (deliveredAtMs === null) throw new OperationError('github');
+        out.push({ id, guid: rawGuid, statusCode, deliveredAtMs, redelivery });
+      }
+      nextPath = extractNextDeliveriesRestPath(headers.link);
     }
     return out;
   }
@@ -347,6 +522,7 @@ class GitHubAppForgeReader implements AsyncForgeReader {
     const baseObj = object(pr.base, 'pr.base');
     const headSha = sha(headObj.sha, 'pr.head.sha');
     const baseSha = sha(baseObj.sha, 'pr.base.sha');
+    if (headSha === UNKNOWN_COMMIT_SHA) throw new OperationError('github');
 
     let state: RevisionIdentity['state'];
     if (pr.merged === true) state = 'MERGED';
@@ -382,7 +558,7 @@ class GitHubAppForgeReader implements AsyncForgeReader {
   private async fetchPaginatedRestArray(restPath: string, token: string, field: string): Promise<Record<string, unknown>[]> {
     const out: Record<string, unknown>[] = [];
     const joiner = restPath.includes('?') ? '&' : '?';
-    for (let page = 1; page <= 100; page++) {
+    for (let page = 1; page <= MAX_PAGINATION_PAGES; page++) {
       const rows = array(await this.client.getRestJson(`${restPath}${joiner}per_page=100&page=${page}`, token), field);
       for (const r of rows) out.push(object(r, `${field}.item`));
       if (rows.length < 100) return out;
@@ -390,9 +566,57 @@ class GitHubAppForgeReader implements AsyncForgeReader {
     throw new OperationError('github');
   }
 
+  private async fetchReviewThreadsGraphql(repo: string, prNumber: number, token: string): Promise<Thread[]> {
+    // GitHub REST /pulls/{n}/comments 從不回傳 resolved 布林欄位，必須查詢 GraphQL reviewThreads 並對分頁截斷或錯誤 fail closed。
+    const [owner, name] = repo.split('/');
+    if (!owner || !name) throw new InputError('repository');
+    const threads: Thread[] = [];
+    const seenCursors = new Set<string>();
+    const seenIds = new Set<string>();
+    let cursor: string | null = null;
+
+    for (let page = 1; page <= MAX_PAGINATION_PAGES; page++) {
+      const variables: Record<string, unknown> = { owner, name, pr: prNumber, cursor };
+      const data = await this.client.postGraphql(REVIEW_THREADS_QUERY, variables, token);
+      const repoObj = object(data.repository, 'graphql.repository');
+      if (repoObj.nameWithOwner !== undefined && !matchesRepoAscii(repoObj.nameWithOwner, repo)) {
+        throw new OperationError('github');
+      }
+      const prObj = object(repoObj.pullRequest, 'graphql.pullRequest');
+      if (prObj.number !== undefined && prObj.number !== prNumber) {
+        throw new OperationError('github');
+      }
+      const conn = object(prObj.reviewThreads, 'graphql.reviewThreads');
+      for (const rawNode of array(conn.nodes, 'graphql.reviewThreads.nodes')) {
+        const node = object(rawNode, 'graphql.reviewThreads.node');
+        const id = nonBlankString(node.id, 'thread.id');
+        if (seenIds.has(id)) throw new OperationError('github');
+        seenIds.add(id);
+        const resolved = boolean(node.isResolved, 'thread.isResolved');
+        const path = typeof node.path === 'string' && node.path.trim().length > 0 ? node.path : 'unknown';
+        threads.push({ id, resolved, path });
+      }
+      const pageInfo = object(conn.pageInfo, 'graphql.reviewThreads.pageInfo');
+      if (pageInfo.hasNextPage === false) {
+        return threads;
+      }
+      if (
+        pageInfo.hasNextPage !== true
+        || typeof pageInfo.endCursor !== 'string'
+        || !pageInfo.endCursor.trim().length
+        || seenCursors.has(pageInfo.endCursor)
+      ) {
+        throw new OperationError('github');
+      }
+      cursor = pageInfo.endCursor;
+      seenCursors.add(cursor);
+    }
+    throw new OperationError('github');
+  }
+
   private async fetchCheckRuns(repo: string, headSha: string, token: string): Promise<Check[]> {
     const checks: Check[] = [];
-    for (let page = 1; page <= 100; page++) {
+    for (let page = 1; page <= MAX_PAGINATION_PAGES; page++) {
       const wrap = object(
         await this.client.getRestJson(`/repos/${repo}/commits/${headSha}/check-runs?per_page=100&filter=latest&page=${page}`, token),
         'check_runs',
@@ -419,7 +643,7 @@ class GitHubAppForgeReader implements AsyncForgeReader {
 
   private async fetchCommitStatuses(repo: string, headSha: string, token: string): Promise<Check[]> {
     const checks: Check[] = [];
-    for (let page = 1; page <= 100; page++) {
+    for (let page = 1; page <= MAX_PAGINATION_PAGES; page++) {
       const wrap = object(
         await this.client.getRestJson(`/repos/${repo}/commits/${headSha}/status?per_page=100&page=${page}`, token),
         'commit_status',
@@ -445,52 +669,161 @@ class GitHubAppForgeReader implements AsyncForgeReader {
   public async collectSnapshot(
     target: string,
     number: number,
-    _policy: Policy | null,
+    policy: Policy | null,
     opts: SnapshotCollectOptions,
   ): Promise<Snapshot> {
     const repo = validateRepositoryPath('github', target);
     const prNumber = integer(number, 'number', 1);
     const pr = object(await this.client.getRestJson(`/repos/${repo}/pulls/${prNumber}`, this.token), 'pull');
     const rev1 = await this.readRevision(repo, prNumber);
-    const userObj = object(pr.user, 'pr.user');
-    const author = nonBlankString(userObj.login, 'pr.user.login');
-    if (!ASCII_LOGIN_RE.test(author)) throw new OperationError('github');
+    const author = extractGitHubUserLogin(pr.user, 'pr.user');
 
-    const [reviewRows, checkRuns, commitStatuses, commentRows, timelineRows] = await Promise.all([
+    const [
+      reviewRows,
+      checkRuns,
+      commitStatuses,
+      pullCommentRows,
+      issueCommentRows,
+      timelineRows,
+      threads,
+    ] = await Promise.all([
       this.fetchPaginatedRestArray(`/repos/${repo}/pulls/${prNumber}/reviews`, this.token, 'reviews'),
       this.fetchCheckRuns(repo, rev1.head, this.token),
       this.fetchCommitStatuses(repo, rev1.head, this.token),
       this.fetchPaginatedRestArray(`/repos/${repo}/pulls/${prNumber}/comments`, this.token, 'pull_comments'),
+      this.fetchPaginatedRestArray(`/repos/${repo}/issues/${prNumber}/comments`, this.token, 'issue_comments'),
       this.fetchPaginatedRestArray(`/repos/${repo}/issues/${prNumber}/events`, this.token, 'issue_events'),
+      this.fetchReviewThreadsGraphql(repo, prNumber, this.token),
     ]);
+
+    const inlineBotMode = policy !== null && isInlineCountReviewKind(policy.review.kind);
+    // 依 pull_request_review_id 聚合行內審查評論數，確保 Gemini / CodeRabbit / Claude / Copilot 模式必須 0 則行內意見才可放行。
+    const commentCounts = new Map<number, number>();
+    for (const c of pullCommentRows) {
+      const reviewId = c.pull_request_review_id;
+      if (typeof reviewId === 'number' && Number.isSafeInteger(reviewId) && reviewId >= 1) {
+        commentCounts.set(reviewId, (commentCounts.get(reviewId) ?? 0) + 1);
+      } else if (inlineBotMode && policy !== null) {
+        const commentLogin = extractGitHubUserLogin(c.user, 'pull_comment.user');
+        if (policy.review.logins.includes(commentLogin)) {
+          throw new OperationError('github');
+        }
+      }
+    }
 
     const checks: Check[] = [...checkRuns, ...commitStatuses];
     const reviews: Review[] = [];
     for (const rev of reviewRows) {
-      const rUser = object(rev.user, 'review.user');
-      const login = nonBlankString(rUser.login, 'review.user.login');
-      if (!ASCII_LOGIN_RE.test(login)) throw new OperationError('github');
+      const login = extractGitHubUserLogin(rev.user, 'review.user');
       const state = nonBlankString(rev.state, 'review.state').toUpperCase();
       if (state === 'PENDING') continue;
       const commit = rev.commit_id === null ? UNKNOWN_COMMIT_SHA : sha(rev.commit_id, 'review.commit_id');
       const at = nonBlankString(rev.submitted_at, 'review.submitted_at');
       if (parseIsoInstant(at, { allowSubMsNonZero: true }) === null) throw new OperationError('github');
+      const hasValidId = typeof rev.id === 'number' && Number.isSafeInteger(rev.id) && rev.id >= 1;
+      if (!hasValidId && inlineBotMode && policy !== null && policy.review.logins.includes(login)) {
+        throw new OperationError('github');
+      }
+      const inlineCommentCount = hasValidId ? (commentCounts.get(integer(rev.id, 'review.id', 1)) ?? 0) : 0;
       reviews.push({
-        login: login.toLowerCase(),
+        login,
         state,
         commit,
         body: typeof rev.body === 'string' ? rev.body : '',
         at,
+        inlineCommentCount,
       });
     }
 
-    const threads: Thread[] = [];
-    for (const c of commentRows) {
-      if (typeof c.resolved === 'boolean') {
-        threads.push({
-          id: String(integer(c.id, 'pull_comment.id', 1)),
-          resolved: c.resolved,
-          path: typeof c.path === 'string' && c.path.length ? c.path : 'unknown',
+    // 同步解析頂層 PR issue comments（對齊 src/github.ts），使 Codex 摘要／配額耗盡／阻擋意見與其他 AI bot 失敗訊號能覆寫舊審查紀錄。
+    if (policy !== null && policy.review.kind === 'codex') {
+      const resolvedShortShas = new Map<string, string>();
+      for (const comment of issueCommentRows) {
+        const login = extractGitHubUserLogin(comment.user, 'issue_comment.user');
+        if (!policy.review.logins.includes(login) || typeof comment.body !== 'string') continue;
+        const updatedInstant = parseOptionalInstant(comment.updated_at);
+        const createdInstant = parseOptionalInstant(comment.created_at);
+        const refInstant = updatedInstant ?? createdInstant;
+
+        if (isCodexSummary(comment.body)) {
+          if (refInstant === null) throw new OperationError('github');
+          const summary = completedCodexSummary(comment.body);
+          const isFutureSkewed = summary !== null && Date.parse(summary.at) > refInstant + 86_400_000;
+          if (summary && !isFutureSkewed) {
+            if (summary.sha === rev1.head) {
+              reviews.push({
+                login,
+                state: 'COMMENTED',
+                commit: rev1.head,
+                body: comment.body,
+                at: summary.at,
+                inlineCommentCount: 0,
+              });
+            }
+            continue;
+          }
+          const invalidBody = isFutureSkewed
+            ? '<!-- codex-pull-request-review-summary -->\ninvalid-future-timestamp'
+            : comment.body;
+          reviews.push({
+            login,
+            state: 'COMMENTED',
+            commit: rev1.head,
+            body: invalidBody,
+            at: new Date(refInstant).toISOString(),
+            inlineCommentCount: 0,
+          });
+          continue;
+        }
+
+        const strippedBody = comment.body.replace(INVISIBLE_STRIP_RE, '');
+        if (CODEX_ISSUE_FAILURE_RE.test(strippedBody)) {
+          if (refInstant === null) throw new OperationError('github');
+          reviews.push({
+            login,
+            state: 'COMMENTED',
+            commit: rev1.head,
+            body: `<!-- codex-pull-request-review-summary -->\n${comment.body}`,
+            at: new Date(refInstant).toISOString(),
+            inlineCommentCount: 0,
+          });
+          continue;
+        }
+
+        const shortSha = reviewedCommit(comment.body);
+        if (!shortSha || !rev1.head.startsWith(shortSha)) continue;
+        if (createdInstant === null) throw new OperationError('github');
+        if (!resolvedShortShas.has(shortSha)) {
+          const commitObj = object(await this.client.getRestJson(`/repos/${repo}/commits/${shortSha}`, this.token), 'commit');
+          resolvedShortShas.set(shortSha, sha(commitObj.sha, 'commit.sha'));
+        }
+        if (resolvedShortShas.get(shortSha) === rev1.head) {
+          reviews.push({
+            login,
+            state: 'COMMENTED',
+            commit: rev1.head,
+            body: comment.body,
+            at: new Date(createdInstant).toISOString(),
+            inlineCommentCount: 0,
+          });
+        }
+      }
+    } else if (inlineBotMode && policy !== null) {
+      for (const comment of issueCommentRows) {
+        const login = extractGitHubUserLogin(comment.user, 'issue_comment.user');
+        if (!policy.review.logins.includes(login) || typeof comment.body !== 'string') continue;
+        if (!isBotFailureForKind(policy.review.kind, comment.body)) continue;
+        const updatedInstant = parseOptionalInstant(comment.updated_at);
+        const createdInstant = parseOptionalInstant(comment.created_at);
+        const refInstant = updatedInstant ?? createdInstant;
+        if (refInstant === null) throw new OperationError('github');
+        reviews.push({
+          login,
+          state: 'COMMENTED',
+          commit: rev1.head,
+          body: comment.body,
+          at: new Date(refInstant).toISOString(),
+          inlineCommentCount: 0,
         });
       }
     }
@@ -521,7 +854,7 @@ class GitHubAppForgeReader implements AsyncForgeReader {
     }
 
     const rev2 = await this.readRevision(repo, prNumber);
-    if (rev2.head !== rev1.head || rev2.base !== rev1.base || rev2.baseBranch !== rev1.baseBranch) {
+    if (rev2.head !== rev1.head || rev2.base !== rev1.base || rev2.baseBranch !== rev1.baseBranch || rev2.state !== rev1.state) {
       throw new OperationError('changed');
     }
 
@@ -529,7 +862,7 @@ class GitHubAppForgeReader implements AsyncForgeReader {
       schemaVersion: 1,
       repository: repo,
       number: prNumber,
-      author: author.toLowerCase(),
+      author,
       state: rev1.state,
       draft: rev1.draft,
       head: rev1.head,

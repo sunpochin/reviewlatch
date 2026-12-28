@@ -1033,6 +1033,148 @@ describe('parser security regression tests (PR #27 review fixes)', () => {
     const lazyCr = '> Quoted:\n**Actionable comments posted: 0**';
     expect(parseCodeRabbitReview(lazyCr)).toBeNull();
     assertBlocked('coderabbit', 'coderabbitai[bot]', lazyCr);
+
+    // CommonMark §4.6 第 1 類 <textarea> 亦可中斷引用段落，不得誤吞後續阻擋訊號或重複標記
+    const claudeTextarea = [
+      '## Claude Code Review',
+      '',
+      'Summary.',
+      '',
+      '> Previous note',
+      '<textarea>',
+      '**Blocking issues**: 1',
+    ].join('\n');
+    expect(parseClaudeReview(claudeTextarea)?.hasBlockingSignal).toBe(true);
+    assertBlocked('claude', 'claude[bot]', claudeTextarea);
+
+    const cpTextareaDup = `${copilotV2CleanBody()}\n\n> Previous note\n<textarea>\n<!-- ccr-overview-v2 -->`;
+    expect(parseCopilotReview(cpTextareaDup)).toBeNull();
+    assertBlocked('copilot', 'copilot-pull-request-reviewer[bot]', cpTextareaDup);
+
+    // 有效前導零起始編號 1 的非空有序清單可中斷引用段落（CommonMark §5.2）
+    const claudeLeadingZeroOne = [
+      '## Claude Code Review',
+      '',
+      'Summary.',
+      '',
+      '> Previous note',
+      '01. prior item',
+      '**Blocking issues**: 1',
+    ].join('\n');
+    expect(parseClaudeReview(claudeLeadingZeroOne)?.hasBlockingSignal).toBe(true);
+    assertBlocked('claude', 'claude[bot]', claudeLeadingZeroOne);
+
+    // 引用開頭即為縮排程式碼（非段落延續中）時，不得開啟引用段落誤吞後續阻擋訊號
+    const claudeOpeningQuotedIndent = [
+      '## Claude Code Review',
+      '',
+      'Summary.',
+      '',
+      '>     code',
+      '**Blocking issues**: 1',
+    ].join('\n');
+    expect(parseClaudeReview(claudeOpeningQuotedIndent)?.hasBlockingSignal).toBe(true);
+    assertBlocked('claude', 'claude[bot]', claudeOpeningQuotedIndent);
+  });
+
+  test('quoted list items and non-interrupting lines keep lazy blockquote continuations rejected across all parsers', () => {
+    const assertBlocked = (
+      kind: 'claude' | 'copilot' | 'coderabbit',
+      login: string,
+      body: string,
+    ) => {
+      const s = snapshot();
+      s.reviews = [{ login, state: 'COMMENTED', commit: HEAD, body, at: AT_CLEAN, inlineCommentCount: 0 }];
+      expect(evaluate(s, botPolicy(kind, login)).ready).toBe(false);
+    };
+
+    const assertLazyPrefixRejected = (prefixLines: string[]) => {
+      const prefix = prefixLines.join('\n');
+
+      // CodeRabbit
+      const crBody = `${prefix}\n**Actionable comments posted: 0**`;
+      expect(parseCodeRabbitReview(crBody)).toBeNull();
+      assertBlocked('coderabbit', 'coderabbitai[bot]', crBody);
+
+      // Copilot v1
+      const cpV1Body = [
+        '## Pull request overview',
+        '',
+        prefix,
+        'Copilot reviewed 3 out of 3 changed files in this pull request and generated no comments.',
+      ].join('\n');
+      expect(parseCopilotReview(cpV1Body)).toBeNull();
+      assertBlocked('copilot', 'copilot-pull-request-reviewer[bot]', cpV1Body);
+
+      // Copilot v2 正文與 HTML comment 標記
+      const cpV2NoOpen = [
+        '<!-- ccr-overview-v2 -->',
+        '### 🟢 Approval recommended',
+        prefix,
+        '**No open issues**',
+      ].join('\n');
+      expect(parseCopilotReview(cpV2NoOpen)?.cleanSignal).toBe(false);
+      assertBlocked('copilot', 'copilot-pull-request-reviewer[bot]', cpV2NoOpen);
+
+      const cpV2Marker = [
+        prefix,
+        'prefix <!-- ccr-overview-v2 -->',
+        '',
+        '### 🟢 Approval recommended',
+        '**No open issues**',
+      ].join('\n');
+      expect(parseCopilotReview(cpV2Marker)).toBeNull();
+      assertBlocked('copilot', 'copilot-pull-request-reviewer[bot]', cpV2Marker);
+
+      // Claude app-markers（LGTM 與 HTML comment 收據）
+      const claudeLgtm = [
+        prefix,
+        'LGTM',
+        '',
+        `<!-- bhfs:${'1'.repeat(48)} -->`,
+        `<!-- bhrv:${'2'.repeat(16)} -->`,
+      ].join('\n');
+      expect(parseClaudeReview(claudeLgtm)).toBeNull();
+      assertBlocked('claude', 'claude[bot]', claudeLgtm);
+
+      const claudeMarkers = [
+        prefix,
+        `prefix <!-- bhfs:${'1'.repeat(48)} -->`,
+        `prefix <!-- bhrv:${'2'.repeat(16)} -->`,
+        '',
+        'LGTM',
+      ].join('\n');
+      expect(parseClaudeReview(claudeMarkers)).toBeNull();
+      assertBlocked('claude', 'claude[bot]', claudeMarkers);
+
+      // Codex reviewedCommit
+      expect(reviewedCommit(`${prefix}\n**Reviewed commit:** \`${HEAD}\``)).toBeNull();
+    };
+
+    // 引用內清單項可開啟段落，後續無引用列皆為 lazy continuation
+    const quotedListOpeners = [
+      ['> - Quoted:'],
+      ['> * x'],
+      ['> + x'],
+      ['> 1. x'],
+      ['> 2. x'],
+      ['> > -'],
+    ];
+    for (const prefixLines of quotedListOpeners) {
+      assertLazyPrefixRejected(prefixLines);
+    }
+
+    // 不可中斷段落的清單行（2. x、10 位數 0000000001. x、空 -、空 1.）與段落內引用縮排程式碼皆不得結束引用段落
+    const nonInterruptingContinuations = [
+      ['> Quoted:', '2. x'],
+      ['> Quoted:', '0000000001. x'],
+      ['> Quoted:', '-'],
+      ['> Quoted:', '1.'],
+      ['> Quoted:', '>     code'],
+    ];
+    for (const prefixLines of nonInterruptingContinuations) {
+      assertLazyPrefixRejected(prefixLines);
+    }
   });
 
   test('activeHtmlCommentMarkers keeps trailing markers after --> on blank-line closed HTML comments', () => {

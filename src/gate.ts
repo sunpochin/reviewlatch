@@ -49,16 +49,20 @@ function isIndentedCodeLine(line: string): boolean {
 
 const ATX_HEADING_RE = /^ {0,3}#{1,6}(?:[ \t]|$)/;
 const THEMATIC_BREAK_RE = /^ {0,3}(?:\*(?:[ \t]*\*){2,}|-(?:[ \t]*-){2,}|_(?:[ \t]*_){2,})[ \t]*$/;
-const LIST_ITEM_RE = /^ {0,3}(?:[-+*]|\d{1,9}[.)])(?:[ \t]|$)/;
-// 涵蓋 CommonMark §4.6 第 1–6 類可中斷段落的 HTML 區塊開頭，保守避免引用段落狀態誤吞後續標記或阻擋訊號。
-const HTML_BLOCK_OPENER_RE = /^ {0,3}<(?:!--|\?|![A-Z]|!\[CDATA\[|\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|pre|script|search|section|style|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?:[\s/>]|$))/i;
+// 依 CommonMark 0.31.2 §5.2，僅非空無序清單項或起始編號為 1（含前導零、總長不超過 9 位）的非空有序清單項可中斷段落。
+const LIST_ITEM_RE = /^ {0,3}(?:[-+*]|0{0,8}1[.)])[ \t]+\S/;
+// 涵蓋 CommonMark 0.31.2 §4.6 第 1–6 類可中斷段落的 HTML 區塊開頭，保守避免引用段落狀態誤吞後續標記或阻擋訊號。
+const HTML_BLOCK_OPENER_RE = /^ {0,3}<(?:!--|\?|![A-Z]|!\[CDATA\[|\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|pre|script|search|section|style|summary|table|tbody|td|textarea|tfoot|th|thead|title|tr|track|ul)(?:[\s/>]|$))/i;
 
-function isParagraphInterruptingBlock(line: string): boolean {
+function isNonParagraphBlock(line: string): boolean {
   return isOpeningFence(line) !== null
     || ATX_HEADING_RE.test(line)
     || THEMATIC_BREAK_RE.test(line)
-    || LIST_ITEM_RE.test(line)
     || HTML_BLOCK_OPENER_RE.test(line);
+}
+
+function isParagraphInterruptingBlock(line: string): boolean {
+  return isNonParagraphBlock(line) || LIST_ITEM_RE.test(line);
 }
 
 // 逐層剝除前導 `>` 引用標記（每層最多 3 個前導空白與 1 個可選空白/Tab），避免 4 空白縮排程式碼被誤當成巢狀引用。
@@ -72,12 +76,13 @@ function stripBlockquotePrefix(line: string): string {
   return rest;
 }
 
-// 判斷引用列除去前導 `>` 標記後是否開啟引用內段落；空列、縮排程式碼與可中斷段落的非段落區塊都不會形成 lazy continuation 風險。
-function blockquoteStartsParagraph(line: string): boolean {
+// 判斷引用列除去前導 `>` 標記後是否處於引用內段落：不可沿用含 LIST_ITEM_RE 的 isParagraphInterruptingBlock
+// （引用內清單項本身可開啟段落形成 lazy continuation）；僅在開啟新段落時才排除縮排程式碼（CommonMark §4.4）。
+function blockquoteStartsParagraph(line: string, continuingParagraph = false): boolean {
   const afterMarkers = stripBlockquotePrefix(line);
   return !IS_BLANK_LINE(afterMarkers)
-    && !isIndentedCodeLine(afterMarkers)
-    && !isParagraphInterruptingBlock(afterMarkers);
+    && (continuingParagraph || !isIndentedCodeLine(afterMarkers))
+    && !isNonParagraphBlock(afterMarkers);
 }
 
 // 預先建立反引號區段長度索引，使段落內 inline code span 配對維持線性攤銷時間，避免畸形輸入造成 O(N^2)。
@@ -169,12 +174,12 @@ function activeMarkdownLines(body: string, options: { stripQuotesAndIndent?: boo
       }
       if (stripQuotes) {
         if (isParagraphInterruptingBlock(line)) {
-          // CommonMark 段落可被標題、分隔線、清單、圍欄或 HTML 區塊中斷，須先重置以免誤吞後續阻擋訊號或重複標記。
+          // CommonMark 段落可被標題、分隔線、可中斷清單、圍欄或 HTML 區塊中斷，須先重置以免誤吞後續阻擋訊號或重複標記。
           inBlockquoteParagraph = false;
         }
         if (inBlockquoteParagraph) {
           if (!isIndentedCodeLine(line) && isBlockquoteLine(line)) {
-            inBlockquoteParagraph = blockquoteStartsParagraph(line);
+            inBlockquoteParagraph = blockquoteStartsParagraph(line, true);
           }
           active.push('');
           idx++;
@@ -186,7 +191,7 @@ function activeMarkdownLines(body: string, options: { stripQuotesAndIndent?: boo
           continue;
         }
         if (isBlockquoteLine(line)) {
-          inBlockquoteParagraph = blockquoteStartsParagraph(line);
+          inBlockquoteParagraph = blockquoteStartsParagraph(line, false);
           active.push('');
           idx++;
           continue;
@@ -318,7 +323,7 @@ function activeHtmlCommentMarkers(body: string): string[] | null {
       }
       if (inBlockquoteParagraph) {
         if (!isIndentedCodeLine(line) && isBlockquoteLine(line)) {
-          inBlockquoteParagraph = blockquoteStartsParagraph(line);
+          inBlockquoteParagraph = blockquoteStartsParagraph(line, true);
         }
         idx++;
         continue;
@@ -328,7 +333,7 @@ function activeHtmlCommentMarkers(body: string): string[] | null {
         continue;
       }
       if (isBlockquoteLine(line)) {
-        inBlockquoteParagraph = blockquoteStartsParagraph(line);
+        inBlockquoteParagraph = blockquoteStartsParagraph(line, false);
         idx++;
         continue;
       }

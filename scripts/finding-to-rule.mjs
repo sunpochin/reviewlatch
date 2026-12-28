@@ -10,7 +10,6 @@ import {
   mkdirSync,
   openSync,
   readdirSync,
-  readFileSync,
   readSync,
   realpathSync,
   renameSync,
@@ -91,7 +90,7 @@ export const CLI_MESSAGES = Object.freeze({
     ko: [
       '사용법: node scripts/finding-to-rule.mjs --input <findings.json> [--from-gh-reviews] [--repo <owner/repo>] [--min-count 2] [--format json|files] [--out-dir <dir>] [--overwrite-configured] [--locale en|zh|id|ja|ko|es]',
       '',
-      '반복되는 PR 리뷰 지적 사항(또는 --from-gh-reviews 로 가져온 GitHub PR 리뷰 JSON)을 사람이 검토할 수 있는 결정論적 규칙 제안으로 컴파일합니다.',
+      '반복되는 PR 리뷰 지적 사항(또는 --from-gh-reviews 로 가져온 GitHub PR 리뷰 JSON)을 사람이 검토할 수 있는 결정론적 규칙 제안으로 컴파일합니다.',
       '기본 모드(--format json)는 파일을 쓰지 않고 stdout으로만 드라이런 결과를 출력합니다.',
     ].join('\n'),
     es: [
@@ -219,13 +218,21 @@ function assertSafeSingleLineAsciiOrText(value, field, maxLen) {
 }
 
 function assertSafeProse(value, field, maxLen) {
-  if (typeof value !== 'string' || !value.trim().length || value.length > maxLen) {
+  if (typeof value !== 'string' || !value.trim().length || value.length > maxLen * 2) {
+    throw new InputError(field);
+  }
+  if (Array.from(value).length > maxLen) {
     throw new InputError(field);
   }
   if (DISALLOWED_PROSE_CONTROL_RE.test(value) || INVISIBLE_OR_BIDI_RE.test(value)) {
     throw new InputError(field);
   }
   return value;
+}
+
+// 依完整 Unicode code point 截斷，避免切在 emoji 代理對中間產生孤立 \p{Cs} 字元而被下游驗證拒絕。
+function truncateCodePoints(value, limit) {
+  return Array.from(String(value)).slice(0, limit).join('');
 }
 
 // 單趟掃描原始 JSON 文字以拒絕重複鍵、任何深度的 own "__proto__" 與超過 MAX_JSON_DEPTH 的惡意深層巢狀結構。
@@ -519,21 +526,72 @@ function suggestedFileNameFor(ruleKey, targetKind) {
   throw new InputError('finding.targetKind');
 }
 
+const REVIEW_HEURISTIC_RULES = Object.freeze([
+  Object.freeze({
+    ruleKey: 'no-ts-type-assertion',
+    targetKind: 'cli-check',
+    category: 'type-safety',
+    severity: 'P1',
+    title: 'Disallowed TypeScript `as` type assertion bypasses static type narrowing',
+    remediation: 'Narrow types at the function boundary or use discriminant checks / `as const` instead of general `as Type` assertions.',
+    patternHint: 'as Type',
+    match: (text) => /\btype\s+assertion\b|`as\s+[A-Za-z_({\[]|consistent-type-assertions|\bas\s+unknown\s+as\b/i.test(text),
+  }),
+  Object.freeze({
+    ruleKey: 'no-bot-mention',
+    targetKind: 'cli-check',
+    category: 'bot-hygiene',
+    severity: 'P1',
+    title: 'Automated or review text contains raw bot trigger (@codex, @coderabbitai, or /gemini)',
+    remediation: 'Strip or escape @codex, @coderabbitai, and leading /gemini slash triggers in automated comments and templates.',
+    patternHint: '@codex / @coderabbitai / /gemini',
+    match: (text) => /@(?:codex|coderabbitai)\b|\/gemini\b|\bbot\s+(?:slash|mention|trigger)\b/i.test(text),
+  }),
+  Object.freeze({
+    ruleKey: 'require-navigation-header',
+    targetKind: 'cli-check',
+    category: 'doc-hygiene',
+    severity: 'P2',
+    title: 'Human-maintained source or Markdown file is missing the opening navigation header (檔案用途：)',
+    remediation: 'Add a concise Traditional Chinese purpose/layer/relations header (`檔案用途：...`) within the first 10 lines.',
+    patternHint: '檔案用途：',
+    match: (text) => /檔案用途：|\bnavigation\s+header\b/i.test(text),
+  }),
+  Object.freeze({
+    ruleKey: 'require-bounded-file-read',
+    targetKind: 'cli-check',
+    category: 'io-safety',
+    severity: 'P1',
+    title: 'Unbounded file read without symlink rejection and byte-size cap',
+    remediation: 'Check `lstatSync` to reject symlinks and oversize files, then open with `O_NOFOLLOW` and bounded `readSync`.',
+    patternHint: 'O_NOFOLLOW',
+    match: (text) => /\bO_NOFOLLOW\b|\bunbounded\s+readFileSync\b/i.test(text),
+  }),
+]);
+
+// 內建規則之 title / remediation / severity 固定鎖定為官方基準定義，防止不可信 PR 留言透過 [rule:<builtin>] 劫持錯誤指引。
+const BUILTIN_CANONICAL_RULE_MAP = new Map(
+  REVIEW_HEURISTIC_RULES
+    .filter((rule) => BUILTIN_RULE_KEY_SET.has(rule.ruleKey))
+    .map((rule) => [rule.ruleKey, rule]),
+);
+
 function buildStubSpecPayload(group) {
+  const canonical = BUILTIN_CANONICAL_RULE_MAP.get(group.ruleKey);
   return {
     schemaVersion: 1,
     status: 'proposal',
     requiresHumanReview: true,
     ruleKey: group.ruleKey,
     targetKind: group.targetKind,
-    severity: group.severity,
+    severity: canonical ? canonical.severity : group.severity,
     category: group.category,
     distinctPrCount: group.distinctPrCount,
     distinctPrIds: group.distinctPrIds,
     observedPaths: group.observedPaths,
-    title: group.title,
-    remediation: group.remediation,
-    patternHint: group.patternHint,
+    title: canonical ? canonical.title : group.title,
+    remediation: canonical ? canonical.remediation : group.remediation,
+    patternHint: canonical ? canonical.patternHint : group.patternHint,
   };
 }
 
@@ -544,9 +602,9 @@ function renderEslintRuleStub(group) {
     `// 檔案用途：針對規則 ${cleanKey} 自動產生的 ESLint flat-config 提案骨架（需人工補齊 AST 條件並審閱後才可啟用）；所在層：規則提案；主要關聯：scripts/finding-to-rule.mjs。`,
     `export const RULE_SPEC = Object.freeze(${inertSpec});`,
     '',
-    '// 跳脫不可信文字中的 {{ 與 }}，避免 ESLint 將說明文字誤判為未提供的 message placeholder。',
+    '// 以零寬先行斷言逐字拆開任意連續大括號（含 {{{foo}}}），確保輸出不含任何 {{ 或 }} 子字串。',
     'function escapeEslintPlaceholders(text) {',
-    "  return String(text).replace(/\\{\\{/g, '{ {').replace(/\\}\\}/g, '} }');",
+    "  return String(text).replace(/\\{(?=\\{)/g, '{ ').replace(/\\}(?=\\})/g, '} ');",
     '}',
     '',
     'const VIOLATION_MESSAGE =',
@@ -621,116 +679,794 @@ function renderContractTestStub(group) {
 }
 
 // Phase 2：內建三類高頻重複糾正的可直接執行零依賴掃描器（no-ts-type-assertion、no-bot-mention、require-navigation-header）。
-const BUILTIN_DETECTOR_SOURCE = [
-  "const BUILTIN_MAX_SCAN_BYTES = 1_048_576;",
-  "const BUILTIN_IGNORED_DIRS = new Set(['.git', 'node_modules', 'dist', 'coverage', '.audit-cache']);",
-  '',
-  'function collectTargetFiles(targets) {',
-  '  const out = [];',
-  '  const visit = (p) => {',
-  '    const st = lstatSync(p);',
-  '    if (st.isSymbolicLink() || st.size > BUILTIN_MAX_SCAN_BYTES) return;',
-  '    if (st.isDirectory()) {',
-  '      for (const entry of readdirSync(p).sort()) {',
-  '        if (!BUILTIN_IGNORED_DIRS.has(entry)) visit(join(p, entry));',
-  '      }',
-  '    } else if (st.isFile()) {',
-  '      out.push(p);',
-  '    }',
-  '  };',
-  '  for (const t of targets) {',
-  "    if (typeof t === 'string' && t.length > 0) visit(resolve(t));",
-  '  }',
-  '  return out;',
-  '}',
-  '',
-  'function stripJsCommentsAndStringsKeepLines(src) {',
-  '  const out = [];',
-  '  let i = 0;',
-  '  while (i < src.length) {',
-  '    const c = src[i];',
-  '    const n = src[i + 1];',
-  "    if (c === '/' && n === '/') {",
-  "      while (i < src.length && src[i] !== '\\n') i++;",
-  '      continue;',
-  '    }',
-  "    if (c === '/' && n === '*') {",
-  '      i += 2;',
-  "      while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) {",
-  "        if (src[i] === '\\n') out.push('\\n');",
-  '        i++;',
-  '      }',
-  '      i += 2;',
-  '      continue;',
-  '    }',
-  "    if (c === \"'\" || c === '\"' || c === '`') {",
-  '      const q = c;',
-  // 以 "" 佔位保留字面運算元形狀，避免 "literal" as string 在去除字串後變成空白而被漏偵測。
-  "      out.push(' \"\" ');",
-  '      i++;',
-  '      while (i < src.length) {',
-  "        if (src[i] === '\\\\') {",
-  "          if (src[i + 1] === '\\n') out.push('\\n');",
-  '          i += 2;',
-  '          continue;',
-  '        }',
-  "        if (src[i] === '\\n') out.push('\\n');",
-  '        if (src[i] === q) { i++; break; }',
-  '        i++;',
-  '      }',
-  '      continue;',
-  '    }',
-  '    out.push(c);',
-  '    i++;',
-  '  }',
-  "  return out.join('');",
-  '}',
-  '',
-  'function scanBuiltinViolationsForRule(ruleKey, targetPaths = []) {',
-  '  const files = collectTargetFiles(targetPaths);',
-  '  const violations = [];',
-  '  for (const filePath of files) {',
-  '    const ext = extname(filePath).toLowerCase();',
-  "    if (ruleKey === 'no-ts-type-assertion') {",
-  "      if (!['.ts', '.tsx', '.mts', '.cts'].includes(ext)) continue;",
-  "      const raw = readFileSync(filePath, 'utf8');",
-  '      const cleaned = stripJsCommentsAndStringsKeepLines(raw);',
-  "      const lines = cleaned.split('\\n');",
-  "      const rawLines = raw.split('\\n');",
-  '      for (let idx = 0; idx < lines.length; idx++) {',
-  '        const ln = lines[idx];',
-  // 僅跳過 import 與 re-export（export { a as b } / export * as ns），不可放行 export const x = raw as T。
-  '        if (/^\\s*(?:import\\b|export\\s+(?:type\\s+)?(?:\\{|\\*\\s+as\\b))/.test(ln)) continue;',
-  "        const withoutConst = ln.replace(/(^|[^A-Za-z0-9_$])as\\s+const(?=[^A-Za-z0-9_$]|$)/g, '$1 ');",
-  '        if (/(?:^|[)\\]\\w$"\\x27`])\\s+as\\s+(?:[A-Za-z_$]|[{[(]|"")/.test(withoutConst)) {',
-  '          violations.push({ file: filePath, line: idx + 1, snippet: rawLines[idx].trim().slice(0, 160) });',
-  '        }',
-  '      }',
-  "    } else if (ruleKey === 'no-bot-mention') {",
-  "      if (!['.ts', '.tsx', '.mjs', '.js', '.md', '.json', '.yml', '.yaml'].includes(ext)) continue;",
-  "      const lines = readFileSync(filePath, 'utf8').split('\\n');",
-  '      for (let idx = 0; idx < lines.length; idx++) {',
-  '        const ln = lines[idx];',
-  '        if (/(?:^|[^A-Za-z0-9_])@(?:codex|coderabbitai)\\b/i.test(ln) || /^\\s*\\/gemini\\b/i.test(ln)) {',
-  '          violations.push({ file: filePath, line: idx + 1, snippet: ln.trim().slice(0, 160) });',
-  '        }',
-  '      }',
-  "    } else if (ruleKey === 'require-navigation-header') {",
-  "      if (!['.ts', '.mjs', '.md'].includes(ext) || /^LICENSE(?:\\..+)?$/i.test(basename(filePath))) continue;",
-  "      let text = readFileSync(filePath, 'utf8').replace(/\\r\\n/g, '\\n');",
-  "      if (ext === '.md' && text.startsWith('---\\n')) {",
-  "        const endFm = text.indexOf('\\n---\\n', 4);",
-  '        if (endFm !== -1) text = text.slice(endFm + 5);',
-  '      }',
-  "      const head = text.split('\\n').slice(0, 10).join('\\n');",
-  "      if (!head.includes('檔案用途：')) {",
-  '        violations.push({ file: filePath, line: 1, snippet: head.slice(0, 120) });',
-  '      }',
-  '    }',
-  '  }',
-  '  return violations;',
-  '}',
-].join('\n');
+// 以 String.raw 輸出零依賴原始碼，並以 \x60 表示反引號字元，確保匯出的 .cli-check.mjs 無任何轉義漂移。
+const BUILTIN_DETECTOR_SOURCE = String.raw`const BUILTIN_MAX_SCAN_BYTES = 1_048_576;
+const BUILTIN_IGNORED_DIRS = new Set(['.git', 'node_modules', 'dist', 'coverage', '.audit-cache']);
+const BUILTIN_STRICT_UTF8 = new TextDecoder('utf-8', { fatal: true });
+const BUILTIN_PATH_CTRL_RE = /[\u0000-\u001f\u007f-\u009f]/;
+const BUILTIN_INVISIBLE_RE = /[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Co}\p{Cs}\p{Zl}\p{Zp}\u115f\u1160\u3164\uffa0\u17b4\u17b5]/u;
+const BUILTIN_ANSI_ESCAPE_RE = /[\u001b\u009b](?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\)|[@-Z\\-_])/g;
+const BUILTIN_REGEX_KW = new Set([
+  'return', 'throw', 'case', 'delete', 'void', 'typeof', 'await', 'yield',
+  'in', 'of', 'instanceof', 'else', 'do', 'new',
+]);
+const BUILTIN_CTRL_PAREN_KW = new Set(['if', 'while', 'for', 'with', 'catch']);
+const BUILTIN_NON_EXPR_END_KW = new Set([
+  'return', 'throw', 'case', 'delete', 'void', 'typeof', 'await', 'yield',
+  'in', 'instanceof', 'else', 'do', 'new', 'const', 'let', 'var', 'function',
+  'class', 'import', 'export', 'default', 'extends', 'implements',
+  'for', 'while', 'if', 'switch', 'try', 'catch', 'finally', 'with',
+]);
+
+function builtinCodeUnitCmp(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+// 清洗違規片段中的 ANSI 控制序列、C0/C1 控制碼、Bidi 覆寫與 Unicode Tag 隱形字元，防止終端機或 JSON 消費端遭污染。
+function sanitizeDetectorSnippet(raw, maxCodePoints = 160) {
+  const withoutAnsi = String(raw).replace(BUILTIN_ANSI_ESCAPE_RE, '');
+  const stripped = withoutAnsi
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, '')
+    .replace(/[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Co}\p{Cs}\p{Zl}\p{Zp}\u115f\u1160\u3164\uffa0\u17b4\u17b5]/gu, '')
+    .trim();
+  return Array.from(stripped).slice(0, maxCodePoints).join('');
+}
+
+// 以 O_NOFOLLOW | O_NONBLOCK + fstatSync + 受限 readSync 讀取待掃描檔案，遇符號連結、非一般檔案或超過 1 MiB 一律 fail-closed。
+function readBoundedScanFile(filePath) {
+  let st;
+  try {
+    st = lstatSync(filePath);
+  } catch {
+    throw new Error('unsafe-scan-target');
+  }
+  if (st.isSymbolicLink() || !st.isFile() || st.size > BUILTIN_MAX_SCAN_BYTES) {
+    throw new Error('unsafe-scan-target');
+  }
+  let fd = null;
+  try {
+    const nofollow = typeof constants.O_NOFOLLOW === 'number' ? constants.O_NOFOLLOW : 0;
+    const nonblock = typeof constants.O_NONBLOCK === 'number' ? constants.O_NONBLOCK : 0;
+    fd = openSync(filePath, constants.O_RDONLY | nofollow | nonblock);
+    const fst = fstatSync(fd);
+    if (!fst.isFile() || fst.size > BUILTIN_MAX_SCAN_BYTES) {
+      throw new Error('unsafe-scan-target');
+    }
+    const readCap = BUILTIN_MAX_SCAN_BYTES + 1;
+    const scratch = Buffer.allocUnsafe(Math.min(65_536, readCap));
+    const chunks = [];
+    let total = 0;
+    while (true) {
+      const n = readSync(fd, scratch, 0, Math.min(scratch.length, readCap - total), null);
+      if (n === 0) break;
+      total += n;
+      if (total > BUILTIN_MAX_SCAN_BYTES) throw new Error('unsafe-scan-target');
+      chunks.push(Buffer.from(scratch.subarray(0, n)));
+    }
+    return BUILTIN_STRICT_UTF8.decode(Buffer.concat(chunks, total));
+  } catch {
+    throw new Error('unsafe-scan-target');
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // 關閉 fd 失敗不覆蓋原始掃描錯誤。
+      }
+    }
+  }
+}
+
+function collectTargetFiles(targets) {
+  if (!Array.isArray(targets)) throw new Error('invalid-target-paths');
+  for (let idx = 0; idx < targets.length; idx++) {
+    if (!Object.hasOwn(targets, idx)) throw new Error('invalid-target-paths');
+  }
+  const out = [];
+  const visit = (p) => {
+    let st;
+    try {
+      st = lstatSync(p);
+    } catch {
+      throw new Error('unsafe-scan-target');
+    }
+    if (st.isSymbolicLink()) throw new Error('unsafe-scan-target');
+    if (st.isDirectory()) {
+      for (const entry of readdirSync(p).sort(builtinCodeUnitCmp)) {
+        if (!BUILTIN_IGNORED_DIRS.has(entry)) visit(join(p, entry));
+      }
+    } else if (st.isFile()) {
+      if (st.size > BUILTIN_MAX_SCAN_BYTES) throw new Error('unsafe-scan-target');
+      out.push(p);
+    } else {
+      throw new Error('unsafe-scan-target');
+    }
+  };
+  for (const t of targets) {
+    if (typeof t !== 'string' || !t.trim().length || BUILTIN_PATH_CTRL_RE.test(t) || BUILTIN_INVISIBLE_RE.test(t)) {
+      throw new Error('invalid-target-paths');
+    }
+    visit(resolve(t));
+  }
+  return out;
+}
+
+// 詞法掃描 TS/JS token 流：保留區塊註解詞界、展開樣板字面量插值洞並識別正規表示式字面量，僅放行 import/export specifier 子句與 as const。
+function findTsTypeAssertionLines(src) {
+  const tokens = [];
+  const templateStack = [];
+  const parenStack = [];
+  let lastClosedParenWasControl = false;
+  let line = 1;
+  let i = 0;
+  const BACKTICK = '\x60';
+
+  const canStartRegex = () => {
+    const prev = tokens[tokens.length - 1];
+    if (!prev) return true;
+    if (prev.kind === 'ident') return BUILTIN_REGEX_KW.has(prev.value);
+    if (prev.kind === 'lit') return false;
+    if (prev.value === ')') return lastClosedParenWasControl;
+    if (prev.value === ']' || prev.value === '++' || prev.value === '--' || prev.value === '<') return false;
+    return true;
+  };
+
+  const consumeTemplateSpan = (spanStartLine) => {
+    while (i < src.length) {
+      const ch = src[i];
+      if (ch === '\\') {
+        if (src[i + 1] === '\n') line++;
+        i += 2;
+        continue;
+      }
+      if (ch === '\n') {
+        line++;
+        i++;
+        continue;
+      }
+      if (ch === '$' && src[i + 1] === '{') {
+        tokens.push({ kind: 'lit', value: BACKTICK, line: spanStartLine });
+        tokens.push({ kind: 'punc', value: '+', line });
+        tokens.push({ kind: 'punc', value: '(', line });
+        templateStack.push(0);
+        parenStack.push(false);
+        i += 2;
+        return;
+      }
+      if (ch === BACKTICK) {
+        tokens.push({ kind: 'lit', value: BACKTICK, line });
+        i++;
+        return;
+      }
+      i++;
+    }
+    tokens.push({ kind: 'lit', value: BACKTICK, line: spanStartLine });
+  };
+
+  while (i < src.length) {
+    const c = src[i];
+    const n = src[i + 1];
+    if (c === '\n') {
+      line++;
+      i++;
+      continue;
+    }
+    if (c === ' ' || c === '\t' || c === '\r' || c === '\f' || c === '\v') {
+      i++;
+      continue;
+    }
+    if (c === '/' && n === '/') {
+      i += 2;
+      while (i < src.length && src[i] !== '\n') i++;
+      continue;
+    }
+    if (c === '/' && n === '*') {
+      i += 2;
+      while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) {
+        if (src[i] === '\n') line++;
+        i++;
+      }
+      i += 2;
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      const q = c;
+      const startLine = line;
+      i++;
+      while (i < src.length) {
+        if (src[i] === '\\') {
+          if (src[i + 1] === '\n') line++;
+          i += 2;
+          continue;
+        }
+        if (src[i] === '\n') break;
+        if (src[i] === q) {
+          i++;
+          break;
+        }
+        i++;
+      }
+      tokens.push({ kind: 'lit', value: q, line: startLine });
+      continue;
+    }
+    if (c === BACKTICK) {
+      const startLine = line;
+      i++;
+      consumeTemplateSpan(startLine);
+      continue;
+    }
+    if (c === '}' && templateStack.length > 0 && templateStack[templateStack.length - 1] === 0) {
+      templateStack.pop();
+      parenStack.pop();
+      lastClosedParenWasControl = false;
+      tokens.push({ kind: 'punc', value: ')', line });
+      tokens.push({ kind: 'punc', value: '+', line });
+      const resumeLine = line;
+      i++;
+      consumeTemplateSpan(resumeLine);
+      continue;
+    }
+    if (c === '/' && canStartRegex()) {
+      let j = i + 1;
+      let inClass = false;
+      let matchedEnd = -1;
+      while (j < src.length && src[j] !== '\n' && src[j] !== '\r') {
+        if (src[j] === '\\') {
+          j += 2;
+          continue;
+        }
+        if (src[j] === '[') {
+          inClass = true;
+          j++;
+          continue;
+        }
+        if (src[j] === ']') {
+          inClass = false;
+          j++;
+          continue;
+        }
+        if (src[j] === '/' && !inClass) {
+          j++;
+          while (j < src.length && /[a-z]/i.test(src[j])) j++;
+          matchedEnd = j;
+          break;
+        }
+        j++;
+      }
+      if (matchedEnd !== -1) {
+        tokens.push({ kind: 'lit', value: '//', line });
+        i = matchedEnd;
+        continue;
+      }
+    }
+    if (/[A-Za-z_$]/.test(c) || (c === '#' && n && /[A-Za-z_$]/.test(n))) {
+      const start = i;
+      i++;
+      while (i < src.length && /[A-Za-z0-9_$]/.test(src[i])) i++;
+      tokens.push({ kind: 'ident', value: src.slice(start, i), line });
+      continue;
+    }
+    if (/[0-9]/.test(c) || (c === '.' && n && /[0-9]/.test(n))) {
+      i++;
+      while (i < src.length && /[0-9A-Za-z_.]/.test(src[i])) i++;
+      tokens.push({ kind: 'lit', value: '0', line });
+      continue;
+    }
+    if (c === '(') {
+      const prev = tokens[tokens.length - 1];
+      parenStack.push(Boolean(prev && prev.kind === 'ident' && BUILTIN_CTRL_PAREN_KW.has(prev.value)));
+      tokens.push({ kind: 'punc', value: '(', line });
+      i++;
+      continue;
+    }
+    if (c === ')') {
+      lastClosedParenWasControl = parenStack.pop() === true;
+      tokens.push({ kind: 'punc', value: ')', line });
+      i++;
+      continue;
+    }
+    if (c === '{') {
+      if (templateStack.length > 0) templateStack[templateStack.length - 1]++;
+      tokens.push({ kind: 'punc', value: '{', line });
+      i++;
+      continue;
+    }
+    if (c === '}') {
+      if (templateStack.length > 0) templateStack[templateStack.length - 1]--;
+      tokens.push({ kind: 'punc', value: '}', line });
+      i++;
+      continue;
+    }
+    if (c === '.' && n === '.' && src[i + 2] === '.') {
+      tokens.push({ kind: 'punc', value: '...', line });
+      i += 3;
+      continue;
+    }
+    const two = n ? c + n : '';
+    if (two === '?.' || two === '++' || two === '--' || two === '=>') {
+      tokens.push({ kind: 'punc', value: two, line });
+      i += 2;
+      continue;
+    }
+    tokens.push({ kind: 'punc', value: c, line });
+    i++;
+  }
+
+  const specifierAsIndices = new Set();
+  const markBraceSpecifiers = (openIdx) => {
+    let depth = 1;
+    let cur = openIdx + 1;
+    while (cur < tokens.length && depth > 0) {
+      const tk = tokens[cur];
+      if (tk.kind === 'punc' && tk.value === '{') depth++;
+      else if (tk.kind === 'punc' && tk.value === '}') depth--;
+      else if (depth === 1 && tk.kind === 'ident' && tk.value === 'as') specifierAsIndices.add(cur);
+      cur++;
+    }
+  };
+
+  for (let k = 0; k < tokens.length; k++) {
+    const tk = tokens[k];
+    const prev = tokens[k - 1];
+    const next = tokens[k + 1];
+    if (tk.kind === 'ident' && tk.value === 'import') {
+      if (prev && prev.kind === 'punc' && (prev.value === '.' || prev.value === '?.')) continue;
+      if (next && next.kind === 'punc' && (next.value === '(' || next.value === '.')) continue;
+      let m = k + 1;
+      if (
+        tokens[m]?.kind === 'ident'
+        && tokens[m].value === 'type'
+        && tokens[m + 1]?.value !== 'from'
+        && tokens[m + 1]?.value !== ','
+      ) {
+        m++;
+      }
+      while (m < tokens.length) {
+        if (tokens[m]?.kind === 'punc' && tokens[m].value === '*' && tokens[m + 1]?.kind === 'ident' && tokens[m + 1].value === 'as') {
+          specifierAsIndices.add(m + 1);
+          m += 3;
+          if (tokens[m]?.kind === 'punc' && tokens[m].value === ',') {
+            m++;
+            continue;
+          }
+          break;
+        }
+        if (tokens[m]?.kind === 'punc' && tokens[m].value === '{') {
+          markBraceSpecifiers(m);
+          break;
+        }
+        if (tokens[m]?.kind === 'ident' && tokens[m + 1]?.kind === 'punc' && tokens[m + 1].value === ',') {
+          m += 2;
+          if (tokens[m]?.kind === 'ident' && tokens[m].value === 'type' && (tokens[m + 1]?.value === '{' || tokens[m + 1]?.value === '*')) {
+            m++;
+          }
+          continue;
+        }
+        break;
+      }
+    } else if (tk.kind === 'ident' && tk.value === 'export') {
+      if (prev && prev.kind === 'punc' && (prev.value === '.' || prev.value === '?.')) continue;
+      let m = k + 1;
+      if (tokens[m]?.kind === 'ident' && tokens[m].value === 'type' && (tokens[m + 1]?.value === '{' || tokens[m + 1]?.value === '*')) {
+        m++;
+      }
+      if (tokens[m]?.kind === 'punc' && tokens[m].value === '*' && tokens[m + 1]?.kind === 'ident' && tokens[m + 1].value === 'as') {
+        specifierAsIndices.add(m + 1);
+      } else if (tokens[m]?.kind === 'punc' && tokens[m].value === '{') {
+        markBraceSpecifiers(m);
+      }
+    }
+  }
+
+  const hitLines = [];
+  const seenLineSet = new Set();
+  for (let k = 0; k < tokens.length; k++) {
+    const tk = tokens[k];
+    if (tk.kind !== 'ident' || tk.value !== 'as' || specifierAsIndices.has(k)) continue;
+    const prev = tokens[k - 1];
+    const next = tokens[k + 1];
+    if (!prev || !next) continue;
+    if (prev.kind === 'punc' && (prev.value === '.' || prev.value === '?.')) continue;
+    if (
+      next.kind === 'punc'
+      && (next.value === ':' || next.value === ',' || next.value === ';' || next.value === ')' || next.value === ']' || next.value === '}' || next.value === '=')
+    ) {
+      continue;
+    }
+    if (next.kind === 'ident' && next.value === 'const') continue;
+
+    const validPrev =
+      prev.kind === 'lit'
+      || (prev.kind === 'ident' && !BUILTIN_NON_EXPR_END_KW.has(prev.value))
+      || (
+        prev.kind === 'punc'
+        && (prev.value === ')' || prev.value === ']' || prev.value === '}' || prev.value === '!' || prev.value === '>' || prev.value === '++' || prev.value === '--')
+      );
+    const validNext =
+      next.kind === 'ident'
+      || next.kind === 'lit'
+      || (
+        next.kind === 'punc'
+        && (next.value === '(' || next.value === '{' || next.value === '[' || next.value === '-' || next.value === '<' || next.value === '|' || next.value === '&')
+      );
+
+    if (validPrev && validNext && !seenLineSet.has(tk.line)) {
+      seenLineSet.add(tk.line);
+      hitLines.push(tk.line);
+    }
+  }
+  return hitLines;
+}
+
+function scanBuiltinViolationsForRule(ruleKey, targetPaths = []) {
+  const files = collectTargetFiles(targetPaths);
+  const violations = [];
+  for (const filePath of files) {
+    const ext = extname(filePath).toLowerCase();
+    if (ruleKey === 'no-ts-type-assertion') {
+      if (!['.ts', '.tsx', '.mts', '.cts'].includes(ext)) continue;
+      const raw = readBoundedScanFile(filePath);
+      const rawLines = raw.split('\n');
+      for (const lineNo of findTsTypeAssertionLines(raw)) {
+        violations.push({
+          file: filePath,
+          line: lineNo,
+          snippet: sanitizeDetectorSnippet(rawLines[lineNo - 1] ?? '', 160),
+        });
+      }
+    } else if (ruleKey === 'no-bot-mention') {
+      if (!['.ts', '.tsx', '.mjs', '.js', '.md', '.json', '.yml', '.yaml'].includes(ext)) continue;
+      const lines = readBoundedScanFile(filePath).split('\n');
+      for (let idx = 0; idx < lines.length; idx++) {
+        const ln = lines[idx];
+        if (/(?:^|[^A-Za-z0-9_])@(?:codex|coderabbitai)\b/i.test(ln) || /^\s*\/gemini\b/i.test(ln)) {
+          violations.push({ file: filePath, line: idx + 1, snippet: sanitizeDetectorSnippet(ln, 160) });
+        }
+      }
+    } else if (ruleKey === 'require-navigation-header') {
+      if (!['.ts', '.mjs', '.md'].includes(ext) || /^LICENSE(?:\..+)?$/i.test(basename(filePath))) continue;
+      let text = readBoundedScanFile(filePath).replace(/\r\n/g, '\n');
+      if (ext === '.md' && text.startsWith('---\n')) {
+        const endFm = text.indexOf('\n---\n', 4);
+        if (endFm !== -1) text = text.slice(endFm + 5);
+      }
+      const head = text.split('\n').slice(0, 10).join('\n');
+      if (!head.includes('檔案用途：')) {
+        violations.push({ file: filePath, line: 1, snippet: sanitizeDetectorSnippet(head, 120) });
+      }
+    }
+  }
+  return violations;
+}`;
+
+const ANSI_ESCAPE_SEQUENCE_RE = /[\u001b\u009b](?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\)|[@-Z\\-_])/g;
+const TS_REGEX_PRECEDING_KEYWORDS = new Set([
+  'return', 'throw', 'case', 'delete', 'void', 'typeof', 'await', 'yield',
+  'in', 'of', 'instanceof', 'else', 'do', 'new',
+]);
+const TS_CONTROL_PAREN_KEYWORDS = new Set(['if', 'while', 'for', 'with', 'catch']);
+const TS_NON_EXPR_END_KEYWORDS = new Set([
+  'return', 'throw', 'case', 'delete', 'void', 'typeof', 'await', 'yield',
+  'in', 'instanceof', 'else', 'do', 'new', 'const', 'let', 'var', 'function',
+  'class', 'import', 'export', 'default', 'extends', 'implements',
+  'for', 'while', 'if', 'switch', 'try', 'catch', 'finally', 'with',
+]);
+
+function sanitizeSnippetForOutput(raw, maxCodePoints = 160) {
+  const withoutAnsi = String(raw).replace(ANSI_ESCAPE_SEQUENCE_RE, '');
+  const stripped = withoutAnsi
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, '')
+    .replace(/[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Co}\p{Cs}\p{Zl}\p{Zp}\u115f\u1160\u3164\uffa0\u17b4\u17b5]/gu, '')
+    .trim();
+  return truncateCodePoints(stripped, maxCodePoints);
+}
+
+function findTsTypeAssertionLinesInSource(src) {
+  const tokens = [];
+  const templateStack = [];
+  const parenStack = [];
+  let lastClosedParenWasControl = false;
+  let line = 1;
+  let i = 0;
+
+  const canStartRegex = () => {
+    const prev = tokens[tokens.length - 1];
+    if (!prev) return true;
+    if (prev.kind === 'ident') return TS_REGEX_PRECEDING_KEYWORDS.has(prev.value);
+    if (prev.kind === 'lit') return false;
+    if (prev.value === ')') return lastClosedParenWasControl;
+    if (prev.value === ']' || prev.value === '++' || prev.value === '--' || prev.value === '<') return false;
+    return true;
+  };
+
+  const consumeTemplateSpan = (spanStartLine) => {
+    while (i < src.length) {
+      const ch = src[i];
+      if (ch === '\\') {
+        if (src[i + 1] === '\n') line++;
+        i += 2;
+        continue;
+      }
+      if (ch === '\n') {
+        line++;
+        i++;
+        continue;
+      }
+      if (ch === '$' && src[i + 1] === '{') {
+        tokens.push({ kind: 'lit', value: '`', line: spanStartLine });
+        tokens.push({ kind: 'punc', value: '+', line });
+        tokens.push({ kind: 'punc', value: '(', line });
+        templateStack.push(0);
+        parenStack.push(false);
+        i += 2;
+        return;
+      }
+      if (ch === '`') {
+        tokens.push({ kind: 'lit', value: '`', line });
+        i++;
+        return;
+      }
+      i++;
+    }
+    tokens.push({ kind: 'lit', value: '`', line: spanStartLine });
+  };
+
+  while (i < src.length) {
+    const c = src[i];
+    const n = src[i + 1];
+    if (c === '\n') {
+      line++;
+      i++;
+      continue;
+    }
+    if (c === ' ' || c === '\t' || c === '\r' || c === '\f' || c === '\v') {
+      i++;
+      continue;
+    }
+    if (c === '/' && n === '/') {
+      i += 2;
+      while (i < src.length && src[i] !== '\n') i++;
+      continue;
+    }
+    if (c === '/' && n === '*') {
+      i += 2;
+      while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) {
+        if (src[i] === '\n') line++;
+        i++;
+      }
+      i += 2;
+      continue;
+    }
+    if (c === '\'' || c === '"') {
+      const q = c;
+      const startLine = line;
+      i++;
+      while (i < src.length) {
+        if (src[i] === '\\') {
+          if (src[i + 1] === '\n') line++;
+          i += 2;
+          continue;
+        }
+        if (src[i] === '\n') break;
+        if (src[i] === q) {
+          i++;
+          break;
+        }
+        i++;
+      }
+      tokens.push({ kind: 'lit', value: q, line: startLine });
+      continue;
+    }
+    if (c === '`') {
+      const startLine = line;
+      i++;
+      consumeTemplateSpan(startLine);
+      continue;
+    }
+    if (c === '}' && templateStack.length > 0 && templateStack[templateStack.length - 1] === 0) {
+      templateStack.pop();
+      parenStack.pop();
+      lastClosedParenWasControl = false;
+      tokens.push({ kind: 'punc', value: ')', line });
+      tokens.push({ kind: 'punc', value: '+', line });
+      const resumeLine = line;
+      i++;
+      consumeTemplateSpan(resumeLine);
+      continue;
+    }
+    if (c === '/' && canStartRegex()) {
+      let j = i + 1;
+      let inClass = false;
+      let matchedEnd = -1;
+      while (j < src.length && src[j] !== '\n' && src[j] !== '\r') {
+        if (src[j] === '\\') {
+          j += 2;
+          continue;
+        }
+        if (src[j] === '[') {
+          inClass = true;
+          j++;
+          continue;
+        }
+        if (src[j] === ']') {
+          inClass = false;
+          j++;
+          continue;
+        }
+        if (src[j] === '/' && !inClass) {
+          j++;
+          while (j < src.length && /[a-z]/i.test(src[j])) j++;
+          matchedEnd = j;
+          break;
+        }
+        j++;
+      }
+      if (matchedEnd !== -1) {
+        tokens.push({ kind: 'lit', value: '//', line });
+        i = matchedEnd;
+        continue;
+      }
+    }
+    if (/[A-Za-z_$]/.test(c) || (c === '#' && n && /[A-Za-z_$]/.test(n))) {
+      const start = i;
+      i++;
+      while (i < src.length && /[A-Za-z0-9_$]/.test(src[i])) i++;
+      tokens.push({ kind: 'ident', value: src.slice(start, i), line });
+      continue;
+    }
+    if (/[0-9]/.test(c) || (c === '.' && n && /[0-9]/.test(n))) {
+      i++;
+      while (i < src.length && /[0-9A-Za-z_.]/.test(src[i])) i++;
+      tokens.push({ kind: 'lit', value: '0', line });
+      continue;
+    }
+    if (c === '(') {
+      const prev = tokens[tokens.length - 1];
+      parenStack.push(Boolean(prev && prev.kind === 'ident' && TS_CONTROL_PAREN_KEYWORDS.has(prev.value)));
+      tokens.push({ kind: 'punc', value: '(', line });
+      i++;
+      continue;
+    }
+    if (c === ')') {
+      lastClosedParenWasControl = parenStack.pop() === true;
+      tokens.push({ kind: 'punc', value: ')', line });
+      i++;
+      continue;
+    }
+    if (c === '{') {
+      if (templateStack.length > 0) templateStack[templateStack.length - 1]++;
+      tokens.push({ kind: 'punc', value: '{', line });
+      i++;
+      continue;
+    }
+    if (c === '}') {
+      if (templateStack.length > 0) templateStack[templateStack.length - 1]--;
+      tokens.push({ kind: 'punc', value: '}', line });
+      i++;
+      continue;
+    }
+    if (c === '.' && n === '.' && src[i + 2] === '.') {
+      tokens.push({ kind: 'punc', value: '...', line });
+      i += 3;
+      continue;
+    }
+    const two = n ? c + n : '';
+    if (two === '?.' || two === '++' || two === '--' || two === '=>') {
+      tokens.push({ kind: 'punc', value: two, line });
+      i += 2;
+      continue;
+    }
+    tokens.push({ kind: 'punc', value: c, line });
+    i++;
+  }
+
+  const specifierAsIndices = new Set();
+  const markBraceSpecifiers = (openIdx) => {
+    let depth = 1;
+    let cur = openIdx + 1;
+    while (cur < tokens.length && depth > 0) {
+      const tk = tokens[cur];
+      if (tk.kind === 'punc' && tk.value === '{') depth++;
+      else if (tk.kind === 'punc' && tk.value === '}') depth--;
+      else if (depth === 1 && tk.kind === 'ident' && tk.value === 'as') specifierAsIndices.add(cur);
+      cur++;
+    }
+  };
+
+  for (let k = 0; k < tokens.length; k++) {
+    const tk = tokens[k];
+    const prev = tokens[k - 1];
+    const next = tokens[k + 1];
+    if (tk.kind === 'ident' && tk.value === 'import') {
+      if (prev && prev.kind === 'punc' && (prev.value === '.' || prev.value === '?.')) continue;
+      if (next && next.kind === 'punc' && (next.value === '(' || next.value === '.')) continue;
+      let m = k + 1;
+      if (
+        tokens[m]?.kind === 'ident'
+        && tokens[m].value === 'type'
+        && tokens[m + 1]?.value !== 'from'
+        && tokens[m + 1]?.value !== ','
+      ) {
+        m++;
+      }
+      while (m < tokens.length) {
+        if (tokens[m]?.kind === 'punc' && tokens[m].value === '*' && tokens[m + 1]?.kind === 'ident' && tokens[m + 1].value === 'as') {
+          specifierAsIndices.add(m + 1);
+          m += 3;
+          if (tokens[m]?.kind === 'punc' && tokens[m].value === ',') {
+            m++;
+            continue;
+          }
+          break;
+        }
+        if (tokens[m]?.kind === 'punc' && tokens[m].value === '{') {
+          markBraceSpecifiers(m);
+          break;
+        }
+        if (tokens[m]?.kind === 'ident' && tokens[m + 1]?.kind === 'punc' && tokens[m + 1].value === ',') {
+          m += 2;
+          if (tokens[m]?.kind === 'ident' && tokens[m].value === 'type' && (tokens[m + 1]?.value === '{' || tokens[m + 1]?.value === '*')) {
+            m++;
+          }
+          continue;
+        }
+        break;
+      }
+    } else if (tk.kind === 'ident' && tk.value === 'export') {
+      if (prev && prev.kind === 'punc' && (prev.value === '.' || prev.value === '?.')) continue;
+      let m = k + 1;
+      if (tokens[m]?.kind === 'ident' && tokens[m].value === 'type' && (tokens[m + 1]?.value === '{' || tokens[m + 1]?.value === '*')) {
+        m++;
+      }
+      if (tokens[m]?.kind === 'punc' && tokens[m].value === '*' && tokens[m + 1]?.kind === 'ident' && tokens[m + 1].value === 'as') {
+        specifierAsIndices.add(m + 1);
+      } else if (tokens[m]?.kind === 'punc' && tokens[m].value === '{') {
+        markBraceSpecifiers(m);
+      }
+    }
+  }
+
+  const hitLines = [];
+  const seenLineSet = new Set();
+  for (let k = 0; k < tokens.length; k++) {
+    const tk = tokens[k];
+    if (tk.kind !== 'ident' || tk.value !== 'as' || specifierAsIndices.has(k)) continue;
+    const prev = tokens[k - 1];
+    const next = tokens[k + 1];
+    if (!prev || !next) continue;
+    if (prev.kind === 'punc' && (prev.value === '.' || prev.value === '?.')) continue;
+    if (
+      next.kind === 'punc'
+      && (next.value === ':' || next.value === ',' || next.value === ';' || next.value === ')' || next.value === ']' || next.value === '}' || next.value === '=')
+    ) {
+      continue;
+    }
+    if (next.kind === 'ident' && next.value === 'const') continue;
+
+    const validPrev =
+      prev.kind === 'lit'
+      || (prev.kind === 'ident' && !TS_NON_EXPR_END_KEYWORDS.has(prev.value))
+      || (
+        prev.kind === 'punc'
+        && (prev.value === ')' || prev.value === ']' || prev.value === '}' || prev.value === '!' || prev.value === '>' || prev.value === '++' || prev.value === '--')
+      );
+    const validNext =
+      next.kind === 'ident'
+      || next.kind === 'lit'
+      || (
+        next.kind === 'punc'
+        && (next.value === '(' || next.value === '{' || next.value === '[' || next.value === '-' || next.value === '<' || next.value === '|' || next.value === '&')
+      );
+
+    if (validPrev && validNext && !seenLineSet.has(tk.line)) {
+      seenLineSet.add(tk.line);
+      hitLines.push(tk.line);
+    }
+  }
+  return hitLines;
+}
 
 export function detectBuiltinRuleViolations(ruleKey, targetPaths = []) {
   const cleanKey = validateRuleKey(ruleKey);
@@ -746,103 +1482,59 @@ export function detectBuiltinRuleViolations(ruleKey, targetPaths = []) {
     } catch {
       throw new InputError('targetPaths');
     }
+    // 遇符號連結、非一般檔案（FIFO / 裝置）或超過 1 MiB 檔案時一律 fail-closed，絕不靜默跳過。
     if (st.isSymbolicLink()) throw new InputError('targetPaths');
-    if (st.size > MAX_INPUT_BYTES) return;
     if (st.isDirectory()) {
       for (const entry of readdirSync(p).sort(codeUnitCompare)) {
         if (!ignored.has(entry)) visit(join(p, entry));
       }
     } else if (st.isFile()) {
+      if (st.size > MAX_INPUT_BYTES) throw new InputError('targetPaths');
       files.push(p);
+    } else {
+      throw new InputError('targetPaths');
     }
   };
   for (const t of assertDenseArray(targetPaths, 'targetPaths')) {
-    if (typeof t !== 'string' || !t.trim().length) throw new InputError('targetPaths');
+    if (typeof t !== 'string' || !t.trim().length || ANY_CONTROL_RE.test(t) || INVISIBLE_OR_BIDI_RE.test(t)) {
+      throw new InputError('targetPaths');
+    }
     visit(resolve(t));
   }
-
-  const stripCommentsStrings = (src) => {
-    const out = [];
-    let i = 0;
-    while (i < src.length) {
-      const c = src[i];
-      const n = src[i + 1];
-      if (c === '/' && n === '/') {
-        while (i < src.length && src[i] !== '\n') i++;
-        continue;
-      }
-      if (c === '/' && n === '*') {
-        i += 2;
-        while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) {
-          if (src[i] === '\n') out.push('\n');
-          i++;
-        }
-        i += 2;
-        continue;
-      }
-      if (c === '\'' || c === '"' || c === '`') {
-        const q = c;
-        // 以 "" 佔位保留字面運算元形狀，避免 "literal" as string 在去除字串後變成空白而被漏偵測。
-        out.push(' "" ');
-        i++;
-        while (i < src.length) {
-          if (src[i] === '\\') {
-            if (src[i + 1] === '\n') out.push('\n');
-            i += 2;
-            continue;
-          }
-          if (src[i] === '\n') out.push('\n');
-          if (src[i] === q) {
-            i++;
-            break;
-          }
-          i++;
-        }
-        continue;
-      }
-      out.push(c);
-      i++;
-    }
-    return out.join('');
-  };
 
   const violations = [];
   for (const filePath of files) {
     const ext = extname(filePath).toLowerCase();
     if (cleanKey === 'no-ts-type-assertion') {
       if (!['.ts', '.tsx', '.mts', '.cts'].includes(ext)) continue;
-      const raw = readFileSync(filePath, 'utf8');
-      const cleaned = stripCommentsStrings(raw);
-      const lines = cleaned.split('\n');
+      const raw = readBoundedRegularFile(filePath, MAX_INPUT_BYTES, 'targetPaths');
       const rawLines = raw.split('\n');
-      for (let idx = 0; idx < lines.length; idx++) {
-        const ln = lines[idx];
-        // 僅跳過 import 與 re-export（export { a as b } / export * as ns），不可放行 export const x = raw as T。
-        if (/^\s*(?:import\b|export\s+(?:type\s+)?(?:\{|\*\s+as\b))/.test(ln)) continue;
-        const withoutConst = ln.replace(/(^|[^A-Za-z0-9_$])as\s+const(?=[^A-Za-z0-9_$]|$)/g, '$1 ');
-        if (/(?:^|[)\]\w$"'\`])\s+as\s+(?:[A-Za-z_$]|[{[(]|"")/.test(withoutConst)) {
-          violations.push({ file: filePath, line: idx + 1, snippet: rawLines[idx].trim().slice(0, 160) });
-        }
+      for (const lineNo of findTsTypeAssertionLinesInSource(raw)) {
+        violations.push({
+          file: filePath,
+          line: lineNo,
+          snippet: sanitizeSnippetForOutput(rawLines[lineNo - 1] ?? '', 160),
+        });
       }
     } else if (cleanKey === 'no-bot-mention') {
       if (!['.ts', '.tsx', '.mjs', '.js', '.md', '.json', '.yml', '.yaml'].includes(ext)) continue;
-      const lines = readFileSync(filePath, 'utf8').split('\n');
+      const lines = readBoundedRegularFile(filePath, MAX_INPUT_BYTES, 'targetPaths').split('\n');
       for (let idx = 0; idx < lines.length; idx++) {
         const ln = lines[idx];
         if (/(?:^|[^A-Za-z0-9_])@(?:codex|coderabbitai)\b/i.test(ln) || /^\s*\/gemini\b/i.test(ln)) {
-          violations.push({ file: filePath, line: idx + 1, snippet: ln.trim().slice(0, 160) });
+          violations.push({ file: filePath, line: idx + 1, snippet: sanitizeSnippetForOutput(ln, 160) });
         }
       }
     } else if (cleanKey === 'require-navigation-header') {
       if (!['.ts', '.mjs', '.md'].includes(ext) || /^LICENSE(?:\..+)?$/i.test(basename(filePath))) continue;
-      let text = readFileSync(filePath, 'utf8').replace(/\r\n/g, '\n');
+      let text = readBoundedRegularFile(filePath, MAX_INPUT_BYTES, 'targetPaths').replace(/\r\n/g, '\n');
       if (ext === '.md' && text.startsWith('---\n')) {
         const endFm = text.indexOf('\n---\n', 4);
         if (endFm !== -1) text = text.slice(endFm + 5);
       }
       const head = text.split('\n').slice(0, 10).join('\n');
       if (!head.includes('檔案用途：')) {
-        violations.push({ file: filePath, line: 1, snippet: head.slice(0, 120) });
+        violations.push({ file: filePath, line: 1, snippet: sanitizeSnippetForOutput(head, 120) });
       }
     }
   }
@@ -855,13 +1547,13 @@ function renderCliCheckStub(group) {
   const inertSpec = serializeInertJson(buildStubSpecPayload(group));
   const inertNextSteps = serializeInertJson(STUB_NEXT_STEP_MESSAGES);
   const fsImports = hasBuiltinDetector
-    ? "import { lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';\nimport { basename, extname, join, resolve } from 'node:path';"
+    ? "import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync, realpathSync } from 'node:fs';\nimport { basename, extname, join, resolve } from 'node:path';"
     : "import { realpathSync } from 'node:fs';";
   const detectorSection = hasBuiltinDetector
     ? [
       BUILTIN_DETECTOR_SOURCE,
       '',
-      'export function detectViolations(targetPaths = process.argv.slice(2)) {',
+      'export function detectViolations(targetPaths = []) {',
       '  return scanBuiltinViolationsForRule(RULE_SPEC.ruleKey, targetPaths);',
       '}',
     ].join('\n')
@@ -894,6 +1586,33 @@ function renderCliCheckStub(group) {
     "  const rawEnv = String(process.env.LC_ALL || process.env.LC_MESSAGES || process.env.LANG || '').trim();",
     '  const match = /^(zh|id|ja|ko|es)(?:$|[-_.@])/i.exec(rawEnv);',
     "  return match ? match[1].toLowerCase() : 'en';",
+    '}',
+    '',
+    '// 嚴格解析 CLI 旗標，拒絕未知 --* / -* 旗標被當作路徑掃描，並支援單次 --locale 指定。',
+    'function parseStubCliArgs(argv = process.argv.slice(2)) {',
+    "  if (!Array.isArray(argv)) throw new Error('invalid-argv');",
+    '  let locale;',
+    '  let sawLocale = false;',
+    '  const targetPaths = [];',
+    '  for (let i = 0; i < argv.length; i++) {',
+    '    const token = argv[i];',
+    "    if (typeof token !== 'string' || token.length === 0) throw new Error('invalid-argument');",
+    "    if (token === '--locale') {",
+    "      if (sawLocale) throw new Error('duplicate-locale');",
+    '      sawLocale = true;',
+    '      const val = argv[++i];',
+    "      if (typeof val !== 'string' || !Object.hasOwn(NEXT_STEP_BY_LOCALE, val)) {",
+    "        throw new RangeError('invalid-locale');",
+    '      }',
+    '      locale = val;',
+    '      continue;',
+    '    }',
+    "    if (token.startsWith('-')) {",
+    "      throw new Error('unknown-flag');",
+    '    }',
+    '    targetPaths.push(token);',
+    '  }',
+    '  return { locale, targetPaths };',
     '}',
     '',
     detectorSection,
@@ -944,7 +1663,27 @@ function renderCliCheckStub(group) {
     '}',
     '',
     'if (isDirectCliRun()) {',
-    '  process.exitCode = runCliCheck({ configured: PROPOSAL_CONFIGURED, violations: detectViolations() });',
+    '  try {',
+    '    const cliArgs = parseStubCliArgs(process.argv.slice(2));',
+    '    // 未設定前絕不執行 detectViolations()，避免未審閱骨架在預設執行時走訪任意檔案系統路徑。',
+    '    const violations = PROPOSAL_CONFIGURED ? detectViolations(cliArgs.targetPaths) : [];',
+    '    process.exitCode = runCliCheck({',
+    '      configured: PROPOSAL_CONFIGURED,',
+    '      locale: cliArgs.locale,',
+    '      violations,',
+    '    });',
+    '  } catch (err) {',
+    '    const fallbackLocale = resolveStubLocale();',
+    "    const reason = err instanceof Error && err.message ? err.message : 'invalid-input';",
+    '    console.error(JSON.stringify({',
+    '      schemaVersion: 1,',
+    '      ruleKey: RULE_SPEC.ruleKey,',
+    "      error: 'invalid',",
+    '      reason,',
+    '      locale: fallbackLocale,',
+    '    }));',
+    '    process.exitCode = 2;',
+    '  }',
     '}',
     '',
   ].join('\n');
@@ -1036,19 +1775,20 @@ export function compileFindingsToRules(rawBundle, options = {}) {
     }
     const observedPaths = [...observedPathSet].sort(codeUnitCompare).slice(0, MAX_RECORDED_PATHS);
     const suggestedFileName = suggestedFileNameFor(entry.ruleKey, entry.targetKind);
+    const canonicalBuiltin = BUILTIN_CANONICAL_RULE_MAP.get(entry.ruleKey);
 
     const groupSummary = {
       ruleKey: entry.ruleKey,
       targetKind: entry.targetKind,
-      severity: primary.severity,
-      category: primary.category,
+      severity: canonicalBuiltin ? canonicalBuiltin.severity : primary.severity,
+      category: canonicalBuiltin ? canonicalBuiltin.category : primary.category,
       distinctPrCount,
       totalOccurrences,
       distinctPrIds,
       observedPaths,
-      title: primary.title,
-      remediation: primary.remediation,
-      patternHint,
+      title: canonicalBuiltin ? canonicalBuiltin.title : primary.title,
+      remediation: canonicalBuiltin ? canonicalBuiltin.remediation : primary.remediation,
+      patternHint: canonicalBuiltin ? canonicalBuiltin.patternHint : patternHint,
       suggestedFileName,
     };
 
@@ -1075,7 +1815,7 @@ export function compileFindingsToRules(rawBundle, options = {}) {
   };
 }
 
-export function readBoundedRegularFile(filePath, maxBytes = MAX_INPUT_BYTES, field = 'input') {
+export function readBoundedRegularFile(filePath, maxBytes = MAX_INPUT_BYTES, field = 'input', rejectHardlinks = false) {
   if (typeof filePath !== 'string' || !filePath.length || ANY_CONTROL_RE.test(filePath) || INVISIBLE_OR_BIDI_RE.test(filePath)) {
     throw new InputError(field);
   }
@@ -1085,7 +1825,7 @@ export function readBoundedRegularFile(filePath, maxBytes = MAX_INPUT_BYTES, fie
   } catch {
     throw new InputError(field);
   }
-  if (stat.isSymbolicLink() || !stat.isFile() || stat.size > maxBytes) {
+  if (stat.isSymbolicLink() || !stat.isFile() || stat.size > maxBytes || (rejectHardlinks && stat.nlink > 1)) {
     throw new InputError(field);
   }
   // 以 O_NOFOLLOW | O_NONBLOCK 開啟檔案描述符，並以 readSync 嚴格限制最多讀取 maxBytes + 1 位元組，
@@ -1096,7 +1836,7 @@ export function readBoundedRegularFile(filePath, maxBytes = MAX_INPUT_BYTES, fie
     const nonblock = typeof constants.O_NONBLOCK === 'number' ? constants.O_NONBLOCK : 0;
     fd = openSync(filePath, constants.O_RDONLY | nofollow | nonblock);
     const fstat = fstatSync(fd);
-    if (!fstat.isFile() || fstat.size > maxBytes) throw new InputError(field);
+    if (!fstat.isFile() || fstat.size > maxBytes || (rejectHardlinks && fstat.nlink > 1)) throw new InputError(field);
 
     const readCap = maxBytes + 1;
     const scratch = Buffer.allocUnsafe(Math.min(65_536, readCap));
@@ -1193,13 +1933,16 @@ function assertSafeTargetPrecheck(realOutDir, fileName, overwriteConfigured = fa
       throw new InputError('out-dir');
     }
   }
-  // 拒絕預放的符號連結、非一般檔案與硬連結（nlink > 1），防止透過硬連結覆寫使用者其他檔案。
+  // 拒絕預放的符號連結、非一般檔案與硬連結（nlink > 1），且當既有骨架超過 MAX_OUTPUT_FILE_BYTES 時一律 fail-closed，防止繞過 PROPOSAL_CONFIGURED 保護。
   if (existingStat) {
     if (existingStat.isSymbolicLink() || !existingStat.isFile() || existingStat.nlink > 1) {
       throw new InputError('out-dir');
     }
-    if (!overwriteConfigured && fileName !== 'proposals.manifest.json' && existingStat.size <= MAX_OUTPUT_FILE_BYTES) {
-      const existingText = readFileSync(targetPath, 'utf8');
+    if (!overwriteConfigured && fileName !== 'proposals.manifest.json') {
+      if (existingStat.size > MAX_OUTPUT_FILE_BYTES) {
+        throw new InputError('out-dir');
+      }
+      const existingText = readBoundedRegularFile(targetPath, MAX_OUTPUT_FILE_BYTES, 'out-dir', true);
       if (/\bPROPOSAL_CONFIGURED\s*=\s*true\b/.test(existingText)) {
         throw new InputError('overwrite-configured');
       }
@@ -1210,7 +1953,7 @@ function assertSafeTargetPrecheck(realOutDir, fileName, overwriteConfigured = fa
 
 let atomicTmpSeq = 0;
 
-function writeValidatedFileAtomicFd(realOutDir, targetPath, content) {
+function writeValidatedFileAtomicFd(realOutDir, targetPath, content, overwriteConfigured = false) {
   if (dirname(targetPath) !== realOutDir || realpathSync(dirname(targetPath)) !== realOutDir) {
     throw new InputError('out-dir');
   }
@@ -1233,7 +1976,7 @@ function writeValidatedFileAtomicFd(realOutDir, targetPath, content) {
     closeSync(fd);
     fd = null;
 
-    // renameSync 前再次確認目標路徑未在寫入期間被置換為符號連結、非一般檔案或硬連結。
+    // renameSync 前再次確認目標路徑未在寫入期間被置換為符號連結、硬連結、超限檔案或已啟用之 PROPOSAL_CONFIGURED 骨架。
     let curTargetStat = null;
     try {
       curTargetStat = lstatSync(targetPath);
@@ -1242,8 +1985,19 @@ function writeValidatedFileAtomicFd(realOutDir, targetPath, content) {
         throw new InputError('out-dir');
       }
     }
-    if (curTargetStat && (curTargetStat.isSymbolicLink() || !curTargetStat.isFile() || curTargetStat.nlink > 1)) {
-      throw new InputError('out-dir');
+    if (curTargetStat) {
+      if (curTargetStat.isSymbolicLink() || !curTargetStat.isFile() || curTargetStat.nlink > 1) {
+        throw new InputError('out-dir');
+      }
+      if (!overwriteConfigured && basename(targetPath) !== 'proposals.manifest.json') {
+        if (curTargetStat.size > MAX_OUTPUT_FILE_BYTES) {
+          throw new InputError('out-dir');
+        }
+        const latestExisting = readBoundedRegularFile(targetPath, MAX_OUTPUT_FILE_BYTES, 'out-dir', true);
+        if (/\bPROPOSAL_CONFIGURED\s*=\s*true\b/.test(latestExisting)) {
+          throw new InputError('overwrite-configured');
+        }
+      }
     }
     renameSync(tmpPath, targetPath);
     renamed = true;
@@ -1312,41 +2066,148 @@ export function writeProposalsToDir(report, outDir, options = {}) {
 
   const writtenFiles = [];
   for (const item of checkedTargets) {
-    writeValidatedFileAtomicFd(realOutDir, item.targetPath, item.content);
+    writeValidatedFileAtomicFd(realOutDir, item.targetPath, item.content, overwriteConfigured);
     writtenFiles.push(item.fileName);
   }
 
   return { outDir: realOutDir, writtenFiles };
 }
 
-// Phase 2：離線匯入 GitHub PR reviews / review comments / audit-history JSON，正規化 CRLF 為 LF（仍拒絕裸 CR 與隱形字元）並轉為 schemaVersion: 1 bundle。
+// Phase 2：離線匯入 GitHub PR reviews / review comments / audit-history JSON，正規化 CRLF 為 LF、水平 Tab (\t) 為空白（仍拒絕裸 CR 與其他控制/隱形字元）並轉為 schemaVersion: 1 bundle。
 function normalizeExportedReviewProse(raw, field) {
   if (typeof raw !== 'string') throw new InputError(field);
-  const lfNormalized = raw.replace(/\r\n/g, '\n');
-  if (DISALLOWED_PROSE_CONTROL_RE.test(lfNormalized) || INVISIBLE_OR_BIDI_RE.test(lfNormalized)) {
+  const normalized = raw.replace(/\r\n/g, '\n').replace(/\t/g, ' ');
+  if (DISALLOWED_PROSE_CONTROL_RE.test(normalized) || INVISIBLE_OR_BIDI_RE.test(normalized)) {
     throw new InputError(field);
   }
-  return lfNormalized;
+  return normalized;
+}
+
+// 嚴格驗證 GitHub PR URL：僅接受 https://github.com/<owner>/<repo>/pull/<n> 或 https://api.github.com/repos/<owner>/<repo>/pulls/<n>，
+// 拒絕 http、userinfo、自訂或顯式連接埠、非 GitHub 主機與一般 /issues/<n> 網址。
+function parseCanonicalGitHubUrl(rawUrl, expectedKind, field = 'review.prId') {
+  const s = assertSafeSingleLineAsciiOrText(rawUrl, field, 2048);
+  if (s !== s.trim() || s.includes('\\') || /%(?:2e|2f|5c)/i.test(s)) {
+    throw new InputError(field);
+  }
+  if (!/^https:\/\/(?:github\.com|api\.github\.com)\//i.test(s)) {
+    throw new InputError(field);
+  }
+  let parsed;
+  try {
+    parsed = new URL(s);
+  } catch {
+    throw new InputError(field);
+  }
+  if (parsed.protocol !== 'https:' || parsed.username !== '' || parsed.password !== '' || parsed.port !== '') {
+    throw new InputError(field);
+  }
+  const rawAfterOrigin = s.slice('https://'.length + parsed.hostname.length);
+  const rawPathOnly = rawAfterOrigin.split(/[?#]/, 1)[0];
+  if (rawPathOnly !== parsed.pathname) {
+    throw new InputError(field);
+  }
+  const host = parsed.hostname.toLowerCase();
+  let match = null;
+  if (expectedKind === 'pr') {
+    if (host === 'api.github.com') {
+      match = /^\/repos\/([^/]+)\/([^/]+)\/pulls\/([1-9]\d*)(?:\/.*)?$/.exec(parsed.pathname);
+    } else if (host === 'github.com') {
+      match = /^\/([^/]+)\/([^/]+)\/pull\/([1-9]\d*)(?:\/.*)?$/.exec(parsed.pathname);
+    }
+  } else if (expectedKind === 'issue-api') {
+    if (host === 'api.github.com') {
+      match = /^\/repos\/([^/]+)\/([^/]+)\/issues\/([1-9]\d*)(?:\/.*)?$/.exec(parsed.pathname);
+    }
+  }
+  if (!match) throw new InputError(field);
+  const slug = `${match[1]}/${match[2]}`;
+  const numStr = match[3];
+  if (!isValidRepositorySlug(slug) || numStr.length > 20) {
+    throw new InputError(field);
+  }
+  return {
+    slug,
+    repoLower: slug.toLowerCase(),
+    numStr,
+  };
 }
 
 function extractPrIdFromReviewEntry(rec) {
-  if (typeof rec.prId === 'string' && rec.prId.trim().length > 0) {
-    return rec.prId.trim();
+  let agreedSlug = null;
+  let agreedRepoLower = null;
+  let agreedNumStr = null;
+  let shortPrDisplay = null;
+  let sawPrUrl = false;
+
+  const mergeRepoAndNumber = (slug, repoLower, numStr) => {
+    if (agreedNumStr !== null && agreedNumStr !== numStr) {
+      throw new InputError('review.prId');
+    }
+    agreedNumStr = numStr;
+    if (repoLower !== null) {
+      if (agreedRepoLower !== null && agreedRepoLower !== repoLower) {
+        throw new InputError('review.prId');
+      }
+      agreedRepoLower = repoLower;
+      if (agreedSlug === null) agreedSlug = slug;
+    }
+  };
+
+  for (const prUrlField of ['pull_request_url', 'html_url']) {
+    const rawVal = rec[prUrlField];
+    if (rawVal === undefined || rawVal === null) continue;
+    const parsedUrl = parseCanonicalGitHubUrl(rawVal, 'pr', 'review.prId');
+    sawPrUrl = true;
+    mergeRepoAndNumber(parsedUrl.slug, parsedUrl.repoLower, parsedUrl.numStr);
   }
+
+  // GitHub PR issue comment 會同時帶 html_url (/pull/<n>) 與 issue_url (/repos/.../issues/<n>)；
+  // 若僅有 issue_url 而無任何 PR URL 證據，必須拒絕以免將一般 GitHub Issue 誤計為 PR。
+  if (rec.issue_url !== undefined && rec.issue_url !== null) {
+    if (!sawPrUrl) throw new InputError('review.prId');
+    const parsedIssueApi = parseCanonicalGitHubUrl(rec.issue_url, 'issue-api', 'review.prId');
+    mergeRepoAndNumber(parsedIssueApi.slug, parsedIssueApi.repoLower, parsedIssueApi.numStr);
+  }
+
+  if (rec.prId !== undefined && rec.prId !== null) {
+    if (typeof rec.prId !== 'string' || !rec.prId.trim().length) {
+      throw new InputError('review.prId');
+    }
+    const trimmed = rec.prId.trim();
+    let parsedRef;
+    try {
+      parsedRef = parsePrReference(trimmed, null);
+    } catch {
+      throw new InputError('review.prId');
+    }
+    const hashIdx = parsedRef.canonicalPrKey.lastIndexOf('#');
+    const numStr = parsedRef.canonicalPrKey.slice(hashIdx + 1);
+    if (parsedRef.kind === 'repo-qualified') {
+      const rawSlug = trimmed.slice(0, trimmed.lastIndexOf('#'));
+      mergeRepoAndNumber(rawSlug, parsedRef.repoLower, numStr);
+    } else {
+      shortPrDisplay = trimmed;
+      mergeRepoAndNumber(null, null, numStr);
+    }
+  }
+
   for (const numField of ['prNumber', 'pull_number', 'number']) {
     const v = rec[numField];
-    if (typeof v === 'number' && Number.isSafeInteger(v) && v >= 1) {
-      return `#${v}`;
+    if (v === undefined || v === null) continue;
+    if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < 1) {
+      throw new InputError('review.prId');
     }
+    mergeRepoAndNumber(null, null, String(v));
   }
-  for (const urlField of ['pull_request_url', 'html_url', 'issue_url']) {
-    const u = rec[urlField];
-    if (typeof u === 'string') {
-      const m = /(?:\/pulls\/|\/pull\/|\/issues\/)([1-9]\d*)(?:$|[/?#])/.exec(u);
-      if (m) return `#${m[1]}`;
-    }
+
+  if (agreedNumStr === null) {
+    throw new InputError('review.prId');
   }
-  throw new InputError('review.prId');
+  if (agreedSlug !== null) {
+    return `${agreedSlug}#${agreedNumStr}`;
+  }
+  return shortPrDisplay ?? `#${agreedNumStr}`;
 }
 
 function safeOptionalRelPath(rawPath) {
@@ -1359,48 +2220,36 @@ function safeOptionalRelPath(rawPath) {
   }
 }
 
-const REVIEW_HEURISTIC_RULES = Object.freeze([
-  Object.freeze({
-    ruleKey: 'no-ts-type-assertion',
-    targetKind: 'cli-check',
-    category: 'type-safety',
-    severity: 'P1',
-    title: 'Disallowed TypeScript `as` type assertion bypasses static type narrowing',
-    remediation: 'Narrow types at the function boundary or use discriminant checks / `as const` instead of general `as Type` assertions.',
-    patternHint: 'as Type',
-    match: (text) => /\btype\s+assertion\b|`as\s+[A-Za-z_]|consistent-type-assertions|\bas\s+unknown\s+as\b/i.test(text),
-  }),
-  Object.freeze({
-    ruleKey: 'no-bot-mention',
-    targetKind: 'cli-check',
-    category: 'bot-hygiene',
-    severity: 'P1',
-    title: 'Automated or review text contains raw bot trigger (@codex, @coderabbitai, or /gemini)',
-    remediation: 'Strip or escape @codex, @coderabbitai, and leading /gemini slash triggers in automated comments and templates.',
-    patternHint: '@codex / @coderabbitai / /gemini',
-    match: (text) => /@(?:codex|coderabbitai)\b|\/gemini\b|\bbot\s+(?:slash|mention|trigger)\b/i.test(text),
-  }),
-  Object.freeze({
-    ruleKey: 'require-navigation-header',
-    targetKind: 'cli-check',
-    category: 'doc-hygiene',
-    severity: 'P2',
-    title: 'Human-maintained source or Markdown file is missing the opening navigation header (檔案用途：)',
-    remediation: 'Add a concise Traditional Chinese purpose/layer/relations header (`檔案用途：...`) within the first 10 lines.',
-    patternHint: '檔案用途：',
-    match: (text) => /檔案用途：|\bnavigation\s+header\b/i.test(text),
-  }),
-  Object.freeze({
-    ruleKey: 'require-bounded-file-read',
-    targetKind: 'cli-check',
-    category: 'io-safety',
-    severity: 'P1',
-    title: 'Unbounded file read without symlink rejection and byte-size cap',
-    remediation: 'Check `lstatSync` to reject symlinks and oversize files, then open with `O_NOFOLLOW` and bounded `readSync`.',
-    patternHint: 'O_NOFOLLOW',
-    match: (text) => /\bO_NOFOLLOW\b|\bunbounded\s+readFileSync\b/i.test(text),
-  }),
-]);
+// 依 CommonMark §4.5 遮蔽 ``` 與 ~~~ 圍欄程式碼區塊（含清單縮排與未閉合圍欄），避免範例程式碼中的假 bullet 被誤納為真實審查意見。
+function stripMarkdownFencedCodeBlocks(lines) {
+  const active = [];
+  let openFenceChar = null;
+  let openFenceLen = 0;
+  for (const ln of lines) {
+    if (openFenceChar === null) {
+      const openMatch = /^[ ]*(`{3,}|~{3,})(.*)$/.exec(ln);
+      if (openMatch) {
+        const seq = openMatch[1];
+        const info = openMatch[2];
+        if (seq[0] === '~' || !info.includes('`')) {
+          openFenceChar = seq[0];
+          openFenceLen = seq.length;
+          active.push('');
+          continue;
+        }
+      }
+      active.push(ln);
+    } else {
+      const closeMatch = /^[ ]*(`{3,}|~{3,})[ ]*$/.exec(ln);
+      if (closeMatch && closeMatch[1][0] === openFenceChar && closeMatch[1].length >= openFenceLen) {
+        openFenceChar = null;
+        openFenceLen = 0;
+      }
+      active.push('');
+    }
+  }
+  return active;
+}
 
 export function ingestGitHubReviewsToBundle(rawPayload, options = {}) {
   let repository = options.repository;
@@ -1413,58 +2262,105 @@ export function ingestGitHubReviewsToBundle(rawPayload, options = {}) {
   let items;
   if (Array.isArray(rawPayload)) {
     items = assertDenseArray(rawPayload, 'reviews');
+    if (items.length > MAX_FINDINGS_COUNT) throw new InputError('reviews');
   } else {
     const obj = assertPlainObject(rawPayload, 'reviews');
     if (Object.hasOwn(obj, '__proto__')) throw new InputError('reviews');
-    if (obj.repository !== undefined && obj.repository !== null && repository === undefined) {
+    if (obj.repository !== undefined && obj.repository !== null) {
       const rawRepo = assertSafeSingleLineAsciiOrText(obj.repository, 'repository', 200);
       if (!isValidRepositorySlug(rawRepo)) throw new InputError('repository');
-      repository = rawRepo;
+      if (repository !== undefined && repository !== null && rawRepo.toLowerCase() !== repository.toLowerCase()) {
+        throw new InputError('repository');
+      }
+      if (repository === undefined || repository === null) {
+        repository = rawRepo;
+      }
     }
-    const listCandidate = obj.reviews ?? obj.comments ?? obj.items ?? obj.entries ?? obj.pullRequests;
-    items = assertDenseArray(listCandidate, 'reviews');
+    // 當匯出 JSON 同時包含 reviews 與 comments 等多個陣列欄位時予以合併而非丟棄後者，並在匯入期嚴格控管總筆數上限。
+    const combined = [];
+    let sawCollection = false;
+    for (const key of ['reviews', 'comments', 'items', 'entries', 'pullRequests']) {
+      if (obj[key] === undefined) continue;
+      sawCollection = true;
+      const arr = assertDenseArray(obj[key], 'reviews');
+      if (combined.length + arr.length > MAX_FINDINGS_COUNT) {
+        throw new InputError('reviews');
+      }
+      for (const el of arr) combined.push(el);
+    }
+    if (!sawCollection) throw new InputError('reviews');
+    items = combined;
   }
 
-  if (items.length > MAX_FINDINGS_COUNT) throw new InputError('reviews');
-
   const findings = [];
-  const structuredLineRe = /^[ \t]*[-*][ \t]*\[(P0|P1|P2)\][ \t]+(?:(?:\[rule:([a-z0-9-]+)\][ \t]+)?([^—\n]{1,240}?)[ \t]+—[ \t]+)?([^\n]{3,200})$/;
+  const pushFinding = (record) => {
+    if (findings.length >= MAX_FINDINGS_COUNT) {
+      throw new InputError('findings');
+    }
+    findings.push(record);
+  };
+  const bulletHeaderRe = /^([ ]*)[-*][ ]*\[(P0|P1|P2)\][ ]+([^\n]{3,4000})$/;
+  const anySeverityBulletRe = /^[ ]*[-*+][ ]*\[[pP][0-9]\]/;
+  const anyPeerBlockRe = /^([ ]*)(?:[-*+][ ]+|\d+[.)][ ]+|#{1,6}[ ]+)/;
+  let sawShortReviewPr = false;
+  let inferredReviewRepoLower = null;
 
   for (const rawItem of items) {
     const rec = assertPlainObject(rawItem, 'review');
     if (Object.hasOwn(rec, '__proto__')) throw new InputError('review');
     const prId = extractPrIdFromReviewEntry(rec);
+    // 即使單筆 review 內文未命中規則（如純 LGTM），仍強制驗證跨筆倉庫一致性，杜絕混入外部倉庫或裸編號與帶倉庫編號混用。
+    const entryPrRef = parsePrReference(prId, repository ?? null);
+    if (!repository) {
+      if (entryPrRef.kind === 'short') {
+        if (inferredReviewRepoLower !== null) throw new InputError('review.prId');
+        sawShortReviewPr = true;
+      } else {
+        if (sawShortReviewPr) throw new InputError('review.prId');
+        if (inferredReviewRepoLower !== null && inferredReviewRepoLower !== entryPrRef.repoLower) {
+          throw new InputError('review.prId');
+        }
+        inferredReviewRepoLower = entryPrRef.repoLower;
+      }
+    }
     const defaultPath = safeOptionalRelPath(rec.path ?? rec.filePath);
 
-    // 支援 audit-history --json 的 anomalies 與 pullRequests[].findings 結構化欄位匯入。
-    const structuredAuditCodes = [];
+    // 支援 audit-history --json 的 anomalies 與 pullRequests[].findings[].code 結構化欄位匯入。
+    const rawAnomalyTokens = [];
     if (Array.isArray(rec.anomalies)) {
       for (const anom of assertDenseArray(rec.anomalies, 'review.anomalies')) {
-        if (typeof anom === 'string' && anom.trim().length) structuredAuditCodes.push(anom.trim());
+        if (typeof anom === 'string' && anom.trim().length > 0) rawAnomalyTokens.push(anom.trim());
       }
     }
     if (Array.isArray(rec.findings)) {
-      for (const rf of assertDenseArray(rec.findings, 'review.findings')) {
-        if (rf && typeof rf === 'object' && !Array.isArray(rf) && typeof rf.code === 'string' && rf.code.trim().length) {
-          structuredAuditCodes.push(rf.code.trim());
+      for (const fItem of assertDenseArray(rec.findings, 'review.findings')) {
+        if (isPlainObject(fItem) && !Object.hasOwn(fItem, '__proto__') && typeof fItem.code === 'string' && fItem.code.trim().length > 0) {
+          rawAnomalyTokens.push(fItem.code.trim());
         }
       }
     }
-    for (const rawAuditCode of structuredAuditCodes) {
-      const slug = rawAuditCode
+    for (const anom of rawAnomalyTokens) {
+      const cleanAnom = normalizeExportedReviewProse(anom, 'review.anomalies');
+      const slug = cleanAnom
         .replace(/([a-z0-9])([A-Z])/g, '$1-$2')
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, '-')
         .replace(/^-+|-+$/g, '');
       if (slug.length >= 3 && RULE_KEY_RE.test(slug) && !RESERVED_RULE_KEYS.has(slug)) {
-        findings.push({
+        const candidateRuleKey = `audit-${slug}`.slice(0, 64).replace(/-+$/g, '');
+        const canonicalBuiltin = BUILTIN_CANONICAL_RULE_MAP.get(candidateRuleKey);
+        pushFinding({
           prId,
-          ruleKey: `audit-${slug}`.slice(0, 64).replace(/-+$/g, ''),
-          targetKind: 'cli-check',
-          severity: 'P1',
-          category: 'review-evidence',
-          title: `Recurring audit-history anomaly: ${rawAuditCode.slice(0, 120)}`,
-          remediation: `Enforce ReviewLatch gate verification before merge so ${rawAuditCode.slice(0, 80)} cannot bypass review policy.`,
+          ruleKey: candidateRuleKey,
+          targetKind: canonicalBuiltin ? canonicalBuiltin.targetKind : 'cli-check',
+          severity: canonicalBuiltin ? canonicalBuiltin.severity : 'P1',
+          category: canonicalBuiltin ? canonicalBuiltin.category : 'review-evidence',
+          title: canonicalBuiltin
+            ? canonicalBuiltin.title
+            : `Recurring audit-history anomaly: ${truncateCodePoints(cleanAnom, 120)}`,
+          remediation: canonicalBuiltin
+            ? canonicalBuiltin.remediation
+            : `Enforce ReviewLatch gate verification before merge so ${truncateCodePoints(cleanAnom, 80)} cannot bypass review policy.`,
         });
       }
     }
@@ -1473,24 +2369,56 @@ export function ingestGitHubReviewsToBundle(rawPayload, options = {}) {
     const body = normalizeExportedReviewProse(rec.body, 'review.body');
     if (!body.trim().length) continue;
 
-    const lines = body.split('\n');
+    const activeLines = stripMarkdownFencedCodeBlocks(body.split('\n'));
+    const activeBody = activeLines.join('\n');
+    if (!activeBody.trim().length) continue;
+
     let matchedStructuredInEntry = false;
 
-    for (let idx = 0; idx < lines.length; idx++) {
-      const m = structuredLineRe.exec(lines[idx]);
-      if (!m) continue;
-      const severity = m[1];
-      const explicitRuleTag = m[2];
-      const locToken = m[3];
-      const rawTitle = m[4].trim();
+    for (let idx = 0; idx < activeLines.length; idx++) {
+      const hm = bulletHeaderRe.exec(activeLines[idx]);
+      if (!hm) continue;
+      const currentIndent = hm[1].length;
+      const severity = hm[2];
+      let rest = hm[3].trim();
+
+      // 先萃取並完全剝除 [rule:<key>] 標籤，避免未帶路徑分隔符「—」時將標籤殘留進 title 與預設 remediation。
+      let explicitRuleTag;
+      const ruleTagMatches = [...rest.matchAll(/\[rule:([^\]]*)\]/gi)];
+      for (const tm of ruleTagMatches) {
+        const validatedTag = validateRuleKey(tm[1].trim());
+        if (explicitRuleTag !== undefined && explicitRuleTag !== validatedTag) {
+          throw new InputError('finding.ruleKey');
+        }
+        explicitRuleTag = validatedTag;
+      }
+      if (ruleTagMatches.length > 0) {
+        rest = rest.replace(/[ ]*\[rule:[^\]]*\][ ]*/gi, ' ').replace(/^—[ ]*/, '').trim();
+      }
+
+      let locToken;
+      let rawTitle;
+      const locSplit = /^([^—\n]{1,240}?)[ ]+—[ ]+(.+)$/.exec(rest);
+      if (locSplit) {
+        locToken = locSplit[1].trim();
+        rawTitle = locSplit[2].trim();
+      } else {
+        rawTitle = rest;
+      }
+      if (rawTitle.length < 3) continue;
 
       let fixText = '';
-      for (let look = idx + 1; look < Math.min(lines.length, idx + 5); look++) {
-        const fm = /^[ \t]*(?:Fix|Remediation):[ \t]*(.+)$/i.exec(lines[look]);
+      for (let look = idx + 1; look < Math.min(activeLines.length, idx + 5); look++) {
+        const candidateLine = activeLines[look];
+        // 遇到下一個審查 bullet（含 [P0..P3]）或同層/上層清單與標題時立即停止，防止偷取下一筆 finding 的 Fix。
+        if (anySeverityBulletRe.test(candidateLine)) break;
+        const fm = /^[ ]*(?:[-*+][ ]+)?(?:Fix|Remediation):[ ]*(.+)$/i.exec(candidateLine);
         if (fm) {
           fixText = fm[1].trim();
           break;
         }
+        const peerMatch = anyPeerBlockRe.exec(candidateLine);
+        if (peerMatch && peerMatch[1].length <= currentIndent) break;
       }
 
       const combinedText = `${rawTitle}\n${fixText}`;
@@ -1509,25 +2437,34 @@ export function ingestGitHubReviewsToBundle(rawPayload, options = {}) {
       }
       if (!derivedKey) continue;
 
+      const cleanRuleKey = validateRuleKey(derivedKey);
+      const canonicalBuiltin = BUILTIN_CANONICAL_RULE_MAP.get(cleanRuleKey);
       const entryPath = safeOptionalRelPath(locToken) ?? defaultPath;
+      const fallbackRemediation =
+        fixText || (matchedHeuristic ? matchedHeuristic.remediation : `Enforce deterministic check for: ${rawTitle}`);
       const record = {
         prId,
-        ruleKey: validateRuleKey(derivedKey),
-        targetKind: matchedHeuristic ? matchedHeuristic.targetKind : 'cli-check',
-        severity,
-        category: matchedHeuristic ? matchedHeuristic.category : 'review-finding',
-        title: rawTitle.slice(0, 200),
-        remediation: (fixText || (matchedHeuristic ? matchedHeuristic.remediation : `Enforce deterministic check for: ${rawTitle}`)).slice(0, 600),
+        ruleKey: cleanRuleKey,
+        targetKind: canonicalBuiltin
+          ? canonicalBuiltin.targetKind
+          : (matchedHeuristic ? matchedHeuristic.targetKind : 'cli-check'),
+        severity: canonicalBuiltin ? canonicalBuiltin.severity : severity,
+        category: canonicalBuiltin
+          ? canonicalBuiltin.category
+          : (matchedHeuristic ? matchedHeuristic.category : 'review-finding'),
+        title: canonicalBuiltin ? canonicalBuiltin.title : truncateCodePoints(rawTitle, 200),
+        remediation: canonicalBuiltin ? canonicalBuiltin.remediation : truncateCodePoints(fallbackRemediation, 600),
       };
-      if (matchedHeuristic?.patternHint) record.patternHint = matchedHeuristic.patternHint;
+      const resolvedHint = canonicalBuiltin ? canonicalBuiltin.patternHint : matchedHeuristic?.patternHint;
+      if (resolvedHint) record.patternHint = resolvedHint;
       if (entryPath !== undefined) record.filePath = entryPath;
-      findings.push(record);
+      pushFinding(record);
       matchedStructuredInEntry = true;
     }
 
     if (!matchedStructuredInEntry) {
       for (const heuristic of REVIEW_HEURISTIC_RULES) {
-        if (heuristic.match(body)) {
+        if (heuristic.match(activeBody)) {
           const record = {
             prId,
             ruleKey: heuristic.ruleKey,
@@ -1539,7 +2476,7 @@ export function ingestGitHubReviewsToBundle(rawPayload, options = {}) {
             patternHint: heuristic.patternHint,
           };
           if (defaultPath !== undefined) record.filePath = defaultPath;
-          findings.push(record);
+          pushFinding(record);
         }
       }
     }

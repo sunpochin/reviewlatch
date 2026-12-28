@@ -9,7 +9,7 @@
 ![Adversarial](https://img.shields.io/badge/adversarial%20benchmark-326%2F326%20pass%20(0%25%20FP)-10b981?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-3b82f6?style=flat-square)
 
-[繁體中文](README.zh-TW.md) · [Contributing](CONTRIBUTING.md) · [Configuration](docs/configuration.md) · [Agent workflow](docs/agent-workflow.md) · [Security model](docs/security.md) · [Adversarial report](docs/adversarial-benchmark.md) · [Empirical OSS audit](docs/empirical-oss-audit.md)
+[繁體中文](README.zh-TW.md) · [Contributing](CONTRIBUTING.md) · [Configuration](docs/configuration.md) · [Agent workflow](docs/agent-workflow.md) · [Security model](docs/security.md) · [Adversarial report](docs/adversarial-benchmark.md) · [Empirical OSS audit (150 repos)](docs/empirical-150-audit.md) · [25-repo baseline](docs/empirical-oss-audit.md) · [Interactive chart](docs/empirical-150-chart.html)
 
 ## 30-Second Read-Only X-Ray: Audit Your Last 20 Merged PRs
 

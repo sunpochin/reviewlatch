@@ -1,6 +1,8 @@
 <!-- 檔案用途：記錄 25 個公開開源倉庫（500 筆已合併 PR）之匿名聚合 audit-history 實證研究與架構啟示；所在層：實證分析文件；主要關聯：TECHNICAL.md、src/history.ts、src/github.ts、src/model.ts。 -->
 # Empirical OSS Audit Report (25 Repositories, 500 Merged PRs)
 
+> Extended study available: see the [150-repo / 2,980-PR empirical audit](empirical-150-audit.md), [interactive offline chart](empirical-150-chart.html), and [anonymized JSON dataset](data/empirical-150-summary.json).
+
 This report summarizes an anonymized, strictly read-only `audit-history` study executed with ReviewLatch's Node.js ESM build (`node dist/cli.mjs audit-history --repo <OWNER/REPO> --limit 20 --json`) against **25 diverse public open-source GitHub repositories** (**500 real merged pull requests** total, sampled on 2026-12-26).
 
 No individual repository names are disclosed, and no mutations, comments, or merge actions were performed.

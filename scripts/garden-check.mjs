@@ -336,17 +336,24 @@ export function maskInactiveMarkdown(markdown) {
   const blockMaskedLines = [];
   let activeHtmlBlock = null;
   let activeFence = null;
+  let inIndentedCode = false;
   let listContentIndent = 0;
+  let prevAllowsIndentedCode = true;
 
   for (const line of rawLines) {
     const info = inspectLineContainers(line);
 
-    // 若離開外層 blockquote，區塊級 HTML 註解與圍欄程式碼區塊依 CommonMark 自動終止。
+    // 若離開外層 blockquote，區塊級 HTML 註解、圍欄與縮排程式碼區塊依 CommonMark 自動終止。
     if (activeHtmlBlock && info.quoteDepth < activeHtmlBlock.quoteDepth) {
       activeHtmlBlock = null;
+      prevAllowsIndentedCode = true;
     }
     if (activeFence && info.quoteDepth < activeFence.quoteDepth) {
       activeFence = null;
+      prevAllowsIndentedCode = true;
+    }
+    if (inIndentedCode && info.quoteDepth < 0) {
+      inIndentedCode = false;
     }
 
     if (activeHtmlBlock) {
@@ -355,6 +362,7 @@ export function maskInactiveMarkdown(markdown) {
         const maskEnd = closeIdx + 3;
         blockMaskedLines.push(' '.repeat(maskEnd) + line.slice(maskEnd));
         activeHtmlBlock = null;
+        prevAllowsIndentedCode = true;
       } else {
         blockMaskedLines.push(' '.repeat(line.length));
       }
@@ -368,15 +376,28 @@ export function maskInactiveMarkdown(markdown) {
         const closeMatch = /^(`{3,}|~{3,})[ \t]*$/.exec(trimmedAfterQuotes.slice(leadSpaces));
         if (closeMatch && closeMatch[1][0] === activeFence.char && closeMatch[1].length >= activeFence.length) {
           activeFence = null;
+          prevAllowsIndentedCode = true;
         }
       }
       blockMaskedLines.push(' '.repeat(line.length));
       continue;
     }
 
-    // 追蹤清單項目的內容縮排寬度，以辨識清單內的縮排圍欄程式碼區塊（如 `10. item` 後方的 4 空白圍欄）。
+    if (inIndentedCode) {
+      const indentThreshold = listContentIndent + 4;
+      const afterQ = info.afterQuotes;
+      if (afterQ.trim() === '' || countLeadingSpaces(afterQ) >= indentThreshold || /^ {0,3}\t/.test(afterQ)) {
+        blockMaskedLines.push(' '.repeat(line.length));
+        continue;
+      }
+      inIndentedCode = false;
+      prevAllowsIndentedCode = true;
+    }
+
+    // 追蹤清單項目的內容縮排寬度，以區分清單延續段落、清單內縮排圍欄與頂層 4 空白縮排程式碼區塊。
     if (info.listMarkerLen > 0) {
       listContentIndent = info.listMarkerLen;
+      prevAllowsIndentedCode = false;
     } else if (info.afterQuotes.trim() !== '' && countLeadingSpaces(info.afterQuotes) < listContentIndent) {
       listContentIndent = 0;
     }
@@ -396,6 +417,7 @@ export function maskInactiveMarkdown(markdown) {
         blockMaskedLines.push(
           line.slice(0, commentStart) + ' '.repeat(maskEnd - commentStart) + line.slice(maskEnd),
         );
+        prevAllowsIndentedCode = true;
       } else {
         activeHtmlBlock = { quoteDepth: info.quoteDepth };
         blockMaskedLines.push(' '.repeat(line.length));
@@ -420,6 +442,28 @@ export function maskInactiveMarkdown(markdown) {
           continue;
         }
       }
+    }
+
+    // 頂層（或超過清單內容縮排 + 4）且前一行非一般段落延續時，遮罩 4 空白／Tab 縮排程式碼區塊。
+    const indentCodeThreshold = listContentIndent + 4;
+    if (
+      prevAllowsIndentedCode
+      && info.listMarkerLen === 0
+      && info.afterQuotes.trim() !== ''
+      && (countLeadingSpaces(info.afterQuotes) >= indentCodeThreshold || (listContentIndent === 0 && /^ {0,3}\t\S/.test(info.afterQuotes)))
+    ) {
+      inIndentedCode = true;
+      blockMaskedLines.push(' '.repeat(line.length));
+      continue;
+    }
+
+    if (info.afterQuotes.trim() === '') {
+      prevAllowsIndentedCode = true;
+    } else if (/^ {0,3}#{1,6}(?:[ \t]|$)/.test(info.afterQuotes) || /^ {0,3}(?:[-*_][ \t]*){3,}$/.test(info.afterQuotes)) {
+      listContentIndent = 0;
+      prevAllowsIndentedCode = true;
+    } else {
+      prevAllowsIndentedCode = false;
     }
 
     blockMaskedLines.push(line);
@@ -549,66 +593,91 @@ function parseLinkDestination(rawInsideParens) {
   return trimmed.slice(0, end);
 }
 
-function extractInlineMarkdownLinks(segment, lineNumber, results) {
-  let pos = 0;
-  while (pos < segment.length) {
-    const openBracket = segment.indexOf('[', pos);
-    if (openBracket === -1) break;
-    // 僅在 `[` 本身被跳脫（`\[`）時略過；`\![label](url)` 的 `[` 未被跳脫，仍是一般連結。
-    if (isEscapedAt(segment, openBracket)) {
-      pos = openBracket + 1;
+function buildBracketMatchMap(text) {
+  const closeForOpen = new Int32Array(text.length).fill(-1);
+  const stack = [];
+  let escaped = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (escaped) {
+      escaped = false;
       continue;
     }
+    if (ch === '\\') {
+      escaped = true;
+      continue;
+    }
+    if (ch === '[') {
+      stack.push(i);
+    } else if (ch === ']' && stack.length > 0) {
+      closeForOpen[stack.pop()] = i;
+    }
+  }
+  return closeForOpen;
+}
 
-    // 追蹤巢狀括號深度，讓 `[![logo](img.svg)](docs/guide.md)` 能同時檢查內層圖片與外層連結。
-    let bracketDepth = 1;
-    let closeBracket = -1;
-    for (let j = openBracket + 1; j < segment.length; j += 1) {
-      if (!isEscapedAt(segment, j)) {
-        if (segment[j] === '[') bracketDepth += 1;
-        else if (segment[j] === ']') {
-          bracketDepth -= 1;
-          if (bracketDepth === 0) {
-            closeBracket = j;
-            break;
+function extractInlineMarkdownLinks(line, lineNumber, results) {
+  // 預先在 O(n) 配對 `[...]`，避免大量未閉合 `[` 造成二次方重複掃描，並支援巢狀圖片連結。
+  const closeForOpen = buildBracketMatchMap(line);
+  const ranges = [[0, line.length]];
+
+  while (ranges.length > 0) {
+    const [rangeStart, rangeEnd] = ranges.pop();
+    let pos = rangeStart;
+    while (pos < rangeEnd) {
+      const openBracket = line.indexOf('[', pos);
+      if (openBracket === -1 || openBracket >= rangeEnd) break;
+      // 僅在 `[` 本身被跳脫（`\[`）時略過；`\![label](url)` 的 `[` 未被跳脫，仍是一般連結。
+      if (isEscapedAt(line, openBracket)) {
+        pos = openBracket + 1;
+        continue;
+      }
+
+      const closeBracket = closeForOpen[openBracket];
+      if (closeBracket === -1 || closeBracket >= rangeEnd || closeBracket + 1 >= rangeEnd || line[closeBracket + 1] !== '(') {
+        pos = openBracket + 1;
+        continue;
+      }
+
+      let parenDepth = 1;
+      let cursor = closeBracket + 2;
+      let inAngle = false;
+      let titleQuote = null;
+      while (cursor < rangeEnd && parenDepth > 0) {
+        const c = line[cursor];
+        if (!isEscapedAt(line, cursor)) {
+          if (titleQuote !== null) {
+            if (c === titleQuote) titleQuote = null;
+          } else if (inAngle) {
+            if (c === '>') inAngle = false;
+          } else if (c === '<') {
+            inAngle = true;
+          } else if ((c === '"' || c === '\'') && cursor > closeBracket + 2 && /\s/.test(line[cursor - 1])) {
+            // 忽略 link title 引號內的括號，避免 `"a ( title"` 造成目的括號深度失衡。
+            titleQuote = c;
+          } else if (c === '(') {
+            parenDepth += 1;
+          } else if (c === ')') {
+            parenDepth -= 1;
           }
         }
+        if (parenDepth === 0) break;
+        cursor += 1;
       }
-    }
 
-    if (closeBracket === -1 || closeBracket + 1 >= segment.length || segment[closeBracket + 1] !== '(') {
-      pos = openBracket + 1;
-      continue;
-    }
-
-    let parenDepth = 1;
-    let cursor = closeBracket + 2;
-    let inAngle = false;
-    while (cursor < segment.length && parenDepth > 0) {
-      const c = segment[cursor];
-      if (!isEscapedAt(segment, cursor)) {
-        if (c === '<') inAngle = true;
-        else if (c === '>') inAngle = false;
-        else if (!inAngle && c === '(') parenDepth += 1;
-        else if (!inAngle && c === ')') parenDepth -= 1;
+      if (parenDepth === 0) {
+        if (openBracket + 1 < closeBracket) {
+          ranges.push([openBracket + 1, closeBracket]);
+        }
+        const rawDest = line.slice(closeBracket + 2, cursor);
+        results.push({
+          line: lineNumber,
+          rawTarget: parseLinkDestination(rawDest),
+        });
+        pos = cursor + 1;
+      } else {
+        pos = openBracket + 1;
       }
-      if (parenDepth === 0) break;
-      cursor += 1;
-    }
-
-    if (parenDepth === 0) {
-      const innerLabel = segment.slice(openBracket + 1, closeBracket);
-      if (innerLabel.includes('[')) {
-        extractInlineMarkdownLinks(innerLabel, lineNumber, results);
-      }
-      const rawDest = segment.slice(closeBracket + 2, cursor);
-      results.push({
-        line: lineNumber,
-        rawTarget: parseLinkDestination(rawDest),
-      });
-      pos = cursor + 1;
-    } else {
-      pos = openBracket + 1;
     }
   }
 }
@@ -643,18 +712,24 @@ export function extractMarkdownLinks(markdown) {
         canOpenRefDef = false;
       }
     }
+  }
 
-    // 先鎖定 `<img>` / `<a>` 標籤再檢查前綴為空白的 `src`/`href`，避免誤觸 `data-src` 或 `data-href`。
-    const tagRe = /<(?:img|a)(?=[\s/>])([^>]*)>/gi;
-    let tagMatch;
-    while ((tagMatch = tagRe.exec(line)) !== null) {
-      const attrs = tagMatch[1];
-      const attrRe = /(?:^|\s)(?:src|href)[ \t]*=[ \t]*(?:"([^"]*)"|'([^']*)')/gi;
-      let attrMatch;
-      while ((attrMatch = attrRe.exec(attrs)) !== null) {
-        const attrVal = (attrMatch[1] ?? attrMatch[2] ?? '').trim();
-        results.push({ line: lineNumber, rawTarget: attrVal });
-      }
+  // 跨行掃描遮罩後文本中的 HTML `<img>` 與 `<a>` 標籤，同時只匹配前綴為空白的 `src`/`href` 以排除 `data-src`。
+  const tagRe = /<(?:img|a)(?=[\s/>])([^>]*)>/gi;
+  let tagMatch;
+  let scanOffset = 0;
+  let scanLine = 1;
+  while ((tagMatch = tagRe.exec(masked)) !== null) {
+    while (scanOffset < tagMatch.index) {
+      if (masked[scanOffset] === '\n') scanLine += 1;
+      scanOffset += 1;
+    }
+    const attrs = tagMatch[1];
+    const attrRe = /(?:^|\s)(?:src|href)[ \t]*=[ \t]*(?:"([^"]*)"|'([^']*)')/gi;
+    let attrMatch;
+    while ((attrMatch = attrRe.exec(attrs)) !== null) {
+      const attrVal = (attrMatch[1] ?? attrMatch[2] ?? '').trim();
+      results.push({ line: scanLine, rawTarget: attrVal });
     }
   }
 
@@ -917,8 +992,17 @@ function countExecutableTestCalls(tsSource) {
     i += 1;
   }
 
-  const matches = cleaned.match(/\b(?:test|it)\s*\(/g);
-  return matches ? matches.length : 0;
+  // 排除 `regex.test("x")` 等屬性呼叫與 `function test()` 宣告，同時保留 `test(...)`、`it(...)` 與 `test.each(...)` 等參數化測試。
+  const testCallRe = /(?:^|[^\w$.])(?:test|it)(?:\s*\.\s*(?:each|only|skip|todo))?\s*\(/g;
+  let count = 0;
+  let m;
+  while ((m = testCallRe.exec(cleaned)) !== null) {
+    const prefixOffset = /^[^\w$.]/.test(m[0]) ? 1 : 0;
+    const before = cleaned.slice(0, m.index + prefixOffset);
+    if (/\bfunction\s+$/.test(before)) continue;
+    count += 1;
+  }
+  return count;
 }
 
 function parseDigits(raw) {
@@ -1185,11 +1269,45 @@ function checkReadmeBenchmarkClaims({ readmeFile, locale, authoritativeTotal, fi
   }
 }
 
-function checkEmpiricalCalloutDrift({ readmeFile, empiricalSummary, findings }) {
-  const maskedLines = maskInactiveMarkdown(readRegularUtf8(readmeFile.absPath)).split('\n');
+function isValidEmpiricalSummary(empiricalSummary) {
   const totalPrs = empiricalSummary?.studyScope?.totalMergedPrs;
   const agg = empiricalSummary?.aggregate;
-  if (typeof totalPrs !== 'number' || !agg || typeof agg !== 'object') return;
+  if (!Number.isInteger(totalPrs) || totalPrs <= 0 || !agg || typeof agg !== 'object') {
+    return false;
+  }
+  const requiredFields = [
+    'flaggedExcludingChecks',
+    'cleanExcludingChecks',
+    'flaggedMerged',
+    'cleanMerged',
+    'unresolvedThreadsPrs',
+    'approvedWithUnresolvedThreads',
+  ];
+  return requiredFields.every((field) => Number.isInteger(agg[field]) && agg[field] >= 0);
+}
+
+function hasEmpiricalCalloutBlock(maskedLines) {
+  let blockStart = -1;
+  for (let idx = 0; idx < maskedLines.length; idx += 1) {
+    if (maskedLines[idx].trimStart().startsWith('>')) {
+      if (blockStart === -1) blockStart = idx;
+    } else if (blockStart !== -1) {
+      if (maskedLines.slice(blockStart, idx).some((l) => l.includes('empirical-150-audit.md'))) {
+        return true;
+      }
+      blockStart = -1;
+    }
+  }
+  return blockStart !== -1 && maskedLines.slice(blockStart).some((l) => l.includes('empirical-150-audit.md'));
+}
+
+function checkEmpiricalCalloutDrift({ readmeFile, empiricalSummary, findings }) {
+  const maskedLines = maskInactiveMarkdown(readRegularUtf8(readmeFile.absPath)).split('\n');
+  if (!isValidEmpiricalSummary(empiricalSummary)) {
+    return { schemaInvalidWithCallout: hasEmpiricalCalloutBlock(maskedLines) };
+  }
+  const totalPrs = empiricalSummary.studyScope.totalMergedPrs;
+  const agg = empiricalSummary.aggregate;
 
   const validRatios = new Set([
     `${agg.flaggedExcludingChecks}/${totalPrs}`,
@@ -1213,6 +1331,7 @@ function checkEmpiricalCalloutDrift({ readmeFile, empiricalSummary, findings }) 
   if (blockStart !== -1) {
     inspectQuoteBlock(maskedLines, blockStart, maskedLines.length, readmeFile.relPath, validRatios, findings);
   }
+  return { schemaInvalidWithCallout: false };
 }
 
 function inspectQuoteBlock(lines, start, end, relPath, validRatios, findings) {
@@ -1297,9 +1416,11 @@ export function runGardenCheck(rootDir = DEFAULT_ROOT) {
 
   const empiricalJsonFile = byRelPath.get('docs/data/empirical-150-summary.json');
   if (empiricalJsonFile && (readmeEn || readmeZh)) {
+    // 檔案讀取必須獨立於 JSON.parse try/catch 之外，確保 I/O 權限或讀取錯誤維持 exit 2。
+    const empiricalRaw = readRegularUtf8(empiricalJsonFile.absPath);
     let empiricalSummary = null;
     try {
-      empiricalSummary = JSON.parse(readRegularUtf8(empiricalJsonFile.absPath));
+      empiricalSummary = JSON.parse(empiricalRaw);
     } catch {
       findings.push({
         code: 'ORPHAN_DOC_METRIC',
@@ -1309,9 +1430,23 @@ export function runGardenCheck(rootDir = DEFAULT_ROOT) {
         remediation: `Fix or regenerate ${empiricalJsonFile.relPath} so README empirical metrics can be verified.`,
       });
     }
-    if (empiricalSummary) {
-      if (readmeEn) checkEmpiricalCalloutDrift({ readmeFile: readmeEn, empiricalSummary, findings });
-      if (readmeZh) checkEmpiricalCalloutDrift({ readmeFile: readmeZh, empiricalSummary, findings });
+    if (empiricalSummary !== null) {
+      let schemaInvalidWithCallout = false;
+      if (readmeEn) {
+        schemaInvalidWithCallout = checkEmpiricalCalloutDrift({ readmeFile: readmeEn, empiricalSummary, findings }).schemaInvalidWithCallout || schemaInvalidWithCallout;
+      }
+      if (readmeZh) {
+        schemaInvalidWithCallout = checkEmpiricalCalloutDrift({ readmeFile: readmeZh, empiricalSummary, findings }).schemaInvalidWithCallout || schemaInvalidWithCallout;
+      }
+      if (schemaInvalidWithCallout) {
+        findings.push({
+          code: 'ORPHAN_DOC_METRIC',
+          path: empiricalJsonFile.relPath,
+          line: 1,
+          message: 'docs/data/empirical-150-summary.json is missing required studyScope.totalMergedPrs or aggregate count fields needed to verify README empirical callouts.',
+          remediation: `Restore complete studyScope and aggregate summary fields in ${empiricalJsonFile.relPath}.`,
+        });
+      }
     }
   }
 
@@ -1405,5 +1540,6 @@ function isDirectExecution() {
 }
 
 if (isDirectExecution()) {
-  process.exit(main(process.argv.slice(2)));
+  // 透過 process.exitCode 保留 stdout 排空時間，避免大型 JSON 報告被提前截斷。
+  process.exitCode = main(process.argv.slice(2));
 }

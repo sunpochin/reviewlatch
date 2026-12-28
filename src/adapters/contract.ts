@@ -1,5 +1,5 @@
 // 檔案用途：定義零 I/O 的多平台 ForgeAdapter 契約、Schema v2 檢查簽發者（CheckIssuer）與嚴格主機／儲存庫路徑驗證器；所在層：配接器純契約層（不匯入至 src/index.ts）；主要關聯：docs/rfc-github-app-server-gate.md、docs/rfc-ghes-host.md、docs/rfc-gitlab-gitea-adapter.md、src/model.ts、src/policy.ts。
-// Phase 1 純契約模組：依 AGENTS.md 與 RFC #22/#43 要求，在完成獨立信任邊界審查前不接入 src/index.ts 與任何既有執行路徑。
+// Phase 1 純契約模組：依 AGENTS.md 與 RFC #22/#43 要求，在完成獨立信任邊界審查前不接入 src/index.ts、src/cli.ts 或任何既有執行路徑。
 import {
   ASCII_LOGIN_RE,
   assertOwnKeys,
@@ -57,10 +57,11 @@ export interface ForgeAdapter {
   ): MergeHeadLockedResult;
 }
 
-// Schema v2 檢查簽發者判別聯集：以明確平台與類型取代 Schema v1 的單一 appId，避免為 GitLab/Gitea 偽造整數 ID。
+// Schema v2 檢查簽發者判別聯集：同時綁定 forge 與規範化實例 host，避免 GHES 與 github.com 的相同 appId（例如 appId: 42）跨實例誤配，也避免為 GitLab/Gitea 偽造整數 ID。
 export type GitHubAppIssuer = {
   readonly kind: 'github-app';
   readonly forge: 'github';
+  readonly host: string;
   readonly appId: number;
   readonly slug?: string;
 };
@@ -68,12 +69,14 @@ export type GitHubAppIssuer = {
 export type GitHubClassicIssuer = {
   readonly kind: 'github-classic';
   readonly forge: 'github';
+  readonly host: string;
   readonly creatorLogin: string | null;
 };
 
 export type GitLabJobIssuer = {
   readonly kind: 'gitlab-job';
   readonly forge: 'gitlab';
+  readonly host: string;
   readonly projectPath: string;
   readonly stage?: string;
 };
@@ -81,12 +84,14 @@ export type GitLabJobIssuer = {
 export type GitLabExternalIssuer = {
   readonly kind: 'gitlab-external';
   readonly forge: 'gitlab';
+  readonly host: string;
   readonly issuerId: string;
 };
 
 export type GiteaStatusIssuer = {
   readonly kind: 'gitea-status';
   readonly forge: 'gitea';
+  readonly host: string;
   readonly creatorLogin: string | null;
 };
 
@@ -97,14 +102,31 @@ export type CheckIssuer =
   | GitLabExternalIssuer
   | GiteaStatusIssuer;
 
+export type ValidateCheckIssuerOptions = {
+  readonly expectedForge?: ForgeKind;
+  readonly allowedHosts?: readonly string[];
+  readonly expectedHost?: string;
+  readonly field?: string;
+};
+
 const DEFAULT_ALLOWED_HOSTS = ['github.com'] as const;
+const DEFAULT_GITLAB_ALLOWED_HOSTS = ['gitlab.com'] as const;
 const ASCII_CTRL_RE = /[\x00-\x1f\x7f]/;
 const BARE_ASCII_HOST_RE = /^[A-Za-z0-9.-]+$/;
 const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/;
 const ALPHA_TLD_RE = /^[a-z]{2,63}$/;
+const DECIMAL_OCTET_RE = /^\d{1,3}$/;
+const OCTAL_OCTET_RE = /^0[0-7]{1,3}$/;
+const HEX_OCTET_RE = /^0x[0-9a-f]{1,2}$/;
 const GITHUB_APP_SLUG_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$/;
-const GITHUB_OWNER_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$/;
-const REPO_SEGMENT_RE = /^[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9_-])?$/;
+// GitHub 支援一般帳號與 EMU（含底線，例如 alice_acme），但首尾必須為英數且不含點號。
+const GITHUB_OWNER_RE = /^[A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?$/;
+// Gitea 組織與帳號可含底線與點號（首尾須為英數，且額外阻擋 .. 與 .git）。
+const GITEA_OWNER_RE = /^[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?$/;
+// GitHub / Gitea 儲存庫名稱合法允許前導點號或底線（如 acme/.github、acme/_site），但禁止前導連字號與結尾點號。
+const REPO_NAME_RE = /^[A-Za-z0-9_.][A-Za-z0-9_.-]*$/;
+// GitLab 路徑區段允許前導底線（如 acme-corp/_platform/_tooling），禁止前導點號或連字號（避免與 /-/ 衝突）與結尾點號。
+const GITLAB_SEGMENT_RE = /^[A-Za-z0-9_](?:[A-Za-z0-9_.-]*[A-Za-z0-9_-])?$/;
 const SAFE_ASCII_IDENTIFIER_RE = /^[\x21-\x7e]+$/;
 
 const MAX_HOST_LENGTH = 253;
@@ -115,21 +137,33 @@ const MAX_GITLAB_SEGMENTS = 20;
 const MAX_SLUG_LENGTH = 64;
 const MAX_IDENTIFIER_LENGTH = 128;
 
-// 封鎖本機迴路、link-local、反查網域與雲端 metadata 主機名稱，防止以 DNS 名稱繞過 IP 過濾造成 SSRF。
+// 僅為純零 I/O 的語法層防禦（封鎖已知本機迴路、Kubernetes 服務、雲端 metadata、.internal 與常見萬用 DNS IP 反射服務）；
+// 零 I/O 契約無法阻止 DNS rebinding 或私有 IP 解析，Phase 3 執行期配接器必須額外實作連線前解析 IP 檢查與 socket IP 釘選。
 const RESERVED_EXACT_HOSTS = new Set([
   'localhost',
   'metadata.google.internal',
   'metadata.goog',
   'instance-data',
+  'instance-data.ec2.internal',
 ]);
 const RESERVED_SUFFIX_HOSTS = [
   '.localhost',
   '.local',
   '.localdomain',
+  '.internal',
+  '.ec2.internal',
+  '.compute.internal',
+  '.svc',
+  '.cluster.local',
   '.metadata.google.internal',
   '.metadata.goog',
   '.instance-data',
   '.arpa',
+  '.nip.io',
+  '.sslip.io',
+  '.xip.io',
+  '.lvh.me',
+  '.localtest.me',
 ] as const;
 
 // 透過 switch 縮窄平台列舉，不使用非 const 的 `as` 型別斷言。
@@ -155,9 +189,30 @@ function assertCleanString(value: unknown, field: string, maxLength: number): st
   return value;
 }
 
-function isReservedHost(host: string): boolean {
+function isIpv4OctetLabel(label: string): boolean {
+  if (DECIMAL_OCTET_RE.test(label)) return Number(label) <= 255;
+  if (OCTAL_OCTET_RE.test(label)) return Number.parseInt(label, 8) <= 255;
+  return HEX_OCTET_RE.test(label);
+}
+
+function hasEmbeddedIpv4Quad(labels: readonly string[]): boolean {
+  // 偵測四個連續十進位／八進位／十六進位 IPv4 八位元標籤（例如 169.254.169.254.nip.io 或自架萬用 DNS IP 反射主機）。
+  let run = 0;
+  for (const label of labels) {
+    if (isIpv4OctetLabel(label)) {
+      run += 1;
+      if (run >= 4) return true;
+    } else {
+      run = 0;
+    }
+  }
+  return false;
+}
+
+function isReservedHost(host: string, labels: readonly string[]): boolean {
   if (RESERVED_EXACT_HOSTS.has(host)) return true;
-  return RESERVED_SUFFIX_HOSTS.some((suffix) => host.endsWith(suffix));
+  if (RESERVED_SUFFIX_HOSTS.some((suffix) => host.endsWith(suffix))) return true;
+  return hasEmbeddedIpv4Quad(labels);
 }
 
 function canonicalizeBareHost(raw: unknown, field: string): string {
@@ -188,10 +243,10 @@ function canonicalizeBareHost(raw: unknown, field: string): string {
   if (!tld || !ALPHA_TLD_RE.test(tld)) {
     throw new InputError(field);
   }
-  if (isReservedHost(host)) {
+  if (isReservedHost(host, labels)) {
     throw new InputError(field);
   }
-  // 以標準 URL 解析做第二層防線，確認轉為 https://<host> 後無預設外埠號、帳密、路徑正規化差異或 IP 轉換。
+  // 以標準 URL 解析做第二層語法防線，確認轉為 https://<host> 後無預設外埠號、帳密、路徑正規化差異或 IP 轉換。
   let parsed: URL;
   try {
     parsed = new URL(`https://${host}`);
@@ -213,12 +268,13 @@ function canonicalizeBareHost(raw: unknown, field: string): string {
   return host;
 }
 
+// 純零 I/O 嚴格主機白名單與語法檢查；執行期網路連線仍須由配接器實作解析 IP 驗證與 socket 釘選以防 DNS rebinding。
 export function normalizeAllowedHost(
   raw: unknown,
   allowedHosts?: readonly string[],
   field = 'host',
 ): string {
-  // 先驗證 allowlist 本身再比對輸入，避免設定檔夾帶萬用字元、IP 或非法主機時因輸入剛好為 github.com 而被悄悄放過。
+  // 先驗證 allowlist 本身再比對輸入，避免設定檔夾帶萬用字元、IP 或保留網域時因輸入剛好為 github.com 而被悄悄放過。
   const normalizedAllowlist = new Set<string>();
   if (allowedHosts === undefined) {
     for (const host of DEFAULT_ALLOWED_HOSTS) {
@@ -243,6 +299,39 @@ export function normalizeAllowedHost(
   return normalized;
 }
 
+function defaultAllowedHostsForForge(forge: ForgeKind): readonly string[] | null {
+  switch (forge) {
+    case 'github':
+      return DEFAULT_ALLOWED_HOSTS;
+    case 'gitlab':
+      return DEFAULT_GITLAB_ALLOWED_HOSTS;
+    case 'gitea':
+      // Gitea 無單一官方公有主機，未顯式提供 allowedHosts 時一律 fail closed。
+      return null;
+  }
+}
+
+function normalizeIssuerHost(
+  forge: ForgeKind,
+  rawHost: unknown,
+  allowedHosts: readonly string[] | undefined,
+  expectedHost: string | undefined,
+  field: string,
+): string {
+  const effectiveAllowed = allowedHosts ?? defaultAllowedHostsForForge(forge);
+  if (effectiveAllowed === null) {
+    throw new InputError(`${field}.allowedHosts`);
+  }
+  const normalizedHost = normalizeAllowedHost(rawHost, effectiveAllowed, `${field}.host`);
+  if (expectedHost !== undefined) {
+    const normalizedExpected = normalizeAllowedHost(expectedHost, effectiveAllowed, `${field}.expectedHost`);
+    if (normalizedHost !== normalizedExpected) {
+      throw new InputError(`${field}.host`);
+    }
+  }
+  return normalizedHost;
+}
+
 export function validateRepositoryPath(
   forge: ForgeKind,
   raw: unknown,
@@ -261,14 +350,19 @@ export function validateRepositoryPath(
     }
     const owner = segments[0];
     const repo = segments[1];
+    if (!owner || !repo || owner.length > MAX_REPO_SEGMENT_LENGTH || repo.length > MAX_REPO_SEGMENT_LENGTH) {
+      throw new InputError(field);
+    }
+    const ownerValid = kind === 'github'
+      ? GITHUB_OWNER_RE.test(owner)
+      : GITEA_OWNER_RE.test(owner) && !owner.includes('..') && !owner.toLowerCase().endsWith('.git');
     if (
-      !owner
-      || !repo
-      || owner.length > MAX_REPO_SEGMENT_LENGTH
-      || repo.length > MAX_REPO_SEGMENT_LENGTH
-      || !GITHUB_OWNER_RE.test(owner)
-      || !REPO_SEGMENT_RE.test(repo)
+      !ownerValid
+      || !REPO_NAME_RE.test(repo)
+      || repo === '.'
+      || repo === '..'
       || repo.includes('..')
+      || repo.endsWith('.')
       || repo.toLowerCase().endsWith('.git')
     ) {
       throw new InputError(field);
@@ -276,7 +370,7 @@ export function validateRepositoryPath(
     return path;
   }
 
-  // GitLab 支援巢狀子群組（>= 2 段，上限 20 段），但逐段套用嚴格 ASCII 與無穿越／無 .git/.atom 後綴規則。
+  // GitLab 支援巢狀子群組（>= 2 段，上限 20 段），逐段套用嚴格 ASCII、無穿越與無 .git/.atom 後綴規則。
   if (segments.length < 2 || segments.length > MAX_GITLAB_SEGMENTS) {
     throw new InputError(field);
   }
@@ -287,7 +381,7 @@ export function validateRepositoryPath(
       || segment === '.'
       || segment === '..'
       || segment.includes('..')
-      || !REPO_SEGMENT_RE.test(segment)
+      || !GITLAB_SEGMENT_RE.test(segment)
     ) {
       throw new InputError(field);
     }
@@ -327,9 +421,9 @@ function assertExpectedForge(actualForge: ForgeKind, expectedForge: ForgeKind | 
 
 export function validateCheckIssuer(
   value: unknown,
-  expectedForge?: ForgeKind,
-  field = 'issuer',
+  options: ValidateCheckIssuerOptions = {},
 ): CheckIssuer {
+  const field = options.field ?? 'issuer';
   if (!isPlainObject(value)) {
     throw new InputError(field);
   }
@@ -342,62 +436,75 @@ export function validateCheckIssuer(
 
   switch (kind) {
     case 'github-app': {
-      assertOwnKeys(value, ['kind', 'forge', 'appId', 'slug'], `${field}.keys`);
+      assertOwnKeys(value, ['kind', 'forge', 'host', 'appId', 'slug'], `${field}.keys`);
       if (forge !== 'github') throw new InputError(`${field}.forge`);
-      assertExpectedForge(forge, expectedForge, field);
+      assertExpectedForge(forge, options.expectedForge, field);
+      const host = normalizeIssuerHost(forge, value.host, options.allowedHosts, options.expectedHost, field);
       const appId = integer(value.appId, `${field}.appId`, 1);
       if (Object.hasOwn(value, 'slug')) {
         const rawSlug = assertCleanString(value.slug, `${field}.slug`, MAX_SLUG_LENGTH);
         if (!GITHUB_APP_SLUG_RE.test(rawSlug)) throw new InputError(`${field}.slug`);
-        return { kind: 'github-app', forge: 'github', appId, slug: rawSlug.toLowerCase() };
+        return { kind: 'github-app', forge: 'github', host, appId, slug: rawSlug.toLowerCase() };
       }
-      return { kind: 'github-app', forge: 'github', appId };
+      return { kind: 'github-app', forge: 'github', host, appId };
     }
     case 'github-classic': {
-      assertOwnKeys(value, ['kind', 'forge', 'creatorLogin'], `${field}.keys`);
+      assertOwnKeys(value, ['kind', 'forge', 'host', 'creatorLogin'], `${field}.keys`);
       if (forge !== 'github') throw new InputError(`${field}.forge`);
-      assertExpectedForge(forge, expectedForge, field);
+      assertExpectedForge(forge, options.expectedForge, field);
+      const host = normalizeIssuerHost(forge, value.host, options.allowedHosts, options.expectedHost, field);
       if (!Object.hasOwn(value, 'creatorLogin')) throw new InputError(`${field}.creatorLogin`);
       const creatorLogin = validateOptionalLogin(value.creatorLogin, `${field}.creatorLogin`);
-      return { kind: 'github-classic', forge: 'github', creatorLogin };
+      return { kind: 'github-classic', forge: 'github', host, creatorLogin };
     }
     case 'gitlab-job': {
-      assertOwnKeys(value, ['kind', 'forge', 'projectPath', 'stage'], `${field}.keys`);
+      assertOwnKeys(value, ['kind', 'forge', 'host', 'projectPath', 'stage'], `${field}.keys`);
       if (forge !== 'gitlab') throw new InputError(`${field}.forge`);
-      assertExpectedForge(forge, expectedForge, field);
+      assertExpectedForge(forge, options.expectedForge, field);
+      const host = normalizeIssuerHost(forge, value.host, options.allowedHosts, options.expectedHost, field);
       const projectPath = validateRepositoryPath('gitlab', value.projectPath, `${field}.projectPath`).toLowerCase();
       if (Object.hasOwn(value, 'stage')) {
         const stage = validateSafeIdentifier(value.stage, `${field}.stage`, MAX_IDENTIFIER_LENGTH);
-        return { kind: 'gitlab-job', forge: 'gitlab', projectPath, stage };
+        return { kind: 'gitlab-job', forge: 'gitlab', host, projectPath, stage };
       }
-      return { kind: 'gitlab-job', forge: 'gitlab', projectPath };
+      return { kind: 'gitlab-job', forge: 'gitlab', host, projectPath };
     }
     case 'gitlab-external': {
-      assertOwnKeys(value, ['kind', 'forge', 'issuerId'], `${field}.keys`);
+      assertOwnKeys(value, ['kind', 'forge', 'host', 'issuerId'], `${field}.keys`);
       if (forge !== 'gitlab') throw new InputError(`${field}.forge`);
-      assertExpectedForge(forge, expectedForge, field);
+      assertExpectedForge(forge, options.expectedForge, field);
+      const host = normalizeIssuerHost(forge, value.host, options.allowedHosts, options.expectedHost, field);
       const issuerId = validateSafeIdentifier(value.issuerId, `${field}.issuerId`, MAX_IDENTIFIER_LENGTH);
-      return { kind: 'gitlab-external', forge: 'gitlab', issuerId };
+      return { kind: 'gitlab-external', forge: 'gitlab', host, issuerId };
     }
     case 'gitea-status': {
-      assertOwnKeys(value, ['kind', 'forge', 'creatorLogin'], `${field}.keys`);
+      assertOwnKeys(value, ['kind', 'forge', 'host', 'creatorLogin'], `${field}.keys`);
       if (forge !== 'gitea') throw new InputError(`${field}.forge`);
-      assertExpectedForge(forge, expectedForge, field);
+      assertExpectedForge(forge, options.expectedForge, field);
+      const host = normalizeIssuerHost(forge, value.host, options.allowedHosts, options.expectedHost, field);
       if (!Object.hasOwn(value, 'creatorLogin')) throw new InputError(`${field}.creatorLogin`);
       const creatorLogin = validateOptionalLogin(value.creatorLogin, `${field}.creatorLogin`);
-      return { kind: 'gitea-status', forge: 'gitea', creatorLogin };
+      return { kind: 'gitea-status', forge: 'gitea', host, creatorLogin };
     }
     default:
       throw new InputError(`${field}.kind`);
   }
 }
 
-// 嚴格比對檢查簽發者：拒絕跨平台或跨類型混用，且絕不將 null 視為萬用比對（修正 Schema v1 appId: null 寬鬆行為）。
-export function checkIssuerMatchesPolicy(actual: CheckIssuer, expected: CheckIssuer): boolean {
-  const validActual = validateCheckIssuer(actual, undefined, 'actualIssuer');
-  const validExpected = validateCheckIssuer(expected, undefined, 'expectedIssuer');
+// 嚴格比對檢查簽發者：同時釘選 kind、forge 與實例 host，拒絕跨平台／跨實例混用，且絕不將 null 視為萬用比對。
+export function checkIssuerMatchesPolicy(
+  actual: CheckIssuer,
+  expected: CheckIssuer,
+  allowedHosts?: readonly string[],
+): boolean {
+  const validActual = validateCheckIssuer(actual, { allowedHosts, field: 'actualIssuer' });
+  const validExpected = validateCheckIssuer(expected, { allowedHosts, field: 'expectedIssuer' });
 
-  if (validActual.kind !== validExpected.kind || validActual.forge !== validExpected.forge) {
+  if (
+    validActual.kind !== validExpected.kind
+    || validActual.forge !== validExpected.forge
+    || validActual.host !== validExpected.host
+  ) {
     return false;
   }
 
@@ -433,25 +540,47 @@ export function checkIssuerMatchesPolicy(actual: CheckIssuer, expected: CheckIss
   }
 }
 
-// Schema v1 -> v2 橋接輔助：禁止為 GitLab/Gitea 接受整數 appId，也禁止在 GitLab 上將模糊的 null 猜測為原生 job 或外部狀態。
-export function checkIssuerFromLegacyAppId(
+// 僅用於「快照（Snapshot）端」Schema v1 -> v2 轉換：GitHub 快照中的 appId: null 代表無釘選經典 commit status；
+// 禁止為 GitLab/Gitea 偽造整數 appId，且禁止在 GitLab 上將模糊的 null 猜測為原生 job 或外部狀態。
+export function snapshotIssuerFromLegacyAppId(
   forge: ForgeKind,
   appId: number | null,
+  host?: string,
+  allowedHosts?: readonly string[],
   field = 'appId',
 ): CheckIssuer {
   const kind = parseForgeKind(forge, `${field}.forge`);
   if (kind === 'github') {
+    const normalizedHost = normalizeIssuerHost('github', host ?? 'github.com', allowedHosts, undefined, field);
     if (appId === null) {
-      return { kind: 'github-classic', forge: 'github', creatorLogin: null };
+      return { kind: 'github-classic', forge: 'github', host: normalizedHost, creatorLogin: null };
     }
-    return { kind: 'github-app', forge: 'github', appId: integer(appId, field, 1) };
+    return { kind: 'github-app', forge: 'github', host: normalizedHost, appId: integer(appId, field, 1) };
   }
   if (kind === 'gitea') {
     if (appId !== null) {
       throw new InputError(field);
     }
-    return { kind: 'gitea-status', forge: 'gitea', creatorLogin: null };
+    const normalizedHost = normalizeIssuerHost('gitea', host, allowedHosts, undefined, field);
+    return { kind: 'gitea-status', forge: 'gitea', host: normalizedHost, creatorLogin: null };
   }
   // GitLab 無法從單一 null 區分原生 pipeline job 與外部 commit status，且不具 GitHub App 整數 ID，一律 fail closed。
   throw new InputError(field);
+}
+
+// 僅用於「政策（Policy）端」Schema v1 -> v2 轉換：v1 政策的 requiredChecks[].appId: null 原為無釘選萬用比對，
+// 不可靜默改寫成「只接受 github-classic」（避免意外破壞既有 GitHub Actions 政策）或保留隱式萬用字元，必須由作者明確宣告 v2 issuer。
+export function policyIssuerFromLegacyAppId(
+  forge: ForgeKind,
+  appId: number | null,
+  host?: string,
+  allowedHosts?: readonly string[],
+  field = 'appId',
+): CheckIssuer {
+  const kind = parseForgeKind(forge, `${field}.forge`);
+  if (kind !== 'github' || appId === null) {
+    throw new InputError(field);
+  }
+  const normalizedHost = normalizeIssuerHost('github', host ?? 'github.com', allowedHosts, undefined, field);
+  return { kind: 'github-app', forge: 'github', host: normalizedHost, appId: integer(appId, field, 1) };
 }

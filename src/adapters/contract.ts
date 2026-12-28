@@ -106,9 +106,18 @@ export type CheckIssuer =
   | GitLabExternalIssuer
   | GiteaStatusIssuer;
 
+// 支援以各平台分開配置允許主機（避免多平台策略讓 gitlab-job 誤用 github.com），同時向下相容單一字串陣列。
+export type AllowedHostsByForge = {
+  readonly github?: readonly string[];
+  readonly gitlab?: readonly string[];
+  readonly gitea?: readonly string[];
+};
+
+export type AllowedHostsInput = readonly string[] | AllowedHostsByForge;
+
 export type ValidateCheckIssuerOptions = {
   readonly expectedForge?: ForgeKind;
-  readonly allowedHosts?: readonly string[];
+  readonly allowedHosts?: AllowedHostsInput;
   readonly expectedHost?: string;
   readonly field?: string;
 };
@@ -328,14 +337,45 @@ function defaultAllowedHostsForForge(forge: ForgeKind): readonly string[] | null
   }
 }
 
+function resolveAllowedHostsForForge(
+  forge: ForgeKind,
+  allowedHosts: AllowedHostsInput | undefined,
+  field: string,
+): readonly string[] | undefined {
+  if (allowedHosts === undefined || Array.isArray(allowedHosts)) {
+    return allowedHosts;
+  }
+  if (!isPlainObject(allowedHosts) || Object.hasOwn(allowedHosts, '__proto__')) {
+    throw new InputError(`${field}.allowedHosts`);
+  }
+  assertOwnKeys(allowedHosts, FORGE_KINDS, `${field}.allowedHosts`);
+  // 預先驗證所有已宣告平台的清單，確保即使閒置平台含非法主機也會立即 fail closed。
+  for (const key of FORGE_KINDS) {
+    if (!Object.hasOwn(allowedHosts, key)) continue;
+    const entry = allowedHosts[key];
+    if (entry !== undefined) {
+      if (!Array.isArray(entry)) {
+        throw new InputError(`${field}.allowedHosts.${key}`);
+      }
+      buildValidatedAllowlist(entry, [], `${field}.allowedHosts.${key}`);
+    }
+  }
+  const selected = allowedHosts[forge];
+  if (selected !== undefined && !Array.isArray(selected)) {
+    throw new InputError(`${field}.allowedHosts.${forge}`);
+  }
+  return selected;
+}
+
 function normalizeIssuerHost(
   forge: ForgeKind,
   rawHost: unknown,
-  allowedHosts: readonly string[] | undefined,
+  allowedHosts: AllowedHostsInput | undefined,
   expectedHost: string | undefined,
   field: string,
 ): string {
-  const effectiveAllowed = allowedHosts ?? defaultAllowedHostsForForge(forge);
+  const scopedAllowed = resolveAllowedHostsForForge(forge, allowedHosts, field);
+  const effectiveAllowed = scopedAllowed ?? defaultAllowedHostsForForge(forge);
   if (effectiveAllowed === null) {
     throw new InputError(`${field}.allowedHosts`);
   }
@@ -512,7 +552,7 @@ export function validateCheckIssuer(
 export function checkIssuerMatchesPolicy(
   actual: CheckIssuer,
   expected: CheckIssuer,
-  allowedHosts?: readonly string[],
+  allowedHosts?: AllowedHostsInput,
 ): boolean {
   const validActual = validateCheckIssuer(actual, { allowedHosts, field: 'actualIssuer' });
   const validExpected = validateCheckIssuer(expected, { allowedHosts, field: 'expectedIssuer' });

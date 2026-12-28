@@ -594,6 +594,32 @@ describe('validateCheckIssuer and checkIssuerMatchesPolicy', () => {
     expect(
       checkIssuerMatchesPolicy(glExternal, { kind: 'gitlab-external', forge: 'gitlab', host: 'gitlab.com', issuerId: '*' }),
     ).toBe(false);
+
+    // 支援依平台隔離 allowedHosts 映射表：防止 gitlab-job 借用 github 允許清單中的主機，且閒置鍵含非法主機仍須 fail closed
+    const perForgeHosts = {
+      github: ['github.com', 'ghes.corp.example'],
+      gitlab: ['gitlab.com'],
+      gitea: ['gitea.acme.corp'],
+    } as const;
+    expect(checkIssuerMatchesPolicy(ghActions, ghActionsNoSlug, perForgeHosts)).toBe(true);
+    expect(checkIssuerMatchesPolicy(giteaBot, giteaBot, perForgeHosts)).toBe(true);
+    expectInputError(
+      () =>
+        checkIssuerMatchesPolicy(
+          { kind: 'gitlab-job', forge: 'gitlab', host: 'github.com', projectPath: 'acme/api' },
+          glJobNoStage,
+          perForgeHosts,
+        ),
+      'actualIssuer.host',
+    );
+    expectInputError(
+      () =>
+        checkIssuerMatchesPolicy(ghActions, ghActionsNoSlug, {
+          github: ['github.com'],
+          gitlab: ['*.evil.example'],
+        }),
+      'actualIssuer.allowedHosts.gitlab',
+    );
   });
 
   test('separates snapshot vs policy legacy appId migration without fabricating IDs or silently narrowing v1 wildcards', () => {

@@ -1,0 +1,61 @@
+# 檔案用途：每週與手動唯讀執行文件與指標熵減檢查並輸出摘要報告；所在層：CI 背景維護；主要關聯：scripts/garden-check.mjs、docs/adversarial-benchmark.md。
+name: Documentation Gardening
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 3 * * 1'
+permissions:
+  contents: read
+jobs:
+  garden-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Run read-only garden drift check
+        run: |
+          set +e
+          REPORT_FILE="${RUNNER_TEMP:-/tmp}/garden-report.json"
+          node scripts/garden-check.mjs --json > "$REPORT_FILE"
+          CHECK_EXIT=$?
+          set -e
+
+          REPORT_FILE="$REPORT_FILE" CHECK_EXIT="$CHECK_EXIT" node -e '
+            const fs = require("node:fs");
+            const reportPath = process.env.REPORT_FILE;
+            const exitCode = Number(process.env.CHECK_EXIT || "0");
+            const summaryPath = process.env.GITHUB_STEP_SUMMARY;
+            const esc = (v) => String(v ?? "").replace(/\|/g, "\\|").replace(/[\r\n]+/g, " ");
+
+            let md = [];
+            if (!fs.existsSync(reportPath) || exitCode === 2) {
+              md.push("## Documentation Gardening — Execution Error");
+              md.push("");
+              md.push(`\`garden-check.mjs\` exited with code \`${exitCode}\`. Check step logs for details.`);
+            } else {
+              const report = JSON.parse(fs.readFileSync(reportPath, "utf8"));
+              const c = report.checked;
+              const statusBadge = report.ok ? "CLEAN (0 findings)" : `DRIFT DETECTED (${report.findings.length} finding(s))`;
+              md.push(`## Documentation Gardening — ${statusBadge}`);
+              md.push("");
+              md.push(`- **Files scanned**: \`${c.filesScanned}\` (\`${c.markdownFiles}\` Markdown docs, \`${c.headerFilesChecked}\` navigation headers, \`${c.linksChecked}\` relative links)`);
+              if (c.authoritativeBenchmarkTotal !== null) {
+                md.push(`- **Authoritative adversarial benchmark**: \`${c.authoritativeBenchmarkTotal}/${c.authoritativeBenchmarkTotal}\``);
+              }
+              if (!report.ok) {
+                md.push("");
+                md.push("| Code | Location | Message | Remediation |");
+                md.push("| --- | --- | --- | --- |");
+                for (const f of report.findings) {
+                  md.push(`| \`${esc(f.code)}\` | \`${esc(f.path)}:${esc(f.line)}\` | ${esc(f.message)} | ${esc(f.remediation)} |`);
+                }
+              }
+            }
+            const out = md.join("\n") + "\n";
+            process.stdout.write(out);
+            if (summaryPath) fs.appendFileSync(summaryPath, out, "utf8");
+          '
+
+          exit "$CHECK_EXIT"

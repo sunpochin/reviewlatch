@@ -1,0 +1,464 @@
+/*
+檔案用途：驗證唯讀背景熵減腳本之指標漂移、相對連結、目錄穿越防護、導覽標頭與真實倉庫相容性；所在層：單元與契約測試。
+主要關聯：scripts/garden-check.mjs、.github/workflows/gardening.yml、README.md、README.zh-TW.md、docs/adversarial-benchmark.md。
+*/
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { expect, test } from 'bun:test';
+import { main, runGardenCheck } from '../../scripts/garden-check.mjs';
+
+const REPO_ROOT = resolve(import.meta.dir, '../..');
+const GARDEN_SCRIPT = resolve(REPO_ROOT, 'scripts/garden-check.mjs');
+
+function writeFixture(root: string, relPath: string, content: string): void {
+  const full = join(root, relPath);
+  mkdirSync(dirname(full), { recursive: true });
+  writeFileSync(full, content, 'utf8');
+}
+
+// 建立最小且完整對應本倉庫契約的合成工作樹，供各項漂移情境做單點突變驗證。
+function createCleanSyntheticRepo(): string {
+  const root = mkdtempSync(join(tmpdir(), 'rl-garden-'));
+
+  writeFixture(
+    root,
+    'docs/adversarial-benchmark.md',
+    [
+      '<!-- 檔案用途：合成對抗基準報告；所在層：安全基準文件；主要關聯：README.md。 -->',
+      '# Adversarial Benchmark Report',
+      '',
+      '- Wave 4 — Full regression result: **326/326** adversarial & benign control cases pass.',
+      '- Wave 5 — Result: **374/374** benchmark cases pass (**100.0% recall, 0% false positives**).',
+      '',
+      '## Verification',
+      '',
+      '- `bun run test` -> `499 pass, 0 fail` (including `374` cases in `tests/unit/adversarial-benchmark.test.ts`).',
+    ].join('\n'),
+  );
+
+  writeFixture(
+    root,
+    'docs/security.md',
+    [
+      '<!-- 檔案用途：合成安全邊界說明；所在層：安全文件；主要關聯：README.md。 -->',
+      '# Security Model',
+      '',
+      'See [benchmark](adversarial-benchmark.md#verification) and [root README](../README.md).',
+    ].join('\n'),
+  );
+
+  writeFixture(
+    root,
+    'README.md',
+    [
+      '<!-- 檔案用途：合成英文專案入口；所在層：根目錄；主要關聯：README.zh-TW.md、docs/adversarial-benchmark.md。 -->',
+      '# Synthetic Repo',
+      '',
+      '![Adversarial](https://img.shields.io/badge/adversarial%20benchmark-374%2F374%20pass%20(0%25%20FP)-10b981?style=flat-square)',
+      '',
+      '[繁體中文](README.zh-TW.md) · [Security](docs/security.md) · [Benchmark](docs/adversarial-benchmark.md) · [Jump](#hardened-against-374-adversarial--control-cases)',
+      '',
+      '## Hardened Against 374 Adversarial & Control Cases',
+      '',
+      'Hardened across Round 1 (249 cases), Round 2 (306 cases), and **326/326** after Round 3/4 regressions, through Round 5 up to **374/374 passing adversarial and benign control cases**.',
+    ].join('\n'),
+  );
+
+  writeFixture(
+    root,
+    'README.zh-TW.md',
+    [
+      '<!-- 檔案用途：合成繁中專案入口；所在層：根目錄；主要關聯：README.md、docs/adversarial-benchmark.md。 -->',
+      '# 合成專案',
+      '',
+      '[English](README.md) · [紅藍對抗報告](docs/adversarial-benchmark.md) · [外部連結](https://github.com/example/project)',
+      '',
+      '## 經過 374 題紅藍對抗與良性對照淬鍊',
+      '',
+      '從第 1 輪 249 題、第 2 輪 306 題、第 3/4 輪審查回歸的 326/326，一路修補至 **374/374 全數通過**。',
+    ].join('\n'),
+  );
+
+  writeFixture(
+    root,
+    'src/sample.ts',
+    [
+      '/* 檔案用途：合成純函式模組；所在層：核心；主要關聯：README.md。 */',
+      'export const READY = true;',
+    ].join('\n'),
+  );
+
+  writeFixture(
+    root,
+    'scripts/helper.mjs',
+    [
+      '#!/usr/bin/env node',
+      '/* 檔案用途：合成輔助腳本；所在層：維護腳本；主要關聯：src/sample.ts。 */',
+      'export const VERSION = 1;',
+    ].join('\n'),
+  );
+
+  writeFixture(
+    root,
+    'tests/unit/adversarial-benchmark.test.ts',
+    [
+      '/* 檔案用途：合成對抗基準測試樁；所在層：單元測試；主要關聯：docs/adversarial-benchmark.md。 */',
+      'import { test } from "bun:test";',
+      'test("synthetic benchmark case", () => {});',
+    ].join('\n'),
+  );
+
+  writeFixture(root, 'LICENSE', 'MIT License\n\nCopyright (c) 2026 Example\n');
+  writeFixture(root, 'package.json', '{\n  "name": "synthetic-fixture",\n  "private": true\n}\n');
+
+  return root;
+}
+
+test('clean synthetic repository passes with zero findings in both API and CLI JSON modes', () => {
+  const dir = createCleanSyntheticRepo();
+  try {
+    const report = runGardenCheck(dir);
+    expect(report.ok).toBe(true);
+    expect(report.findings).toEqual([]);
+    expect(report.checked.authoritativeBenchmarkTotal).toBe(374);
+
+    let out = '';
+    let err = '';
+    const code = main(['--root', dir, '--json'], (s: string) => { out += s; }, (s: string) => { err += s; });
+    expect(code).toBe(0);
+    expect(err).toBe('');
+    const parsed: unknown = JSON.parse(out);
+    expect(typeof parsed === 'object' && parsed !== null && 'ok' in parsed && parsed.ok === true).toBe(true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('flags stale README badge, English/Chinese headings, and unqualified headline ratios while allowing Round 1-4 history', () => {
+  const dir = createCleanSyntheticRepo();
+  try {
+    writeFixture(
+      dir,
+      'README.md',
+      [
+        '<!-- 檔案用途：合成英文專案入口；所在層：根目錄；主要關聯：docs/adversarial-benchmark.md。 -->',
+        '# Synthetic Repo',
+        '',
+        '![Adversarial](https://img.shields.io/badge/adversarial%20benchmark-326%2F326%20pass%20(0%25%20FP)-10b981?style=flat-square)',
+        '',
+        '## Hardened Against 326 Adversarial & Control Cases',
+        '',
+        'From Round 1 (249 cases) and Round 2 (306 cases) up to **326/326 passing adversarial and benign control cases**.',
+      ].join('\n'),
+    );
+
+    writeFixture(
+      dir,
+      'README.zh-TW.md',
+      [
+        '<!-- 檔案用途：合成繁中專案入口；所在層：根目錄；主要關聯：README.md。 -->',
+        '# 合成專案',
+        '',
+        '## 經過 326 題紅藍對抗與良性對照淬鍊',
+        '',
+        '從第 1 輪 249 題與第 2 輪 306 題，一路修補至 **326/326 全數通過**。',
+      ].join('\n'),
+    );
+
+    const report = runGardenCheck(dir);
+    expect(report.ok).toBe(false);
+    const driftFindings = report.findings.filter((f: { code: string }) => f.code === 'BENCHMARK_COUNT_DRIFT');
+    expect(driftFindings.length).toBeGreaterThanOrEqual(5);
+    for (const f of driftFindings) {
+      expect(f.remediation.length).toBeGreaterThan(10);
+      expect(f.line).toBeGreaterThanOrEqual(1);
+    }
+
+    let humanOut = '';
+    const exitCode = main(['--root', dir], (s: string) => { humanOut += s; }, () => {});
+    expect(exitCode).toBe(1);
+    expect(humanOut).toContain('[BENCHMARK_COUNT_DRIFT]');
+    expect(humanOut).toContain('Remediation:');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('detects orphan/contradictory doc metrics, empty benchmark suites, and stale empirical JSON ratios', () => {
+  const dir = createCleanSyntheticRepo();
+  try {
+    writeFixture(
+      dir,
+      'docs/adversarial-benchmark.md',
+      [
+        '<!-- 檔案用途：合成對抗基準報告；所在層：安全基準文件；主要關聯：README.md。 -->',
+        '# Adversarial Report',
+        '- Wave 5 — Result: **374/374** benchmark cases pass.',
+        '- `bun run test` -> (including `326` cases in `tests/unit/adversarial-benchmark.test.ts`).',
+      ].join('\n'),
+    );
+    writeFixture(
+      dir,
+      'tests/unit/adversarial-benchmark.test.ts',
+      [
+        '/* 檔案用途：合成對抗測試；所在層：單元測試；主要關聯：docs/adversarial-benchmark.md。 */',
+        '// test("commented out should not count", () => {});',
+      ].join('\n'),
+    );
+    writeFixture(
+      dir,
+      'docs/data/empirical-150-summary.json',
+      JSON.stringify({
+        studyScope: { totalMergedPrs: 3000 },
+        aggregate: {
+          flaggedExcludingChecks: 1800,
+          cleanExcludingChecks: 1200,
+          flaggedMerged: 2600,
+          cleanMerged: 400,
+          unresolvedThreadsPrs: 300,
+          approvedWithUnresolvedThreads: 120,
+        },
+      }),
+    );
+    writeFixture(
+      dir,
+      'README.md',
+      [
+        '<!-- 檔案用途：合成英文專案入口；所在層：根目錄；主要關聯：docs/adversarial-benchmark.md。 -->',
+        '# Synthetic Repo',
+        '',
+        '> - **57.7%** (1,720 / 2,980) had gaps; see [report](docs/empirical-150-audit.md).',
+      ].join('\n'),
+    );
+    writeFixture(
+      dir,
+      'docs/empirical-150-audit.md',
+      '<!-- 檔案用途：合成實證報告；所在層：研究文件；主要關聯：README.md。 -->\n# Empirical\n',
+    );
+
+    const report = runGardenCheck(dir);
+    expect(report.ok).toBe(false);
+    const orphanFindings = report.findings.filter((f: { code: string }) => f.code === 'ORPHAN_DOC_METRIC');
+    expect(orphanFindings.map((f: { path: string }) => f.path)).toEqual([
+      'README.md',
+      'docs/adversarial-benchmark.md',
+      'tests/unit/adversarial-benchmark.test.ts',
+    ]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('detects broken relative links and blocks path traversal escaping --root', () => {
+  const dir = createCleanSyntheticRepo();
+  try {
+    writeFixture(
+      dir,
+      'docs/links.md',
+      [
+        '<!-- 檔案用途：合成連結測試文件；所在層：技術文件；主要關聯：README.md。 -->',
+        '# Link Matrix',
+        '',
+        '- Valid sibling: [security](security.md#top)',
+        '- Missing doc: [ghost](missing-guide.md)',
+        '- Missing image: <img src="../assets/missing.svg" alt="missing" />',
+        '- Parent escape: [escape](../../etc/passwd)',
+        '- Absolute path: [abs](/etc/hosts)',
+      ].join('\n'),
+    );
+
+    const report = runGardenCheck(dir);
+    expect(report.ok).toBe(false);
+
+    const broken = report.findings.filter((f: { code: string; path: string }) => f.code === 'BROKEN_RELATIVE_LINK' && f.path === 'docs/links.md');
+    const traversal = report.findings.filter((f: { code: string; path: string }) => f.code === 'LINK_PATH_TRAVERSAL' && f.path === 'docs/links.md');
+    expect(broken.map((f: { line: number }) => f.line)).toEqual([5, 6]);
+    expect(traversal.map((f: { line: number }) => f.line)).toEqual([7, 8]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ignores pseudo-links inside fenced code blocks, multi-backtick code spans, and HTML comments', () => {
+  const dir = createCleanSyntheticRepo();
+  try {
+    writeFixture(
+      dir,
+      'docs/code-examples.md',
+      [
+        '<!-- 檔案用途：驗證程式碼區塊與行內反引號不誤報假連結；所在層：測試文件；主要關聯：README.md。 -->',
+        '# Code Examples',
+        '',
+        'Inline single-tick `[not-a-link](nonexistent-1.md)` and double-tick ``[still-code](`nonexistent-2.md`)``.',
+        'Inline unclosed comment token inside backticks `<!-- unclosed` must not swallow real prose!',
+        '',
+        '<!-- [commented-out](nonexistent-comment.md) -->',
+        '',
+        '```markdown',
+        '[fenced-example](nonexistent-3.md)',
+        '<img src="nonexistent-4.png" />',
+        '```',
+        '',
+        '~~~sh',
+        '# [tilde-fenced](nonexistent-5.md)',
+        '~~~',
+        '',
+        'Escaped bracket \\[escaped](nonexistent-6.md) and pure anchor [top](#code-examples) and [mail](mailto:security@example.com).',
+      ].join('\n'),
+    );
+
+    const report = runGardenCheck(dir);
+    expect(report.ok).toBe(true);
+    expect(report.findings).toEqual([]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('detects missing navigation headers on .md/.ts/.mjs while exempting JSON, LICENSE, and YAML frontmatter skills', () => {
+  const dir = createCleanSyntheticRepo();
+  try {
+    writeFixture(dir, 'src/no-header.ts', 'export const x = 42;\n');
+    writeFixture(dir, 'scripts/no-header.mjs', 'export const y = 42;\n');
+    writeFixture(dir, 'docs/no-header.md', '# Missing Header\n');
+    writeFixture(
+      dir,
+      'integrations/skill/SKILL.md',
+      [
+        '---',
+        'name: sample-skill',
+        'description: frontmatter before navigation header',
+        '---',
+        '',
+        '<!-- 檔案用途：驗證 YAML frontmatter 後方的導覽標頭；所在層：外掛技能；主要關聯：README.md。 -->',
+        '# Sample Skill',
+      ].join('\n'),
+    );
+
+    const report = runGardenCheck(dir);
+    expect(report.ok).toBe(false);
+    const missingPaths = report.findings
+      .filter((f: { code: string }) => f.code === 'MISSING_NAVIGATION_HEADER')
+      .map((f: { path: string }) => f.path);
+    expect(missingPaths).toEqual(['docs/no-header.md', 'scripts/no-header.mjs', 'src/no-header.ts']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('skips symbolic links during traversal, blocks symlink link traversal, and rejects invalid CLI flags with exit 2', () => {
+  const dir = createCleanSyntheticRepo();
+  const outsideDir = mkdtempSync(join(tmpdir(), 'rl-outside-'));
+  try {
+    writeFileSync(join(outsideDir, 'secret.ts'), 'export const leaked = true;\n', 'utf8');
+    // 工作樹內的 symlink 檔案與 symlink 目錄應被安全跳過，不會觸發 MISSING_NAVIGATION_HEADER 或外部讀取。
+    symlinkSync(join(outsideDir, 'secret.ts'), join(dir, 'src/linked-secret.ts'));
+    symlinkSync(outsideDir, join(dir, 'linked-outside-dir'));
+
+    const cleanReport = runGardenCheck(dir);
+    expect(cleanReport.ok).toBe(true);
+    expect(cleanReport.checked.skippedSymlinks).toBe(2);
+
+    // 若 Markdown 相對連結指向逃逸至 --root 外部的 symlink，必須攔截為 LINK_PATH_TRAVERSAL。
+    writeFixture(
+      dir,
+      'docs/symlink-escape.md',
+      [
+        '<!-- 檔案用途：驗證透過 symlink 逃逸的連結攔截；所在層：安全測試；主要關聯：README.md。 -->',
+        '# Symlink Escape',
+        'Bad link: [leak](../linked-outside-dir/secret.ts)',
+      ].join('\n'),
+    );
+    const escapeReport = runGardenCheck(dir);
+    expect(escapeReport.ok).toBe(false);
+    expect(escapeReport.findings.some((f: { code: string }) => f.code === 'LINK_PATH_TRAVERSAL')).toBe(true);
+
+    // Symlink 作為 --root 本身時必須直接以 exit 2 拒絕。
+    const rootLink = join(outsideDir, 'root-symlink');
+    symlinkSync(dir, rootLink);
+    expect(main(['--root', rootLink], () => {}, () => {})).toBe(2);
+    expect(main(['--unknown-flag'], () => {}, () => {})).toBe(2);
+    expect(main(['--root'], () => {}, () => {})).toBe(2);
+    expect(main(['--json', '--json'], () => {}, () => {})).toBe(2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(outsideDir, { recursive: true, force: true });
+  }
+});
+
+test('real repository passes node scripts/garden-check.mjs with exit 0 and gardening.yml stays strictly read-only', () => {
+  const proc = spawnSync('node', [GARDEN_SCRIPT, '--json'], {
+    cwd: REPO_ROOT,
+    encoding: 'utf8',
+  });
+  expect(proc.status).toBe(0);
+  expect(proc.stderr).toBe('');
+  const parsed: unknown = JSON.parse(proc.stdout);
+  expect(
+    typeof parsed === 'object'
+      && parsed !== null
+      && 'ok' in parsed
+      && parsed.ok === true,
+  ).toBe(true);
+
+  const workflow = readFileSync(join(REPO_ROOT, '.github/workflows/gardening.yml'), 'utf8');
+  expect(workflow.split('\n').slice(0, 3).join('\n')).toContain('檔案用途：');
+  expect(workflow).toContain('workflow_dispatch:');
+  expect(workflow).toContain("cron: '0 3 * * 1'");
+  expect(workflow).toContain('contents: read');
+  expect(workflow).toContain('persist-credentials: false');
+  expect(workflow).toContain('GITHUB_STEP_SUMMARY');
+  expect(workflow).not.toMatch(/contents:\s*write/i);
+  expect(workflow).not.toMatch(/pull-requests:\s*write/i);
+  expect(workflow).not.toMatch(/\bgit\s+(?:commit|push)\b/i);
+  expect(workflow).not.toMatch(/\bgh\s+pr\s+(?:create|merge)\b/i);
+});
+
+test('gardening.yml shell summary renderer formats both clean and drifted reports to GITHUB_STEP_SUMMARY', () => {
+  const workflow = readFileSync(join(REPO_ROOT, '.github/workflows/gardening.yml'), 'utf8');
+  const runIdx = workflow.indexOf('run: |');
+  expect(runIdx).toBeGreaterThan(0);
+  const rawBlock = workflow
+    .slice(runIdx + 'run: |'.length)
+    .split('\n')
+    .map((line) => line.replace(/^ {10}/, ''))
+    .join('\n');
+
+  const dir = createCleanSyntheticRepo();
+  try {
+    const cleanSummary = join(dir, 'summary-clean.md');
+    const cleanScript = rawBlock.replace(
+      'node scripts/garden-check.mjs --json',
+      `node "${GARDEN_SCRIPT}" --root "${dir}" --json`,
+    );
+    const cleanRun = spawnSync('bash', ['-euo', 'pipefail', '-c', cleanScript], {
+      cwd: REPO_ROOT,
+      encoding: 'utf8',
+      env: { ...process.env, RUNNER_TEMP: dir, GITHUB_STEP_SUMMARY: cleanSummary },
+    });
+    expect(cleanRun.status).toBe(0);
+    expect(readFileSync(cleanSummary, 'utf8')).toContain('CLEAN (0 findings)');
+
+    // 製造一筆缺標頭漂移，確認 workflow 步驟仍會寫入 Markdown 表格摘要並以 exit 1 失敗。
+    writeFixture(dir, 'src/drifted.ts', 'export const drifted = 1;\n');
+    const driftSummary = join(dir, 'summary-drift.md');
+    const driftScript = rawBlock.replace(
+      'node scripts/garden-check.mjs --json',
+      `node "${GARDEN_SCRIPT}" --root "${dir}" --json`,
+    );
+    const driftRun = spawnSync('bash', ['-euo', 'pipefail', '-c', driftScript], {
+      cwd: REPO_ROOT,
+      encoding: 'utf8',
+      env: { ...process.env, RUNNER_TEMP: dir, GITHUB_STEP_SUMMARY: driftSummary },
+    });
+    expect(driftRun.status).toBe(1);
+    const driftMd = readFileSync(driftSummary, 'utf8');
+    expect(driftMd).toContain('DRIFT DETECTED');
+    expect(driftMd).toContain('MISSING_NAVIGATION_HEADER');
+    expect(driftMd).toContain('src/drifted.ts:1');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

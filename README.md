@@ -6,7 +6,7 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/sunpochin/reviewlatch/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/sunpochin/reviewlatch/actions)
 [![npm](https://img.shields.io/npm/v/reviewlatch?style=flat-square&color=cb3837)](https://www.npmjs.com/package/reviewlatch)
 ![Runtime](https://img.shields.io/badge/node%20%3E%3D18%20%7C%20bun%20%3E%3D1.4.2-zero%20deps-0ea5e9?style=flat-square)
-![Adversarial](https://img.shields.io/badge/adversarial%20benchmark-326%2F326%20pass%20(0%25%20FP)-10b981?style=flat-square)
+![Adversarial](https://img.shields.io/badge/adversarial%20benchmark-374%2F374%20pass%20(0%25%20FP)-10b981?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-3b82f6?style=flat-square)
 
 [繁體中文](README.zh-TW.md) · [Contributing](CONTRIBUTING.md) · [Configuration](docs/configuration.md) · [Agent workflow](docs/agent-workflow.md) · [Security model](docs/security.md) · [Adversarial report](docs/adversarial-benchmark.md) · [Empirical OSS audit (150 repos)](docs/empirical-150-audit.md) · [25-repo baseline](docs/empirical-oss-audit.md) · [Interactive chart](docs/empirical-150-chart.html)
@@ -114,9 +114,9 @@ bun src/cli.ts merge 42 --repo OWNER/REPO --config /trusted/reviewlatch.json \
 
 `gate` checks review freshness and feedback only. It deliberately does not wait for CI or mergeability, so a review status does not depend on itself. `gate --publish` writes a per-PR commit status (`reviewlatch/pr-42`); it never requests another review, resolves a thread, or merges. This changing context is informational, not a single static required check to add to every branch rule.
 
-## Hardened Against 326 Adversarial & Control Cases
+## Hardened Against 374 Adversarial & Control Cases
 
-ReviewLatch underwent a **4-wave automated red-blue co-evolution benchmark** (`docs/adversarial-benchmark.md`): from **44.2% recall across 31 bypass clusters** in Round 1 (249 cases) and **36.0% recall** in Round 2 (306 cases with chained Unicode invisible/Kelvin-sign login folding, TOCTOU merge races, Markdown code-span spoofing, severity laundering, and `@codex` injection) up to **326/326 passing adversarial and benign control cases (100.0% recall, 0% false positives)** with zero external dependencies.
+ReviewLatch underwent a **5-wave automated red-blue co-evolution benchmark** (`docs/adversarial-benchmark.md`): from **44.2% recall across 31 bypass clusters** in Round 1 (249 cases), **36.0% recall** in Round 2 (306 cases with chained Unicode invisible/Kelvin-sign login folding, TOCTOU merge races, Markdown code-span spoofing, severity laundering, and `@codex` injection), and **326/326** after Round 3/4 PR review regressions, through Round 5 (`#11`, +48 multi-bot parser, handoff receipt, and `/gemini` smuggling probes) up to **374/374 passing adversarial and benign control cases (100.0% recall, 0% false positives; `499 pass, 0 fail` at Round 5 benchmark verification)** with zero external dependencies.
 
 ## GitHub Actions and Multi-Model Agents
 

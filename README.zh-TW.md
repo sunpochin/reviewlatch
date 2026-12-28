@@ -71,9 +71,9 @@ bun run test
    `reviewlatch merge <PR> --repo OWNER/REPO --config /trusted/reviewlatch.json --execute --expect-head <完整40碼SHA>`
 ```
 
-## 經過 326 題紅藍對抗與良性對照淬鍊
+## 經過 374 題紅藍對抗與良性對照淬鍊
 
-ReviewLatch 經歷 4 輪自動化紅藍對抗演進測試（詳見 [紅藍對抗報告](docs/adversarial-benchmark.md)）：從第 1 輪 44.2%（31 類繞過手法、249 題）與第 2 輪 36.0%（306 題，含零寬字元／Kelvin 符號登入偽造、TOCTOU 合併競態、Markdown code-span 假標記與嚴重度洗白），一路修補至 **326/326 全數通過（100.0% 召回率、0% 誤報）**。
+ReviewLatch 經歷 5 波自動化紅藍對抗演進測試（詳見 [紅藍對抗報告](docs/adversarial-benchmark.md)）：從第 1 輪 44.2%（31 類繞過手法、249 題）、第 2 輪 36.0%（306 題，含零寬字元／Kelvin 符號登入偽造、TOCTOU 合併競態、Markdown code-span 假標記與嚴重度洗白）、第 3/4 輪審查回歸的 326/326，再經第 5 輪（`#11`，新增 48 題多機器人解析器、交接收據與 `/gemini` 指令走私探針），一路修補至 **374/374 全數通過（100.0% 召回率、0% 誤報；第 5 輪基準驗證時全套 `499 pass, 0 fail`）**。
 
 ## 接到自己的專案
 

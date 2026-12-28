@@ -665,7 +665,8 @@ const BUILTIN_DETECTOR_SOURCE = [
   '    }',
   "    if (c === \"'\" || c === '\"' || c === '`') {",
   '      const q = c;',
-  "      out.push(' ');",
+  // 以 "" 佔位保留字面運算元形狀，避免 "literal" as string 在去除字串後變成空白而被漏偵測。
+  "      out.push(' \"\" ');",
   '      i++;',
   '      while (i < src.length) {',
   "        if (src[i] === '\\\\') {",
@@ -698,9 +699,10 @@ const BUILTIN_DETECTOR_SOURCE = [
   "      const rawLines = raw.split('\\n');",
   '      for (let idx = 0; idx < lines.length; idx++) {',
   '        const ln = lines[idx];',
-  '        if (/^\\s*(?:import|export)\\b/.test(ln)) continue;',
+  // 僅跳過 import 與 re-export（export { a as b } / export * as ns），不可放行 export const x = raw as T。
+  '        if (/^\\s*(?:import\\b|export\\s+(?:type\\s+)?(?:\\{|\\*\\s+as\\b))/.test(ln)) continue;',
   "        const withoutConst = ln.replace(/(^|[^A-Za-z0-9_$])as\\s+const(?=[^A-Za-z0-9_$]|$)/g, '$1 ');",
-  '        if (/(?:^|[)\\]\\w$])\\s+as\\s+[A-Za-z_$]/.test(withoutConst)) {',
+  '        if (/(?:^|[)\\]\\w$"\\x27`])\\s+as\\s+(?:[A-Za-z_$]|[{[(]|"")/.test(withoutConst)) {',
   '          violations.push({ file: filePath, line: idx + 1, snippet: rawLines[idx].trim().slice(0, 160) });',
   '        }',
   '      }',
@@ -780,7 +782,8 @@ export function detectBuiltinRuleViolations(ruleKey, targetPaths = []) {
       }
       if (c === '\'' || c === '"' || c === '`') {
         const q = c;
-        out.push(' ');
+        // 以 "" 佔位保留字面運算元形狀，避免 "literal" as string 在去除字串後變成空白而被漏偵測。
+        out.push(' "" ');
         i++;
         while (i < src.length) {
           if (src[i] === '\\') {
@@ -814,9 +817,10 @@ export function detectBuiltinRuleViolations(ruleKey, targetPaths = []) {
       const rawLines = raw.split('\n');
       for (let idx = 0; idx < lines.length; idx++) {
         const ln = lines[idx];
-        if (/^\s*(?:import|export)\b/.test(ln)) continue;
+        // 僅跳過 import 與 re-export（export { a as b } / export * as ns），不可放行 export const x = raw as T。
+        if (/^\s*(?:import\b|export\s+(?:type\s+)?(?:\{|\*\s+as\b))/.test(ln)) continue;
         const withoutConst = ln.replace(/(^|[^A-Za-z0-9_$])as\s+const(?=[^A-Za-z0-9_$]|$)/g, '$1 ');
-        if (/(?:^|[)\]\w$])\s+as\s+[A-Za-z_$]/.test(withoutConst)) {
+        if (/(?:^|[)\]\w$"'\`])\s+as\s+(?:[A-Za-z_$]|[{[(]|"")/.test(withoutConst)) {
           violations.push({ file: filePath, line: idx + 1, snippet: rawLines[idx].trim().slice(0, 160) });
         }
       }
@@ -1412,7 +1416,7 @@ export function ingestGitHubReviewsToBundle(rawPayload, options = {}) {
   } else {
     const obj = assertPlainObject(rawPayload, 'reviews');
     if (Object.hasOwn(obj, '__proto__')) throw new InputError('reviews');
-    if (obj.repository !== undefined && repository === undefined) {
+    if (obj.repository !== undefined && obj.repository !== null && repository === undefined) {
       const rawRepo = assertSafeSingleLineAsciiOrText(obj.repository, 'repository', 200);
       if (!isValidRepositorySlug(rawRepo)) throw new InputError('repository');
       repository = rawRepo;
@@ -1432,27 +1436,36 @@ export function ingestGitHubReviewsToBundle(rawPayload, options = {}) {
     const prId = extractPrIdFromReviewEntry(rec);
     const defaultPath = safeOptionalRelPath(rec.path ?? rec.filePath);
 
-    // 支援 audit-history --json 的 anomalies 結構化欄位匯入。
+    // 支援 audit-history --json 的 anomalies 與 pullRequests[].findings 結構化欄位匯入。
+    const structuredAuditCodes = [];
     if (Array.isArray(rec.anomalies)) {
       for (const anom of assertDenseArray(rec.anomalies, 'review.anomalies')) {
-        if (typeof anom !== 'string' || !anom.trim().length) continue;
-        const slug = anom
-          .trim()
-          .replace(/([a-z0-9])([A-Z])/g, '$1-$2')
-          .toLowerCase()
-          .replace(/[^a-z0-9]+/g, '-')
-          .replace(/^-+|-+$/g, '');
-        if (slug.length >= 3 && RULE_KEY_RE.test(slug) && !RESERVED_RULE_KEYS.has(slug)) {
-          findings.push({
-            prId,
-            ruleKey: `audit-${slug}`.slice(0, 64).replace(/-+$/g, ''),
-            targetKind: 'cli-check',
-            severity: 'P1',
-            category: 'review-evidence',
-            title: `Recurring audit-history anomaly: ${anom.trim().slice(0, 120)}`,
-            remediation: `Enforce ReviewLatch gate verification before merge so ${anom.trim().slice(0, 80)} cannot bypass review policy.`,
-          });
+        if (typeof anom === 'string' && anom.trim().length) structuredAuditCodes.push(anom.trim());
+      }
+    }
+    if (Array.isArray(rec.findings)) {
+      for (const rf of assertDenseArray(rec.findings, 'review.findings')) {
+        if (rf && typeof rf === 'object' && !Array.isArray(rf) && typeof rf.code === 'string' && rf.code.trim().length) {
+          structuredAuditCodes.push(rf.code.trim());
         }
+      }
+    }
+    for (const rawAuditCode of structuredAuditCodes) {
+      const slug = rawAuditCode
+        .replace(/([a-z0-9])([A-Z])/g, '$1-$2')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '');
+      if (slug.length >= 3 && RULE_KEY_RE.test(slug) && !RESERVED_RULE_KEYS.has(slug)) {
+        findings.push({
+          prId,
+          ruleKey: `audit-${slug}`.slice(0, 64).replace(/-+$/g, ''),
+          targetKind: 'cli-check',
+          severity: 'P1',
+          category: 'review-evidence',
+          title: `Recurring audit-history anomaly: ${rawAuditCode.slice(0, 120)}`,
+          remediation: `Enforce ReviewLatch gate verification before merge so ${rawAuditCode.slice(0, 80)} cannot bypass review policy.`,
+        });
       }
     }
 

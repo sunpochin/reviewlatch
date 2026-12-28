@@ -993,6 +993,47 @@ test('Phase 2 --from-gh-reviews ingestion, built-in working detectors, EMU/dot r
         { stdout: () => {}, stderr: () => {} },
       ),
     ).toBe(2);
+
+    // 5. 驗證 export const ... as、字面量轉型、物件型別轉型都會被抓到，且 export { a as b } 不誤報。
+    const edgeDir = join(dir, 'edge-ts');
+    mkdirSync(edgeDir, { recursive: true });
+    writeFileSync(
+      join(edgeDir, 'reexport.ts'),
+      'export { foo as bar } from "./mod";\nexport * as ns from "./ns";\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(edgeDir, 'casts.ts'),
+      [
+        ['export const user = raw ', 'as User;'].join(''),
+        ['const lit = "x" ', 'as string;'].join(''),
+        ['const obj = raw ', 'as { name: string };'].join(''),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    expect(detectBuiltinRuleViolations('no-ts-type-assertion', [edgeDir]).length).toBe(3);
+    expect(tsStubMod.detectViolations([edgeDir]).length).toBe(3);
+
+    // 6. 驗證真實 audit-history --json 格式（repository: null 與 pullRequests[].findings[].code）能正常萃取規則。
+    const auditHistoryReport = {
+      schemaVersion: 1,
+      repository: null,
+      pullRequests: [
+        {
+          number: 12,
+          findings: [
+            { code: 'staleHeadReview', detail: 'stale review' },
+            { code: 'selfApproved', detail: 'author approved' },
+          ],
+        },
+      ],
+    };
+    const ingestedAudit = ingestGitHubReviewsToBundle(auditHistoryReport);
+    expect(ingestedAudit.findings.length).toBe(2);
+    expect(ingestedAudit.findings.map((f: { ruleKey: string }) => f.ruleKey)).toEqual([
+      'audit-stale-head-review',
+      'audit-self-approved',
+    ]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

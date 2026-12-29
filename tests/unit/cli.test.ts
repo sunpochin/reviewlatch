@@ -90,3 +90,22 @@ test('rejects symlinked --config and --snapshot files and handles duplicateFlag 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('surfaces canonical repository name on repoMismatch in text and JSON modes', () => {
+  const mismatchRun = () => ({
+    data: { repository: { nameWithOwner: 'new-org/new-repo', pullRequest: null } },
+  });
+
+  const textOut: string[] = [];
+  expect(main(['status', '7', '--repo', 'example/project', '--config', config], mismatchRun, (s) => textOut.push(s))).toBe(2);
+  expect(textOut.join('\n')).toContain(text('repoMismatch'));
+  expect(textOut.join('\n')).toContain('new-org/new-repo');
+
+  const jsonOut: string[] = [];
+  expect(main(['status', '7', '--repo', 'example/project', '--config', config, '--json'], mismatchRun, (s) => jsonOut.push(s))).toBe(2);
+  expect(JSON.parse(jsonOut[0]!)).toEqual({
+    schemaVersion: 1,
+    error: 'repoMismatch',
+    detail: 'new-org/new-repo',
+  });
+});

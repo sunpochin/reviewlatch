@@ -7,7 +7,6 @@ Pin an immutable repository commit when importing or vendoring ReviewLatch. The 
 
 | Export | Contract |
 | --- | --- |
-| `reviewedCommit(body)` | Extract a 7–40 character hexadecimal reviewed-commit marker *(legacy helper frozen pending #58)*. |
 | `inspectPrState(facts, policy)` | Check open/draft/base and, in merge mode, mergeability. Only literal `false` establishes non-draft status. Defaults allow only `MERGEABLE` and `CLEAN`; unknown states block. |
 | `inspectThreads(unresolved, complete)` | Report remaining threads and incomplete/invalid counts. Only literal boolean `true` confirms completeness. Does not fetch evidence. |
 | `checkOutcome(rollup, options)` | Distinguish pass/fail/pending/skipped. Neutral is failure unless `neutralIsSuccess: true` is explicit. Unknown rollup types fail. |

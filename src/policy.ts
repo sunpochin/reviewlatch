@@ -4,20 +4,10 @@
 */
 import { array, ASCII_LOGIN_RE, assertOwnKeys, InputError, integer, isReviewLatchCheckName, nonBlankString, object } from './model.ts';
 
-export type ReviewKind = 'approval' | 'codex' | 'gemini' | 'coderabbit' | 'claude' | 'copilot';
-// 透過 switch 縮窄聯合型別，避免對 r.kind 使用非 const 的 `as` 型別斷言。
+export type ReviewKind = 'approval';
+// 僅允許結構化的正式 GitHub 審查（approval），移除脆性 bot 純文字解析模式。
 function parseReviewKind(value: unknown): ReviewKind | null {
-  switch (value) {
-    case 'approval':
-    case 'codex':
-    case 'gemini':
-    case 'coderabbit':
-    case 'claude':
-    case 'copilot':
-      return value;
-    default:
-      return null;
-  }
+  return value === 'approval' ? 'approval' : null;
 }
 
 export type Policy = {
@@ -26,18 +16,7 @@ export type Policy = {
   releaseBranches: string[];
   requiredChecks: { name: string; appId: number | null }[];
   review: { kind: ReviewKind; logins: string[]; minimum: number };
-  mergeMethod: 'merge' | 'squash' | 'rebase';
 };
-function parseMergeMethod(value: unknown): Policy['mergeMethod'] | null {
-  switch (value) {
-    case 'merge':
-    case 'squash':
-    case 'rebase':
-      return value;
-    default:
-      return null;
-  }
-}
 function strings(value: unknown, field: string): string[] {
   const result = array(value, field).map((v) => nonBlankString(v, field));
   if (new Set(result).size !== result.length) throw new InputError(field);
@@ -49,7 +28,7 @@ function keys(value: Record<string, unknown>, allowed: string[], field: string):
 }
 export function parsePolicy(value: unknown): Policy {
   const v = object(value, 'policy');
-  keys(v, ['schemaVersion', 'baseBranches', 'releaseBranches', 'requiredChecks', 'review', 'mergeMethod'], 'policy.keys');
+  keys(v, ['schemaVersion', 'baseBranches', 'releaseBranches', 'requiredChecks', 'review'], 'policy.keys');
   if (v.schemaVersion !== 1) throw new InputError('policy.schemaVersion');
   const baseBranches = strings(v.baseBranches, 'baseBranches');
   const releaseBranches = strings(v.releaseBranches, 'releaseBranches');
@@ -76,11 +55,10 @@ export function parsePolicy(value: unknown): Policy {
   if (rawLogins.some((login) => !ASCII_LOGIN_RE.test(login))) throw new InputError('review.logins');
   const logins = rawLogins.map((login) => login.toLowerCase());
   if (new Set(logins).size !== logins.length) throw new InputError('review.logins');
-  const minimum = integer(r.minimum, 'review.minimum');
+  const minimum = integer(r.minimum, 'review.minimum', 0);
+  // 禁止在 minimum 為 0（單人維護者模式）時仍列出 logins，避免誤以為有審核門檻卻實際關閉。
+  if (minimum === 0 && logins.length > 0) throw new InputError('review.logins');
   if (minimum > logins.length) throw new InputError('review.minimum');
-  // 不可用 String(v.mergeMethod)，否則陣列 ["squash"] 或具 toString() 的物件會被隱式轉型通過。
-  const mergeMethod = parseMergeMethod(v.mergeMethod);
-  if (mergeMethod === null) throw new InputError('mergeMethod');
   return { schemaVersion: 1, baseBranches, releaseBranches, requiredChecks,
-    review: { kind, logins, minimum }, mergeMethod };
+    review: { kind, logins, minimum } };
 }

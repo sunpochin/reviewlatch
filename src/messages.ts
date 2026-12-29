@@ -11,6 +11,7 @@ const messages = {
   invalid: 'Invalid input',
   error: 'Operation failed',
   github: 'GitHub could not be read. Check gh authentication, network and repository permissions.',
+  repoMismatch: 'Repository nameWithOwner does not match --repo (renamed or transferred); update --repo to the canonical repository',
   changed: 'The revision changed during verification. Inspect the PR before trying again.',
   closed: 'The PR is not open.',
   draft: 'The PR is a draft.',

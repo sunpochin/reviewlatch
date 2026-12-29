@@ -11,16 +11,12 @@ import {
   isReviewLatchCheckName,
   object,
   parseSnapshot,
-  UNKNOWN_COMMIT_SHA,
   type Review,
   type Snapshot,
 } from './model.ts';
 import { parsePolicy, type Policy } from './policy.ts';
 import {
-  codexReviewedCommit,
   currentReviewers,
-  isCleanBotReviewForKind,
-  isInlineCountReviewKind,
   latestTrustedReviews,
   reviewTiePriority,
   reviewTimeInstant,
@@ -112,22 +108,7 @@ function evaluateReviewCoverage(
     let hasStalePositive = false;
     for (const [login, entry] of latest.entries()) {
       if (reviewerSet.has(login)) continue;
-      const r = entry.review;
-      if (policy.review.kind === 'approval') {
-        if (r.state === 'APPROVED') { hasStalePositive = true; break; }
-      } else if (isInlineCountReviewKind(policy.review.kind)) {
-        // 歷史上曾通過的 AI 機器人乾淨審查若因後續推新 commit 或 base retarget 而失效，應歸類為 staleReview 而非 unreviewedHead。
-        if (isCleanBotReviewForKind(policy.review.kind, r)) {
-          hasStalePositive = true;
-          break;
-        }
-      } else {
-        const stated = codexReviewedCommit(r.body);
-        if (['APPROVED', 'COMMENTED'].includes(r.state) && !entry.isInvalidCodex && r.commit !== UNKNOWN_COMMIT_SHA && Boolean(stated && r.commit.startsWith(stated))) {
-          hasStalePositive = true;
-          break;
-        }
-      }
+      if (entry.review.state === 'APPROVED') { hasStalePositive = true; break; }
     }
     return { reviewers, gapCode: hasStalePositive ? 'staleReview' : 'unreviewedHead' };
   }
@@ -142,7 +123,7 @@ function evaluateReviewCoverage(
     if (r.state !== 'APPROVED' && r.state !== 'CHANGES_REQUESTED' && r.state !== 'DISMISSED') continue;
     const instant = reviewTimeInstant(r.at);
     if (!Number.isFinite(instant)) continue;
-    const priority = reviewTiePriority(r.state, false);
+    const priority = reviewTiePriority(r.state);
     const prev = latestFormal.get(login);
     if (!prev || instant > prev.instant || (instant === prev.instant && priority >= prev.priority)) {
       latestFormal.set(login, { review: r, instant, priority });
@@ -170,7 +151,7 @@ function hasOutstandingChangesRequested(snapshot: Snapshot): boolean {
     const instant = reviewTimeInstant(r.at);
     if (!Number.isFinite(instant)) continue;
     const key = ASCII_LOGIN_RE.test(r.login) ? r.login.toLowerCase() : r.login;
-    const priority = reviewTiePriority(r.state, false);
+    const priority = reviewTiePriority(r.state);
     const prev = latest.get(key);
     if (!prev || instant > prev.instant || (instant === prev.instant && priority >= prev.priority)) {
       latest.set(key, { state: r.state, instant, priority });

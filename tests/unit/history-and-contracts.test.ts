@@ -29,26 +29,6 @@ function mergedSnapshot(overrides: Partial<Snapshot> = {}): Snapshot {
   };
 }
 
-function codexSummaryBody(sha: string, at: string, unresolved = false): string {
-  const payload = JSON.stringify({
-    code_review: {
-      status: 'completed',
-      commit_sha: sha,
-      has_any_findings: unresolved,
-      has_unresolved_findings: unresolved,
-    },
-    security_review: null,
-  });
-  return [
-    '<!-- codex-pull-request-review-summary -->',
-    `<!-- codex-review-state:v1 ${payload} -->`,
-    '',
-    '| Job | Status | Commit |',
-    '| --- | --- | --- |',
-    `| **Code Review** | ✅ **Completed** <relative-time datetime="${at}">${at}</relative-time> | \`${sha.slice(0, 7)}\` |`,
-  ].join('\n');
-}
-
 function stripTsComments(source: string): string {
   // 僅用於測試驗證純核心不含非註解的 I/O 呼叫，簡單去除區塊與單行註解（不跨字串）。
   return source
@@ -121,45 +101,33 @@ test('auditHistory classifies clean, stale, unreviewed, changesRequested, unreso
   expect(report.pullRequests[4]?.unpinnedChecks).toBe(false);
 });
 
-test('auditHistory supports codex policy, minimum: 2 partial coverage, and fails closed on unauthenticated markers in baseline mode', () => {
-  const codexPolicy: Policy = {
+test('auditHistory supports solo-maintainer policy (minimum: 0) and fails closed on unauthenticated markers in baseline mode', () => {
+  const soloPolicy: Policy = {
     ...policy(),
-    review: { kind: 'codex', logins: ['bot-example[bot]', 'reviewer-example'], minimum: 2 },
+    review: { kind: 'approval', logins: [], minimum: 0 },
   };
-  const validBody = codexSummaryBody(HEAD, '2026-01-02T01:00:00.000Z', false);
-  const unresolvedCodex = codexSummaryBody(HEAD, '2026-01-02T01:00:00.000Z', true);
-  const staleBody = `**Reviewed commit:** \`${ALT_HEAD_1.slice(0, 10)}\``;
-  const approvedHeadBody = `**Reviewed commit:** \`${HEAD}\``;
-
-  const policyReport = auditHistory([
-    mergedSnapshot({
-      number: 301,
-      reviews: [
-        { login: 'bot-example[bot]', state: 'COMMENTED', commit: HEAD, body: validBody, at: '2026-01-02T01:00:00.000Z' },
-        { login: 'reviewer-example', state: 'APPROVED', commit: HEAD, body: approvedHeadBody, at: '2026-01-02T02:00:00.000Z' },
-      ],
-    }),
+  const soloReport = auditHistory([
+    mergedSnapshot({ number: 301, reviews: [] }),
     mergedSnapshot({
       number: 302,
-      reviews: [
-        { login: 'bot-example[bot]', state: 'COMMENTED', commit: ALT_HEAD_1, body: staleBody, at: '2026-01-02T01:00:00.000Z' },
-        { login: 'reviewer-example', state: 'APPROVED', commit: HEAD, body: approvedHeadBody, at: '2026-01-02T02:00:00.000Z' },
-      ],
+      reviews: [{ login: 'stranger-example', state: 'CHANGES_REQUESTED', commit: HEAD, body: 'fix', at: '2026-01-02T01:00:00.000Z' }],
+      threads: [{ id: 'PRRT_2', resolved: false, path: 'src/b.ts' }],
+      checks: [{ name: 'test', state: 'FAILURE', appId: 15368 }],
     }),
-    mergedSnapshot({
-      number: 303,
-      reviews: [
-        { login: 'bot-example[bot]', state: 'COMMENTED', commit: HEAD, body: unresolvedCodex, at: '2026-01-02T01:00:00.000Z' },
-        { login: 'reviewer-example', state: 'APPROVED', commit: HEAD, body: approvedHeadBody, at: '2026-01-02T02:00:00.000Z' },
-      ],
-    }),
-  ], codexPolicy);
+    mergedSnapshot({ number: 303, reviews: [], checks: [] }),
+  ], soloPolicy);
 
-  expect(policyReport.pullRequests[0]?.clean).toBe(true);
-  expect(policyReport.pullRequests[1]?.findings).toEqual([{ code: 'staleReview' }]);
-  expect(policyReport.pullRequests[2]?.findings).toEqual([{ code: 'unreviewedHead' }]);
+  expect(soloReport.mode).toBe('policy');
+  expect(soloReport.pullRequests[0]?.clean).toBe(true);
+  expect(soloReport.pullRequests[0]?.findings).toEqual([]);
+  expect(soloReport.pullRequests[1]?.findings).toEqual([
+    { code: 'changesRequested' },
+    { code: 'unresolvedThreads', detail: '1' },
+    { code: 'checkFailed', detail: 'test' },
+  ]);
+  expect(soloReport.pullRequests[2]?.findings).toEqual([{ code: 'checkMissing', detail: 'test' }]);
 
-  // baseline 模式沒有可信 bot 清單，不得把一般 COMMENTED **Reviewed commit:** 算作審查通過。
+  // baseline 模式沒有可信名單，不得把一般 COMMENTED **Reviewed commit:** 算作審查通過。
   const baselineReport = auditHistory([
     mergedSnapshot({
       number: 304,
@@ -312,9 +280,8 @@ test('collectMergedHistory handles UPDATED_AT DESC pagination, stops early safel
   expect(calls.some((c) => c[0]?.includes('/pulls?state=open'))).toBe(false);
 });
 
-test('collectMergedHistory uses minimum page updatedAt for early-stop and preserves historical codex summaries as staleReview', () => {
+test('collectMergedHistory uses minimum page updatedAt for early-stop and classifies stale formal approval', () => {
   const calls: string[][] = [];
-  const oldSummaryBody = codexSummaryBody(ALT_HEAD_1, '2026-10-05T10:00:00.000Z', false);
   const run = (args: string[]) => {
     calls.push(args);
     const endpoint = args[0]!;
@@ -323,7 +290,6 @@ test('collectMergedHistory uses minimum page updatedAt for early-stop and preser
       if (query.includes('pullRequests(states:[MERGED]')) {
         const cursor = args.find((a) => a.startsWith('cursor='))?.slice('cursor='.length);
         if (!cursor) {
-          // 刻意把 page 最後一筆 updatedAt 設得很早（10 月），但前筆為 12-26；因使用整頁最小值仍應確保不會在誤排序下提早停在舊資料前（本頁含 12-26 時不應停於錯誤最大值）。
           return {
             data: {
               repository: {
@@ -371,7 +337,7 @@ test('collectMergedHistory uses minimum page updatedAt for early-stop and preser
               isDraft: false,
               isCrossRepository: false,
               headRefOid: HEAD,
-              headRefName: 'feature/codex-stale',
+              headRefName: 'feature/stale-approval',
               baseRefOid: BASE,
               baseRefName: 'main',
               mergeable: 'UNKNOWN',
@@ -381,13 +347,14 @@ test('collectMergedHistory uses minimum page updatedAt for early-stop and preser
         },
       };
     }
-    if (endpoint.includes('/reviews?')) return [[]];
-    if (endpoint.includes('/comments?')) {
+    if (endpoint.includes('/reviews?')) {
       return [[{
-        user: { login: 'bot-example[bot]' },
-        body: oldSummaryBody,
-        created_at: '2026-10-05T10:00:00Z',
-        updated_at: '2026-10-05T10:00:00Z',
+        id: 1,
+        user: { login: 'reviewer-example' },
+        state: 'APPROVED',
+        commit_id: ALT_HEAD_1,
+        body: '',
+        submitted_at: '2026-10-05T10:00:00Z',
       }]];
     }
     if (endpoint.includes('/check-runs?')) {
@@ -407,10 +374,9 @@ test('collectMergedHistory uses minimum page updatedAt for early-stop and preser
     throw new Error(`Unexpected endpoint: ${endpoint}`);
   };
 
-  const codexPol: Policy = { ...policy(), review: { kind: 'codex', logins: ['bot-example[bot]'], minimum: 1 } };
-  const snaps = collectMergedHistory(run, 'example/project', { limit: 2, policy: codexPol });
+  const snaps = collectMergedHistory(run, 'example/project', { limit: 2, policy: policy() });
   expect(snaps.map((s) => s.number)).toEqual([21, 19]);
-  const report = auditHistory(snaps, codexPol);
+  const report = auditHistory(snaps, policy());
   expect(report.pullRequests[0]?.findings).toEqual([{ code: 'staleReview' }]);
 });
 
@@ -539,18 +505,11 @@ test('collectMergedHistory evaluates checks, statuses, reviews, and threads as o
   ]);
 });
 
-test('collectMergedHistory fails closed on post-merge edited bot comments and untimestamped queued check reruns', () => {
+test('collectMergedHistory fails closed on untimestamped queued check reruns and conflicting check runs', () => {
   const mergedAt = '2026-12-20T12:00:00Z';
-  const codexPolicy: Policy = {
-    ...policy(),
-    review: { kind: 'codex', logins: ['bot-example[bot]'], minimum: 1 },
-  };
-  const validBody = codexSummaryBody(HEAD, '2026-12-20T11:30:00Z', false);
+  const approvalPolicy = policy();
 
-  const makeRunner = (options: {
-    issueComments: unknown[];
-    checkRuns: unknown[];
-  }) => (args: string[]) => {
+  const makeRunner = (checkRuns: unknown[]) => (args: string[]) => {
     const endpoint = args[0]!;
     if (endpoint === 'graphql') {
       const query = args.find((a) => a.startsWith('query='))!;
@@ -582,7 +541,7 @@ test('collectMergedHistory fails closed on post-merge edited bot comments and un
               isDraft: false,
               isCrossRepository: false,
               headRefOid: HEAD,
-              headRefName: 'feature/edit-check',
+              headRefName: 'feature/check-reruns',
               baseRefOid: BASE,
               baseRefName: 'main',
               mergeable: 'UNKNOWN',
@@ -592,175 +551,56 @@ test('collectMergedHistory fails closed on post-merge edited bot comments and un
         },
       };
     }
-    if (endpoint.includes('/reviews?') || endpoint.includes('/statuses?')) return [[]];
-    if (endpoint.includes('/issues/51/comments?')) return [options.issueComments];
-    if (endpoint.includes('/check-runs?')) return [{ check_runs: options.checkRuns }];
+    if (endpoint.includes('/reviews?')) {
+      return [[{
+        id: 1,
+        user: { login: 'reviewer-example' },
+        state: 'APPROVED',
+        commit_id: HEAD,
+        body: '',
+        submitted_at: '2026-12-20T11:30:00Z',
+      }]];
+    }
+    if (endpoint.includes('/statuses?')) return [[]];
+    if (endpoint.includes('/check-runs?')) return [{ check_runs: checkRuns }];
     throw new Error(`Unexpected endpoint: ${endpoint}`);
   };
 
-  // 1) Codex 摘要建立於 mergedAt 前但於 mergedAt 後被編輯，必須寫入失效紀錄並 fail closed，不能沿用歷史清潔狀態。
-  const postEditedCodexRunner = makeRunner({
-    issueComments: [
-      {
-        user: { login: 'bot-example[bot]' },
-        body: validBody,
-        created_at: '2026-12-20T11:30:00Z',
-        updated_at: '2026-12-21T01:00:00Z',
-      },
-    ],
-    checkRuns: [
-      { id: 1, name: 'test', status: 'completed', conclusion: 'success', started_at: '2026-12-20T11:00:00Z', completed_at: '2026-12-20T11:10:00Z', app: { id: 15368 } },
-    ],
-  });
-  const [editedCodexSnap] = collectMergedHistory(postEditedCodexRunner, 'example/project', { limit: 1, policy: codexPolicy });
-  expect(auditHistory([editedCodexSnap!], codexPolicy).pullRequests[0]?.findings.map((f) => f.code)).toContain('unreviewedHead');
-
-  // 2) 非 Codex 的 **Reviewed commit:** 留言若於 mergedAt 後才編輯，同樣不可當作合併前審查證據。
-  const postEditedMarkerRunner = makeRunner({
-    issueComments: [
-      {
-        user: { login: 'bot-example[bot]' },
-        body: `**Reviewed commit:** \`${HEAD}\``,
-        created_at: '2026-12-20T11:30:00Z',
-        updated_at: '2026-12-21T01:00:00Z',
-      },
-    ],
-    checkRuns: [
-      { id: 1, name: 'test', status: 'completed', conclusion: 'success', started_at: '2026-12-20T11:00:00Z', completed_at: '2026-12-20T11:10:00Z', app: { id: 15368 } },
-    ],
-  });
-  const [editedMarkerSnap] = collectMergedHistory(postEditedMarkerRunner, 'example/project', { limit: 1, policy: codexPolicy });
-  expect(editedMarkerSnap!.reviews).toEqual([]);
-  expect(auditHistory([editedMarkerSnap!], codexPolicy).pullRequests[0]?.findings).toEqual([{ code: 'unreviewedHead' }]);
-
-  // 3) 若僅在 mergedAt 前更新（updated_at <= mergedAt），應正常通過審查與檢查。
-  const preMergedEditRunner = makeRunner({
-    issueComments: [
-      {
-        user: { login: 'bot-example[bot]' },
-        body: validBody,
-        created_at: '2026-12-20T11:25:00Z',
-        updated_at: '2026-12-20T11:35:00Z',
-      },
-    ],
-    checkRuns: [
-      { id: 1, name: 'test', status: 'completed', conclusion: 'success', started_at: '2026-12-20T11:00:00Z', completed_at: '2026-12-20T11:10:00Z', app: { id: 15368 } },
-    ],
-  });
-  const [preMergedSnap] = collectMergedHistory(preMergedEditRunner, 'example/project', { limit: 1, policy: codexPolicy });
-  expect(auditHistory([preMergedSnap!], codexPolicy).pullRequests[0]?.clean).toBe(true);
-
-  // 3b) Gemini 歷史審計：若信任 bot 失敗留言於 mergedAt 前建立（早於乾淨審查）但於 mergedAt 後再度編輯，
-  // 不可回溯至 created_at 讓乾淨審查勝出，必須 fail closed 判為 unreviewedHead；
-  // 且歷史上先通過的 Gemini 乾淨審查若後續推新 commit 或 retarget，必須歸類為 staleReview 而非 unreviewedHead。
-  const geminiPolicy: Policy = {
-    ...policy(),
-    review: { kind: 'gemini', logins: ['gemini-code-assist[bot]'], minimum: 1 },
-  };
-  const baseGeminiRun = makeRunner({
-    issueComments: [
-      {
-        user: { login: 'gemini-code-assist[bot]' },
-        body: 'You have reached your daily quota limit.',
-        created_at: '2026-12-20T09:00:00Z',
-        updated_at: '2026-12-21T01:00:00Z',
-      },
-    ],
-    checkRuns: [
-      { id: 1, name: 'test', status: 'completed', conclusion: 'success', started_at: '2026-12-20T11:00:00Z', completed_at: '2026-12-20T11:10:00Z', app: { id: 15368 } },
-    ],
-  });
-  const geminiPostEditRun: Runner = (args) => {
-    const endpoint = args[0]!;
-    if (endpoint.includes('/reviews?')) {
-      return [[{
-        id: 11,
-        user: { login: 'gemini-code-assist[bot]' },
-        state: 'COMMENTED',
-        commit_id: HEAD,
-        body: '## Code Review\n\nNo issues found.',
-        submitted_at: '2026-12-20T10:00:00Z',
-      }]];
-    }
-    if (endpoint.includes('/pulls/51/comments?')) return [[]];
-    return baseGeminiRun(args);
-  };
-  const [geminiPostEditedSnap] = collectMergedHistory(geminiPostEditRun, 'example/project', { limit: 1, policy: geminiPolicy });
-  expect(auditHistory([geminiPostEditedSnap!], geminiPolicy).pullRequests[0]?.findings).toEqual([{ code: 'unreviewedHead' }]);
-
-  const geminiStaleReport = auditHistory([
-    mergedSnapshot({
-      number: 501,
-      head: ALT_HEAD_1,
-      reviews: [{
-        login: 'gemini-code-assist[bot]',
-        state: 'COMMENTED',
-        commit: HEAD,
-        body: '## Code Review\n\nNo issues found.',
-        at: '2026-01-02T00:00:00.000Z',
-        inlineCommentCount: 0,
-      }],
-    }),
-    mergedSnapshot({
-      number: 502,
-      lastBaseChange: '2026-01-03T00:00:00.000Z',
-      reviews: [{
-        login: 'gemini-code-assist[bot]',
-        state: 'COMMENTED',
-        commit: HEAD,
-        body: '## Code Review\n\nNo issues found.',
-        at: '2026-01-02T00:00:00.000Z',
-        inlineCommentCount: 0,
-      }],
-    }),
-  ], geminiPolicy);
-  expect(geminiStaleReport.pullRequests[0]?.findings).toEqual([{ code: 'staleReview' }]);
-  expect(geminiStaleReport.pullRequests[1]?.findings).toEqual([{ code: 'staleReview' }]);
-
-  // 4) 同名檢查同時出現舊 SUCCESS 與缺 started_at 的 queued 重跑（無論 API 回傳順序為何）皆必須保留 UNKNOWN 並擋下。
+  // 同名檢查同時出現舊 SUCCESS 與缺 started_at 的 queued 重跑（無論 API 回傳順序為何）皆必須保留 UNKNOWN 並擋下。
   const successRun = { id: 1, name: 'test', status: 'completed', conclusion: 'success', started_at: '2026-12-20T11:00:00Z', completed_at: '2026-12-20T11:10:00Z', app: { id: 15368 }, check_suite: { id: 901 } };
   const queuedRun = { id: 2, name: 'test', status: 'queued', conclusion: null, started_at: null, completed_at: null, app: { id: 15368 }, check_suite: { id: 901 } };
   for (const checkRuns of [[successRun, queuedRun], [queuedRun, successRun]]) {
     const [ambiguousSnap] = collectMergedHistory(
-      makeRunner({
-        issueComments: [{ user: { login: 'bot-example[bot]' }, body: validBody, created_at: '2026-12-20T11:25:00Z', updated_at: '2026-12-20T11:35:00Z' }],
-        checkRuns,
-      }),
+      makeRunner(checkRuns),
       'example/project',
-      { limit: 1, policy: codexPolicy },
+      { limit: 1, policy: approvalPolicy },
     );
     expect(ambiguousSnap!.checks).toEqual([{ name: 'test', state: 'UNKNOWN', appId: 15368 }]);
-    expect(auditHistory([ambiguousSnap!], codexPolicy).pullRequests[0]?.findings).toEqual([{ code: 'checkFailed', detail: 'test' }]);
+    expect(auditHistory([ambiguousSnap!], approvalPolicy).pullRequests[0]?.findings).toEqual([{ code: 'checkFailed', detail: 'test' }]);
   }
 
-  // 5) 同時刻/同 id（或皆缺 id）的 FAILURE 與 SUCCESS 衝突，以及不同 check_suite 的同名檢查，不得被後者 SUCCESS 洗白。
+  // 同時刻/同 id（或皆缺 id）的 FAILURE 與 SUCCESS 衝突，以及不同 check_suite 的同名檢查，不得被後者 SUCCESS 洗白。
   const failTie = { name: 'test', status: 'completed', conclusion: 'failure', started_at: '2026-12-20T11:00:00Z', completed_at: '2026-12-20T11:05:00Z', app: { id: 15368 }, check_suite: { id: 901 } };
   const passTie = { name: 'test', status: 'completed', conclusion: 'success', started_at: '2026-12-20T11:00:00Z', completed_at: '2026-12-20T11:05:00Z', app: { id: 15368 }, check_suite: { id: 901 } };
   const [tieSnap] = collectMergedHistory(
-    makeRunner({
-      issueComments: [{ user: { login: 'bot-example[bot]' }, body: validBody, created_at: '2026-12-20T11:25:00Z', updated_at: '2026-12-20T11:35:00Z' }],
-      checkRuns: [failTie, passTie],
-    }),
+    makeRunner([failTie, passTie]),
     'example/project',
-    { limit: 1, policy: codexPolicy },
+    { limit: 1, policy: approvalPolicy },
   );
   expect(tieSnap!.checks).toEqual([{ name: 'test', state: 'UNKNOWN', appId: 15368 }]);
 
   const suiteFail = { id: 10, name: 'test', status: 'completed', conclusion: 'failure', started_at: '2026-12-20T11:00:00Z', completed_at: '2026-12-20T11:05:00Z', app: { id: 15368 }, check_suite: { id: 901 } };
   const suitePass = { id: 11, name: 'test', status: 'completed', conclusion: 'success', started_at: '2026-12-20T11:10:00Z', completed_at: '2026-12-20T11:15:00Z', app: { id: 15368 }, check_suite: { id: 902 } };
   const [suiteSnap] = collectMergedHistory(
-    makeRunner({
-      issueComments: [{ user: { login: 'bot-example[bot]' }, body: validBody, created_at: '2026-12-20T11:25:00Z', updated_at: '2026-12-20T11:35:00Z' }],
-      checkRuns: [suiteFail, suitePass],
-    }),
+    makeRunner([suiteFail, suitePass]),
     'example/project',
-    { limit: 1, policy: codexPolicy },
+    { limit: 1, policy: approvalPolicy },
   );
   expect(suiteSnap!.checks).toEqual([
     { name: 'test', state: 'FAILURE', appId: 15368 },
     { name: 'test', state: 'SUCCESS', appId: 15368 },
   ]);
-  expect(auditHistory([suiteSnap!], codexPolicy).pullRequests[0]?.findings).toEqual([{ code: 'checkFailed', detail: 'test' }]);
+  expect(auditHistory([suiteSnap!], approvalPolicy).pullRequests[0]?.findings).toEqual([{ code: 'checkFailed', detail: 'test' }]);
 });
 
 test('collectMergedHistory fails closed on repo mismatch, duplicate PRs, bad dates, non-MERGED state, and invalid limits', () => {
@@ -929,6 +769,16 @@ test('architectural contract: pure core modules reachable from src/index.ts perf
     expect(codeOnly).not.toMatch(/\bprocess\./);
     expect(codeOnly).not.toMatch(/\bfetch\s*\(/);
     expect(codeOnly).not.toMatch(/\bspawnSync\b/);
+  }
+});
+
+test('architectural contract: src/gate.ts stays compact and free of bot prose heuristics', () => {
+  const raw = readFileSync('src/gate.ts', 'utf8');
+  const lines = raw.trimEnd().split('\n');
+  expect(lines.length).toBeLessThanOrEqual(160);
+  const codeOnly = stripTsComments(raw);
+  for (const banned of ['codex', 'gemini', 'coderabbit', 'claude', 'copilot', 'inlineCommentCount', 'reviewedCommit']) {
+    expect(codeOnly.toLowerCase()).not.toContain(banned.toLowerCase());
   }
 });
 

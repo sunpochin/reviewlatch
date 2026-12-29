@@ -4,7 +4,6 @@
 */
 export type Review = {
   login: string; state: string; commit: string; body: string; at: string;
-  inlineCommentCount?: number;
 };
 export type Check = { name: string; state: string; appId: number | null };
 export type Thread = { id: string; resolved: boolean; path: string };
@@ -219,14 +218,10 @@ export function parseSnapshot(value: unknown): Snapshot {
     }),
     reviews: array(v.reviews, 'reviews').map((item) => {
       const r = object(item, 'review');
-      assertOwnKeys(r, ['login', 'state', 'commit', 'body', 'at', 'inlineCommentCount'], 'review.keys');
+      assertOwnKeys(r, ['login', 'state', 'commit', 'body', 'at'], 'review.keys');
       if (typeof r.body !== 'string') throw new InputError('review.body');
       const parsed: Review = { login: nonBlankString(r.login, 'review.login'), state: nonBlankString(r.state, 'review.state'),
         commit: sha(r.commit, 'review.commit'), body: r.body, at: time(r.at, 'review.at') };
-      // 僅在明確提供時保留 inlineCommentCount，維持既有無該欄位快照與結構相等測試的相容性。
-      if (r.inlineCommentCount !== undefined) {
-        parsed.inlineCommentCount = integer(r.inlineCommentCount, 'review.inlineCommentCount', 0);
-      }
       return parsed;
     }),
     threads: array(v.threads, 'threads').map((item) => {

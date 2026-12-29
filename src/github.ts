@@ -3,19 +3,22 @@
 主要關聯：model.ts、gate.ts、history.ts；固定 github.com 並以 argv 呼叫，避免 shell 注入。
 */
 import { spawnSync } from 'node:child_process';
-import { array, ASCII_LOGIN_RE, boolean, InputError, integer, isPlainObject, nonBlankString, object, parseIsoInstant, parseSnapshot, repository, sha, UNKNOWN_COMMIT_SHA, type Snapshot } from './model.ts';
-import { completedCodexSummary, isBotFailureForKind, isCodexSummary, isInlineCountReviewKind, reviewedCommit, sameRevision } from './gate.ts';
+import { array, boolean, InputError, integer, nonBlankString, object, parseIsoInstant, parseSnapshot, repository, sha, UNKNOWN_COMMIT_SHA, type Snapshot } from './model.ts';
+import { sameRevision } from './gate.ts';
 import { DEFAULT_HISTORY_LIMIT, MAX_HISTORY_LIMIT } from './history.ts';
 import { parsePolicy, type Policy } from './policy.ts';
 
 export type Runner = (args: string[]) => unknown;
+export type OperationErrorCode = 'github' | 'changed' | 'repoMismatch';
 export class OperationError extends Error {
   // 改用顯式欄位宣告而非 parameter property，確保 Node.js >= 22.6 strip-types 模式不需額外轉譯即可載入。
-  public code: 'github' | 'changed';
-  constructor(code: 'github' | 'changed') {
+  public code: OperationErrorCode;
+  public detail?: string;
+  constructor(code: OperationErrorCode, detail?: string) {
     super(code);
     this.name = 'OperationError';
     this.code = code;
+    if (detail !== undefined) this.detail = detail;
   }
 }
 
@@ -37,11 +40,15 @@ export function runGh(args: string[]): unknown {
 }
 const PR_FIELDS = 'number author { login } state isDraft isCrossRepository headRefOid headRefName baseRefOid baseRefName mergeable mergeStateStatus mergeCommit { oid }';
 const PR_QUERY = `query($owner:String!,$name:String!,$number:Int!){ repository(owner:$owner,name:$name){ nameWithOwner pullRequest(number:$number){ ${PR_FIELDS} } } }`;
-function matchesRepoAscii(actual: unknown, expected: string): boolean {
-  // 防止 Kelvin 符號等 Unicode 折疊造成 nameWithOwner 誤配。
-  return typeof actual === 'string'
-    && /^[a-zA-Z0-9._/-]+$/.test(actual)
-    && actual.toLowerCase() === expected.toLowerCase();
+function assertMatchingRepo(actual: unknown, expected: string): void {
+  // 防止 Kelvin 符號等 Unicode 折疊造成 nameWithOwner 誤配；格式異常仍回傳通用 github 錯誤。
+  if (typeof actual !== 'string' || !/^[a-zA-Z0-9._/-]+$/.test(actual)) {
+    throw new OperationError('github');
+  }
+  // 區分 repo 更名／轉移造成的 canonical nameWithOwner 不符，避免靜默跟隨重新導向。
+  if (actual.toLowerCase() !== expected.toLowerCase()) {
+    throw new OperationError('repoMismatch', actual);
+  }
 }
 function gql(run: Runner, query: string, variables: Record<string, string | number>): Record<string, unknown> {
   const args = ['graphql', '-f', `query=${query}`];
@@ -59,7 +66,7 @@ function variables(repo: string, number: number): { owner: string; name: string;
 export function readRevision(run: Runner, repo: string, number: number): Record<string, unknown> {
   const data = gql(run, PR_QUERY, variables(repo, number));
   const result = object(data.repository, 'repository');
-  if (!matchesRepoAscii(result.nameWithOwner, repo)) throw new OperationError('github');
+  assertMatchingRepo(result.nameWithOwner, repo);
   const pr = object(result.pullRequest, 'pullRequest');
   sha(pr.headRefOid, 'headRefOid'); sha(pr.baseRefOid, 'baseRefOid');
   if (pr.number !== number) throw new OperationError('github');
@@ -101,7 +108,7 @@ function connection(run: Runner, repo: string, number: number, name: string, sel
     if (cursor) vars.cursor = cursor;
     const data = gql(run, query, vars);
     const repoObj = object(data.repository, 'repository');
-    if (repoObj.nameWithOwner !== undefined && !matchesRepoAscii(repoObj.nameWithOwner, repo)) throw new OperationError('github');
+    if (repoObj.nameWithOwner !== undefined) assertMatchingRepo(repoObj.nameWithOwner, repo);
     const pr = object(repoObj.pullRequest, 'pullRequest');
     if (pr.number !== undefined && pr.number !== number) throw new OperationError('github');
     const result = object(pr[name], name);
@@ -256,24 +263,11 @@ function collectHistoricalCheckRuns(
   }));
 }
 
-function trustedBotIssueCommentLogin(user: unknown, trustedLogins: readonly string[]): string | null {
-  // 已刪除帳號在 GitHub REST 會回傳 user: null；不可能是受信任 bot，直接跳過以免中斷整張 PR 審查或歷史審計。
-  if (user === null) return null;
-  const login = object(user, 'comment.user').login;
-  if (
-    typeof login !== 'string'
-    || !ASCII_LOGIN_RE.test(login)
-    || !trustedLogins.includes(login.toLowerCase())
-  ) return null;
-  return login;
-}
-
 function collectSnapshotInternal(
   run: Runner,
   repo: string,
   number: number,
-  policy: Policy | null,
-  options: { includeDependents: boolean; retainHistoricalCodexSummaries?: boolean; asOfInstant?: number },
+  options: { includeDependents: boolean; asOfInstant?: number },
 ): Snapshot {
   const first = readRevision(run, repo, number);
   const head = sha(first.headRefOid, 'headRefOid');
@@ -289,31 +283,6 @@ function collectSnapshotInternal(
       if (submittedInstant === null) throw new OperationError('github');
       return submittedInstant <= asOfInstant;
     });
-  let commentCounts: Map<number, number> | null = null;
-  const inlineBotMode = policy !== null && isInlineCountReviewKind(policy.review.kind);
-  if (inlineBotMode) {
-    // 僅在行內意見型 AI 審查模式抓行內審查留言並依 pull_request_review_id 計數，確保必須 0 則行內意見才算通過。
-    commentCounts = new Map<number, number>();
-    for (const c of restPages(run, `${endpoint}/pulls/${number}/comments?per_page=100`)) {
-      if (asOfInstant !== undefined) {
-        const commentCreated = parseOptionalGitHubInstant(c.created_at);
-        if (commentCreated === null) throw new OperationError('github');
-        if (commentCreated > asOfInstant) continue;
-      }
-      const reviewId = c.pull_request_review_id;
-      if (typeof reviewId === 'number' && Number.isSafeInteger(reviewId) && reviewId >= 1) {
-        commentCounts.set(reviewId, (commentCounts.get(reviewId) ?? 0) + 1);
-      } else {
-        const commentUser = isPlainObject(c.user) ? c.user.login : undefined;
-        if (typeof commentUser !== 'string' || !ASCII_LOGIN_RE.test(commentUser)) {
-          throw new OperationError('github');
-        }
-        if (policy.review.logins.includes(commentUser.toLowerCase())) {
-          throw new OperationError('github');
-        }
-      }
-    }
-  }
   const reviews = rawReviews.map((r, idx) => {
     let login: unknown;
     if (r.user === null) {
@@ -326,7 +295,7 @@ function collectSnapshotInternal(
     } else {
       login = object(r.user, 'review.user').login;
     }
-    const baseReview = {
+    return {
       login,
       state: r.state,
       // GitHub REST 在 force-push 回收舊 commit 後會回傳 commit_id: null（包含 APPROVED 與 CHANGES_REQUESTED）。
@@ -337,107 +306,7 @@ function collectSnapshotInternal(
       body: r.body ?? '',
       at: r.submitted_at,
     };
-    if (inlineBotMode) {
-      if (typeof r.id === 'number' && Number.isSafeInteger(r.id) && r.id >= 1) {
-        return { ...baseReview, inlineCommentCount: commentCounts!.get(r.id) ?? 0 };
-      }
-      if (typeof login === 'string' && policy.review.logins.includes(login.toLowerCase())) {
-        throw new OperationError('github');
-      }
-    }
-    return baseReview;
   });
-  if (policy !== null && policy.review.kind === 'codex') {
-    const resolved = new Map<string, string>();
-    for (const comment of restPages(run, `${endpoint}/issues/${number}/comments?per_page=100`)) {
-      const login = trustedBotIssueCommentLogin(comment.user, policy.review.logins);
-      if (login === null || typeof comment.body !== 'string') continue;
-      const updatedInstant = parseOptionalGitHubInstant(comment.updated_at);
-      const createdInstant = parseOptionalGitHubInstant(comment.created_at);
-      if (asOfInstant !== undefined) {
-        if (createdInstant === null) throw new OperationError('github');
-        if (createdInstant > asOfInstant) continue;
-        // 合併前建立但於 mergedAt 之後被編輯過的留言，無法區分合併當下內容與事後補寫，必須在歷史審計中 fail closed。
-        const editedAfterCutoff = updatedInstant !== null && updatedInstant > asOfInstant;
-        if (editedAfterCutoff) {
-          if (isCodexSummary(comment.body)) {
-            reviews.push({
-              login,
-              state: 'COMMENTED',
-              commit: head,
-              body: '<!-- codex-pull-request-review-summary -->\nunverifiable-post-merge-edit',
-              at: new Date(createdInstant).toISOString(),
-            });
-          }
-          continue;
-        }
-      }
-      if (isCodexSummary(comment.body)) {
-        const refInstant = updatedInstant ?? createdInstant;
-        // 不論摘要是否標示 completed，缺少 created_at 與 updated_at 都無法驗證時間偏差與新舊順序，必須立即 fail closed。
-        if (refInstant === null) throw new OperationError('github');
-        const summary = completedCodexSummary(comment.body);
-        const isFutureSkewed = summary !== null && (Date.parse(summary.at) > refInstant + 86_400_000);
-        if (summary && !isFutureSkewed) {
-          if (asOfInstant !== undefined && Date.parse(summary.at) > asOfInstant) {
-            continue;
-          }
-          if (summary.sha === head) {
-            reviews.push({ login, state: 'COMMENTED', commit: head, body: comment.body, at: summary.at });
-          } else if (options.retainHistoricalCodexSummaries === true) {
-            // 歷史審計需要保留舊版已完成的 Codex 摘要，才能區分「審後再推（staleReview）」與「從未審查（unreviewedHead）」。
-            reviews.push({ login, state: 'COMMENTED', commit: summary.sha, body: comment.body, at: summary.at });
-          }
-          continue;
-        }
-        // 較新的未完成、有未解意見、格式異常或時間異常的 Codex v1 摘要，必須留下失效紀錄以覆寫舊的乾淨摘要（fail closed）。
-        const invalidBody = isFutureSkewed ? '<!-- codex-pull-request-review-summary -->\ninvalid-future-timestamp' : comment.body;
-        reviews.push({ login, state: 'COMMENTED', commit: head, body: invalidBody, at: new Date(refInstant).toISOString() });
-        continue;
-      }
-      const short = reviewedCommit(comment.body);
-      if (!short || !head.startsWith(short)) continue;
-      // 縮寫必須由 GitHub 解析成唯一完整 SHA，不能靠字首碰巧相同就放行。
-      if (!resolved.has(short)) resolved.set(short, sha(object(run([`${endpoint}/commits/${short}`]), 'commit').sha, 'commit.sha'));
-      if (resolved.get(short) === head) reviews.push({ login, state: 'COMMENTED', commit: head, body: comment.body, at: comment.created_at });
-    }
-  } else if (inlineBotMode) {
-    // Gemini / CodeRabbit / Claude / Copilot 的配額耗盡、略過審查或失敗通知可能發在 PR issue comments；須採計成最新失效紀錄以覆寫先前乾淨審查（fail closed）。
-    for (const comment of restPages(run, `${endpoint}/issues/${number}/comments?per_page=100`)) {
-      const login = trustedBotIssueCommentLogin(comment.user, policy.review.logins);
-      if (login === null || typeof comment.body !== 'string') continue;
-      const updatedInstant = parseOptionalGitHubInstant(comment.updated_at);
-      const createdInstant = parseOptionalGitHubInstant(comment.created_at);
-      if (asOfInstant !== undefined) {
-        if (createdInstant === null) throw new OperationError('github');
-        if (createdInstant > asOfInstant) continue;
-        // 合併前建立但於 mergedAt 之後被編輯過的信任 bot 留言，無法還原合併當下內容與編輯順序，
-        // 不可回溯成 created_at（否則會被較新的乾淨審查蓋過）；必須壓在 asOfInstant 並 fail closed。
-        if (updatedInstant !== null && updatedInstant > asOfInstant) {
-          reviews.push({
-            login,
-            state: 'COMMENTED',
-            commit: head,
-            body: 'unable to complete code review (unverifiable post-merge edit)',
-            at: new Date(asOfInstant).toISOString(),
-            inlineCommentCount: 0,
-          });
-          continue;
-        }
-      }
-      if (!isBotFailureForKind(policy.review.kind, comment.body)) continue;
-      const refInstant = updatedInstant ?? createdInstant;
-      if (refInstant === null) throw new OperationError('github');
-      reviews.push({
-        login,
-        state: 'COMMENTED',
-        commit: head,
-        body: comment.body,
-        at: new Date(refInstant).toISOString(),
-        inlineCommentCount: 0,
-      });
-    }
-  }
   const threadSelection = asOfInstant !== undefined ? 'id isResolved path comments(first:1){ nodes{ createdAt } }' : 'id isResolved path';
   const rawThreads = connection(run, repo, number, 'reviewThreads', threadSelection);
   const threads = asOfInstant === undefined
@@ -514,8 +383,8 @@ function collectSnapshotInternal(
   return snapshot;
 }
 
-export function collectSnapshot(run: Runner, repo: string, number: number, policy: Policy): Snapshot {
-  return collectSnapshotInternal(run, repo, number, policy, { includeDependents: true });
+export function collectSnapshot(run: Runner, repo: string, number: number, _policy?: Policy | null): Snapshot {
+  return collectSnapshotInternal(run, repo, number, { includeDependents: true });
 }
 
 const MERGED_PRS_PAGE_SIZE = 100;
@@ -531,7 +400,7 @@ export function collectMergedHistory(
   const targetRepo = repository(repo);
   const limit = options.limit === undefined ? DEFAULT_HISTORY_LIMIT : integer(options.limit, 'limit', 1);
   if (limit > MAX_HISTORY_LIMIT) throw new InputError('limit');
-  const policy = options.policy === undefined || options.policy === null ? null : parsePolicy(options.policy);
+  if (options.policy !== undefined && options.policy !== null) parsePolicy(options.policy);
 
   const [owner, name] = targetRepo.split('/');
   let cursor: string | undefined;
@@ -546,7 +415,7 @@ export function collectMergedHistory(
     if (cursor) vars.cursor = cursor;
     const data = gql(run, MERGED_PRS_QUERY, vars);
     const repoObj = object(data.repository, 'repository');
-    if (!matchesRepoAscii(repoObj.nameWithOwner, targetRepo)) throw new OperationError('github');
+    assertMatchingRepo(repoObj.nameWithOwner, targetRepo);
     const prs = object(repoObj.pullRequests, 'pullRequests');
     const nodes = array(prs.nodes, 'nodes');
     if (nodes.length > MERGED_PRS_PAGE_SIZE) throw new OperationError('github');
@@ -608,9 +477,8 @@ export function collectMergedHistory(
 
   const snapshots: Snapshot[] = [];
   for (const candidate of selected) {
-    const snap = collectSnapshotInternal(run, targetRepo, candidate.number, policy, {
+    const snap = collectSnapshotInternal(run, targetRepo, candidate.number, {
       includeDependents: false,
-      retainHistoricalCodexSummaries: true,
       asOfInstant: candidate.mergedInstant,
     });
     if (snap.state !== 'MERGED') throw new OperationError('github');

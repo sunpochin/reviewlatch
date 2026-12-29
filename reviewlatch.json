@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "baseBranches": [
+    "main"
+  ],
+  "releaseBranches": [],
+  "requiredChecks": [
+    {
+      "name": "test",
+      "appId": 15368
+    }
+  ],
+  "review": {
+    "kind": "approval",
+    "logins": [],
+    "minimum": 0
+  }
+}

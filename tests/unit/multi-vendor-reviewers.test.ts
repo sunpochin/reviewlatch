@@ -1299,7 +1299,169 @@ describe('Round 4 hardening: list-item fence phase inversion, Type 1 multi-line 
     expect(currentReviewers(zeroSnap, structuredPolicy(['human-reviewer'], 1))).toEqual([]);
     expect(currentReviewers(zeroSnap, {
       ...structuredPolicy(['human-reviewer'], 1),
-      review: { kind: 'approval', reviewers: ['human-reviewer'], minimum: 1 },
+      review: { kind: 'approval', logins: ['human-reviewer'], minimum: 1 },
     })).toEqual([]);
+  });
+
+  test('79. preserves non-table multiline inline code containing | while isolating pipeless GFM table body rows', () => {
+    const short = HEAD.slice(0, 7);
+    const rawReceipt = receiptBody({}, { commitLine: '' });
+
+    // 非表格多行行內程式碼含 `|` 不得被誤切而外洩假 Reviewed commit
+    const multilineInlineWithPipe = `${rawReceipt}\n\`\`foo |\n**Reviewed commit:** \`${short}\` \`\``;
+    expect(reviewedCommit(multilineInlineWithPipe)).toBeNull();
+    expect(completedReviewLatchSummary(multilineInlineWithPipe)).toBeNull();
+
+    // 真正 GFM §4.10 表格中的無管線表身列必須各自獨立，禁止未閉合反引號跨列吞噬失敗橫幅
+    const pipelessTableBodyFailure = [
+      '| Note |',
+      '| --- |',
+      'Checked `foo',
+      'Rate limit exceeded `bar`',
+    ].join('\n');
+    expect(completedReviewLatchSummary(receiptBody({}, { footer: pipelessTableBodyFailure }))).toBeNull();
+  });
+
+  test('80. keeps unified HTML comment state across raw HTML blocks and decouples Type 1 close from HTML5 container scanning', () => {
+    const short = HEAD.slice(0, 7);
+    const commitLine = `**Reviewed commit:** \`${short}\``;
+    const rawReceipt = receiptBody({}, { commitLine: '' });
+
+    // 雙註解狀態同步：<div><!-- 跨空行後於 <!-- --> 結束，後續 <details> 內不得誤認仍在註解中
+    const desyncCommentPayload = [
+      rawReceipt,
+      '<div><!--',
+      '',
+      '<!-- -->',
+      '',
+      '<details>',
+      `--> ${commitLine}`,
+      '</details>',
+    ].join('\n');
+    expect(completedReviewLatchSummary(desyncCommentPayload)).toBeNull();
+
+    // CommonMark Type 1 於 `<pre data-x="</pre>">` 同列結束，後續圍欄不可被吃掉而外洩收據
+    const type1AttrCloseThenFence = [
+      '<pre data-x="</pre>">',
+      '```',
+      rawReceipt,
+      '```',
+      commitLine,
+    ].join('\n');
+    expect(completedReviewLatchSummary(type1AttrCloseThenFence)).toBeNull();
+
+    // stripHtmlContainers=false 時，Type 6/7 開頭未閉合 `<!--` 仍須跨行遮蔽後續假 Reviewed commit
+    const unclosedCommentInDiv = `<div><!--\n${commitLine}\n-->`;
+    expect(reviewedCommit(unclosedCommentInDiv)).toBeNull();
+    const unclosedCommentAcrossBlank = `<div><!--\n\n${commitLine}\n-->`;
+    expect(reviewedCommit(unclosedCommentAcrossBlank)).toBeNull();
+  });
+
+  test('81. enforces GFM table scope, implicit <p> inside <rp>/<samp>/<kbd>, and extended HTML5 special tags on container stack', () => {
+    const short = HEAD.slice(0, 7);
+    const commitLine = `**Reviewed commit:** \`${short}\``;
+    const rawReceipt = receiptBody({}, { commitLine: '' });
+
+    // Markdown GFM 表格內的 `</details>` 在 HTML5 位於 `<td>` 內，不可提前關閉外層 `<details>`
+    const gfmTableEscape = [
+      '<details>',
+      '',
+      '| col |',
+      '| --- |',
+      '| </details> |',
+      '',
+      rawReceipt,
+      commitLine,
+    ].join('\n');
+    expect(completedReviewLatchSummary(gfmTableEscape)).toBeNull();
+
+    // Markdown 段落隱含 `<p>` 位於 `<rp>`／`<samp>`／`<kbd>` 上方，不可讓 `</rp>`／`</samp>`／`</kbd>` 提前關閉
+    for (const tag of ['rp', 'samp', 'kbd']) {
+      const implicitPEscape = [
+        `<${tag}>`,
+        '',
+        `Hidden </${tag}>`,
+        '',
+        rawReceipt,
+        commitLine,
+      ].join('\n');
+      expect(completedReviewLatchSummary(implicitPEscape)).toBeNull();
+    }
+
+    // 補齊 HTML5 §13.2.4.2 特殊元素（如 <center>、<menu>、<button>、<select>）位於 <rp>/<samp>/<kbd> 上方時須擋下閉合
+    for (const special of ['center', 'menu', 'button', 'select', 'noscript']) {
+      const specialBlockEscape = [
+        `<rp><${special}>Hidden </rp></${special}>`,
+        '',
+        rawReceipt,
+        commitLine,
+      ].join('\n');
+      expect(completedReviewLatchSummary(specialBlockEscape)).toBeNull();
+    }
+  });
+
+  test('82. blocks <div></div> splicing, single-line HTML attribute smuggling, and single-line/empty-list 4-space continuation leaks', () => {
+    const short = HEAD.slice(0, 7);
+    const commitLine = `**Reviewed commit:** \`${short}\``;
+    const rawReceipt = receiptBody({}, { commitLine: '' });
+
+    // 非容器追蹤標籤不可被刪除成空字串而拼接假標記
+    const divSplice = `${rawReceipt}\n**Revie<div></div>wed commit:** \`${short}\``;
+    expect(completedReviewLatchSummary(divSplice)).toBeNull();
+
+    // 單行 HTML 標籤屬性不可偷渡 Reviewed commit（涵蓋 stripHtmlContainers=true 與 reviewedCommit）
+    const spanAttrSmuggle = `${rawReceipt}\n<span title="${commitLine}">LGTM!</span>`;
+    expect(reviewedCommit(spanAttrSmuggle)).toBeNull();
+    expect(completedReviewLatchSummary(spanAttrSmuggle)).toBeNull();
+    const divAttrSmuggle = `<div title="${commitLine}">LGTM!</div>`;
+    expect(reviewedCommit(divAttrSmuggle)).toBeNull();
+
+    // 單列 ATX 標題不可將 inlineOnly pendingTag 洩漏到下一列 4 空白縮排
+    const headingIndentedClose = `<details>\n\n## </details\n    >\n\n${rawReceipt}\n${commitLine}`;
+    expect(completedReviewLatchSummary(headingIndentedClose)).toBeNull();
+
+    // 空清單項不可啟動段落而讓後續 6 空白縮排列關閉 <details>
+    const emptyListIndentedClose = `<details>\n\n*\n      </details>\n\n${rawReceipt}\n${commitLine}`;
+    expect(completedReviewLatchSummary(emptyListIndentedClose)).toBeNull();
+  });
+
+  test('83. resets inBlockquoteParagraph on blockquoted 2-line list-item fences so following top-level conflicting lines are not swallowed', () => {
+    const short = HEAD.slice(0, 7);
+    const otherShort = 'deadbee';
+    // 引用內兩列清單項圍欄結束引用段落，後續頂層衝突 Reviewed commit 不可被吞掉
+    const conflictingAfterBqListFence = [
+      `>   - Note:`,
+      `>     \`\`\``,
+      `**Reviewed commit:** \`${short}\``,
+      `**Reviewed commit:** \`${otherShort}\``,
+    ].join('\n');
+    expect(reviewedCommit(conflictingAfterBqListFence)).toBeNull();
+
+    // 單一有效宣告於引用清單圍欄後應正常可見（未被誤吞）
+    const singleAfterBqListFence = [
+      `>   - Note:`,
+      `>     \`\`\``,
+      `**Reviewed commit:** \`${short}\``,
+    ].join('\n');
+    expect(reviewedCommit(singleAfterBqListFence)).toBe(short);
+  });
+
+  test('84. catches blockquoted/abrupt/unclosed vendor failure comments while ignoring inline/fenced review-state: in APPROVED reviews', () => {
+    // 引用、--!> 驟閉與 EOF 未閉合的業者失敗註解皆須判定為異常結構化摘要
+    expect(isStructuredSummary('<!-- claude-code-review -->\n> <!-- code-review-skipped -->\nLGTM')).toBe(true);
+    expect(isStructuredSummary('<!-- claude-code-review -->\n<!-- rate limit exceeded --!>\nLGTM')).toBe(true);
+    expect(isStructuredSummary('<!-- claude-code-review -->\n<!-- review failed due to timeout')).toBe(true);
+
+    // 乾淨 APPROVED 審查於行內程式碼或圍欄程式碼提及 `review-state:` 不得誤判為異常摘要
+    const p = structuredPolicy(['claude-bot[bot]'], 1);
+    for (const cleanBody of [
+      '<!-- claude-code-review -->\nLGTM! Refactored the `review-state:` parser.',
+      '<!-- claude-code-review -->\n```ts\nconst marker = "review-state:v1";\n```\nLGTM!',
+    ]) {
+      expect(isStructuredSummary(cleanBody)).toBe(false);
+      const s = snapshot();
+      s.reviews = [{ login: 'claude-bot[bot]', state: 'APPROVED', commit: HEAD, body: cleanBody, at: '2026-01-02T01:00:00.000Z' }];
+      expect(evaluate(s, p, { purpose: 'review' }).ready).toBe(true);
+    }
   });
 });

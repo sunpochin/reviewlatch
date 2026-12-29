@@ -169,6 +169,7 @@ export class GiteaForgeReader implements AsyncForgeReader {
     const seenIds = new Set<string>();
     const joiner = basePath.includes('?') ? '&' : '?';
     let expectedTotal: number | null = null;
+    let sawWithoutTotal = false;
 
     for (let page = 1; page <= MAX_PAGES; page++) {
       const { data, headers } = await this.requestJson('GET', `${basePath}${joiner}limit=${PAGE_LIMIT}&page=${page}`);
@@ -177,13 +178,15 @@ export class GiteaForgeReader implements AsyncForgeReader {
         if (!/^\d+$/.test(totalRaw.trim())) throw new OperationError('github');
         const nextTotal = Number(totalRaw.trim());
         if (!Number.isSafeInteger(nextTotal)) throw new OperationError('github');
-        // 分頁讀取中途若 X-Total-Count 漂移（併發增刪導致頁偏移滑動漏讀），必須立即拋出 ForgeContractError fail closed，禁止覆寫 expectedTotal。
-        if (expectedTotal !== null && nextTotal !== expectedTotal) {
+        // 分頁讀取中途若 X-Total-Count 漂移或首頁省略後中途突然出現（併發增刪導致頁偏移滑動漏讀），必須立即拋出 ForgeContractError fail closed。
+        if (sawWithoutTotal || (expectedTotal !== null && nextTotal !== expectedTotal)) {
           throw new ForgeContractError('gitea', 'x-total-count.drift');
         }
         expectedTotal = nextTotal;
       } else if (expectedTotal !== null) {
         throw new ForgeContractError('gitea', 'x-total-count.drift');
+      } else {
+        sawWithoutTotal = true;
       }
       const rows = array(data, 'pages');
       for (const rawRow of rows) {

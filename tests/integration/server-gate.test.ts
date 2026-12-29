@@ -2697,6 +2697,29 @@ describe('Server-Gate Webhook, Outbox, Two-Phase Fencing, GraphQL Threads & Poli
     });
     expect((await singleParentApp.processNextOutboxItem()).conclusion).toBe('success');
 
+    // (c2) 多 commit rebase 合併佇列：頂端提交 c2' 的唯一 parent 為前序重定基提交 c1'（HEAD_SHA_2 !== BASE_SHA），必須交由 GraphQL mergeQueueEntry 驗證 baseCommit 並正常通過。
+    commitParents = [{ sha: HEAD_SHA_2 }];
+    await singleParentApp.handleHttpWebhook(singleMgBody, {
+      'x-github-event': 'merge_group',
+      'x-github-delivery': 'c1111111-1111-4111-8111-343434343434',
+      'x-hub-signature-256': signBody(singleMgBody),
+    });
+    expect((await singleParentApp.processNextOutboxItem()).conclusion).toBe('success');
+
+    // (c3) 1-parent 提交若 GraphQL mergeQueueEntry.baseCommit 與 expectedBaseSha 不符，仍必須 fail closed 為 head_superseded。
+    gqlMergeQueueEntry = {
+      headCommit: { oid: MERGE_GROUP_SHA },
+      baseCommit: { oid: HEAD_SHA_2 },
+    };
+    patchSummaries.length = 0;
+    await singleParentApp.handleHttpWebhook(singleMgBody, {
+      'x-github-event': 'merge_group',
+      'x-github-delivery': 'c1111111-1111-4111-8111-353535353535',
+      'x-hub-signature-256': signBody(singleMgBody),
+    });
+    expect((await singleParentApp.processNextOutboxItem()).conclusion).toBe('failure');
+    expect(patchSummaries[0]?.summary).toContain('head_superseded');
+
     gqlMergeQueueEntry = null;
     patchSummaries.length = 0;
     await singleParentApp.handleHttpWebhook(singleMgBody, {
@@ -3505,6 +3528,22 @@ describe('Server-Gate Webhook, Outbox, Two-Phase Fencing, GraphQL Threads & Poli
       const finishSecond: (() => void) | null = releaseWorkerGate;
       if (finishSecond) finishSecond();
       srv.close();
+
+      // (F) redeliverAppDelivery 必須接受 GitHub 真實 202 空字串回應，同時對非空畸形 JSON fail closed
+      let redeliverBody = '';
+      const redeliverClient = new GitHubAppClient({
+        appId: OWN_APP_ID,
+        privateKeyPem: TEST_PEM,
+        transport: async ({ method, path }) => {
+          if (method === 'POST' && path === '/app/hook/deliveries/50/attempts') {
+            return { status: 202, headers: {}, body: redeliverBody };
+          }
+          return { status: 404, headers: {}, body: '{}' };
+        },
+      });
+      await expect(redeliverClient.redeliverAppDelivery(50)).resolves.toBeUndefined();
+      redeliverBody = '{malformed';
+      await expect(redeliverClient.redeliverAppDelivery(50)).rejects.toMatchObject({ name: 'OperationError' });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -355,6 +355,89 @@ describe('GitLab ForgeReader & ForgeAdapter', () => {
         field: 'approvals.approved_by',
       });
     }
+
+    // GitLab 分頁讀取中途若 x-total 漂移（增刪討論串導致滑動視窗漏讀）、消失、或首頁省略後中途突然出現，必須拋出 ForgeContractError('gitlab', 'x-total.drift')
+    const glDriftScenarios: Array<{ page1Headers: Record<string, string>; page2Headers: Record<string, string> }> = [
+      { page1Headers: { 'x-next-page': '2', 'x-total': '101' }, page2Headers: { 'x-next-page': '', 'x-total': '100' } },
+      { page1Headers: { 'x-next-page': '2', 'x-total': '101' }, page2Headers: { 'x-next-page': '', 'x-total': '102' } },
+      { page1Headers: { 'x-next-page': '2', 'x-total': '101' }, page2Headers: { 'x-next-page': '' } },
+      { page1Headers: { 'x-next-page': '2' }, page2Headers: { 'x-next-page': '', 'x-total': '101' } },
+    ];
+    for (const scenario of glDriftScenarios) {
+      const glDriftReader = new GitLabForgeReader({
+        host: 'gitlab.corp.example',
+        allowedHosts: ['gitlab.corp.example'],
+        transport: async ({ method, path }) => {
+          if (method === 'GET' && path === '/api/v4/projects/acme-corp%2Fbilling-api') {
+            return {
+              status: 200,
+              headers: {},
+              body: JSON.stringify({
+                path_with_namespace: 'acme-corp/billing-api',
+                web_url: 'https://gitlab.corp.example/acme-corp/billing-api',
+              }),
+            };
+          }
+          if (method === 'GET' && path === '/api/v4/projects/acme-corp%2Fbilling-api/merge_requests/5') {
+            return {
+              status: 200,
+              headers: {},
+              body: JSON.stringify({
+                iid: 5,
+                state: 'opened',
+                draft: false,
+                sha: HEAD_SHA,
+                diff_refs: { head_sha: HEAD_SHA, base_sha: BASE_SHA },
+                source_branch: 'feat/gl',
+                target_branch: 'main',
+                source_project_id: 10,
+                target_project_id: 10,
+                has_conflicts: false,
+                detailed_merge_status: 'mergeable',
+                merge_commit_sha: null,
+                web_url: 'https://gitlab.corp.example/acme-corp/billing-api/-/merge_requests/5',
+                author: { username: 'bob-author' },
+                updated_at: '2026-12-28T10:00:00Z',
+                reviewers: [],
+              }),
+            };
+          }
+          if (method === 'GET' && path.includes('/approvals')) {
+            return { status: 200, headers: {}, body: JSON.stringify({ approved_by: [] }) };
+          }
+          if (method === 'GET' && path.includes('/discussions') && path.endsWith('&page=1')) {
+            const page1Rows = Array.from({ length: 100 }, (_, idx) => ({
+              id: `disc-${idx + 1}`,
+              individual_note: false,
+              notes: [
+                {
+                  id: idx + 1,
+                  resolvable: true,
+                  resolved: true,
+                  system: false,
+                  author: { username: 'alice-reviewer' },
+                  body: 'ok',
+                  created_at: '2026-12-28T10:00:00Z',
+                },
+              ],
+            }));
+            return { status: 200, headers: scenario.page1Headers, body: JSON.stringify(page1Rows) };
+          }
+          if (method === 'GET' && path.includes('/discussions') && path.endsWith('&page=2')) {
+            return { status: 200, headers: scenario.page2Headers, body: '[]' };
+          }
+          return { status: 200, headers: { 'x-next-page': '' }, body: '[]' };
+        },
+      });
+
+      await expect(
+        glDriftReader.collectSnapshot('acme-corp/billing-api', 5, null, { includeDependents: false }),
+      ).rejects.toMatchObject({
+        name: 'ForgeContractError',
+        forge: 'gitlab',
+        field: 'x-total.drift',
+      });
+    }
   });
 });
 

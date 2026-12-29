@@ -757,6 +757,28 @@ describe('durable dirty outbox, pre-read invalidation retries, rate-limit headro
       clock = step.retryAtMs;
     }
 
+    // 快照讀取期間若有新 Webhook 推進 dirtySeq，requeue_dirty_advanced 必須保留既有 snapshotFailures，禁止重設為 0 繞過停損上限
+    const midFlightClaim = claimOutboxLease({ state: retryState, workerId: 'worker-b', nowMs: clock, leaseTtlMs: 10_000 });
+    expect(midFlightClaim.kind).toBe('claimed_for_snapshot_read');
+    if (midFlightClaim.kind !== 'claimed_for_snapshot_read') return;
+    const midFlightUpsert = upsertDirtyTarget(midFlightClaim.state, {
+      deliveryId: '99999999-8888-4777-8666-555555555555',
+      target: SAMPLE_TARGET,
+      nowMs: clock + 50,
+    });
+    const midFlightRequeue = prepareFencedCompletion({
+      state: midFlightUpsert.state,
+      fence: midFlightClaim.fence,
+      outcome: { kind: 'transient_read_error', errorCode: 'github_503' },
+      nowMs: clock + 80,
+      retryPolicy: policy,
+    });
+    expect(midFlightRequeue.kind).toBe('requeue_dirty_advanced');
+    if (midFlightRequeue.kind !== 'requeue_dirty_advanced') return;
+    expect(midFlightRequeue.state.snapshotFailures).toBe(2);
+    retryState = midFlightRequeue.state;
+    clock += 100;
+
     const finalClaim = claimOutboxLease({ state: retryState, workerId: 'worker-b', nowMs: clock, leaseTtlMs: 10_000 });
     expect(finalClaim.kind).toBe('claimed_for_snapshot_read');
     if (finalClaim.kind !== 'claimed_for_snapshot_read') return;

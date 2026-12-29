@@ -165,9 +165,27 @@ export class GitLabForgeReader implements AsyncForgeReader {
     const items: Record<string, unknown>[] = [];
     const seenIds = new Set<string>();
     const joiner = basePath.includes('?') ? '&' : '?';
+    let expectedTotal: number | null = null;
+    let sawWithoutTotal = false;
 
     for (let page = 1; page <= MAX_PAGES; page++) {
       const { data, headers } = await this.requestJson('GET', `${basePath}${joiner}per_page=100&page=${page}`);
+      const totalHeader = headers['x-total'];
+      if (totalHeader !== undefined) {
+        if (!/^\d+$/.test(totalHeader.trim())) throw new OperationError('github');
+        const nextTotal = Number(totalHeader.trim());
+        if (!Number.isSafeInteger(nextTotal)) throw new OperationError('github');
+        // 分頁讀取中途若 X-Total 漂移或首頁省略後中途突然出現（併發增刪導致頁偏移滑動漏讀未解討論串），立即拋出 ForgeContractError fail closed。
+        if (sawWithoutTotal || (expectedTotal !== null && nextTotal !== expectedTotal)) {
+          throw new ForgeContractError('gitlab', 'x-total.drift');
+        }
+        expectedTotal = nextTotal;
+      } else if (expectedTotal !== null) {
+        throw new ForgeContractError('gitlab', 'x-total.drift');
+      } else {
+        sawWithoutTotal = true;
+      }
+
       const rows = array(data, 'pages');
       for (const rawRow of rows) {
         const row = object(rawRow, 'item');
@@ -182,18 +200,18 @@ export class GitLabForgeReader implements AsyncForgeReader {
 
       const nextPage = (headers['x-next-page'] ?? '').trim();
       if (nextPage === '') {
-        // 若 x-next-page 省略（例如非標準 mock），當且僅當無 x-total 或已達 x-total 且本頁不滿 100 時結束；否則 fail closed。
-        const totalHeader = headers['x-total'];
-        if (totalHeader !== undefined) {
-          if (!/^\d+$/.test(totalHeader.trim())) throw new OperationError('github');
-          const total = Number(totalHeader.trim());
-          if (items.length < total) throw new OperationError('github');
+        // 若 x-next-page 為空（尾頁或非標準省略），必須確認已收齊 expectedTotal，或於全程無 x-total（如 >10k keyset 模式）時本頁不滿 100；否則 fail closed。
+        if (expectedTotal !== null) {
+          if (items.length < expectedTotal) throw new OperationError('github');
         } else if (rows.length >= 100) {
           throw new OperationError('github');
         }
         break;
       }
       if (!/^[1-9]\d*$/.test(nextPage) || Number(nextPage) !== page + 1) {
+        throw new OperationError('github');
+      }
+      if (rows.length === 0) {
         throw new OperationError('github');
       }
       if (page === MAX_PAGES) {

@@ -590,7 +590,29 @@ export class GitHubAppClient {
   public async redeliverAppDelivery(deliveryNumericId: number): Promise<void> {
     const id = integer(deliveryNumericId, 'deliveryNumericId', 1);
     const jwt = signGitHubAppJwt(this.appId, this.privateKeyPem);
-    await this.requestJson('POST', `/app/hook/deliveries/${id}/attempts`, jwt, {});
+    // GitHub POST /app/hook/deliveries/{id}/attempts 成功時回傳 202 Accepted 且回應本體常為空字串，不可強制解析非空 JSON 而中斷同輪後續補送。
+    const res = await this.transport({
+      method: 'POST',
+      path: this.apiPath(`/app/hook/deliveries/${id}/attempts`),
+      headers: {
+        Accept: 'application/vnd.github+json',
+        Authorization: `Bearer ${jwt}`,
+        'Content-Type': 'application/json',
+        'User-Agent': 'ReviewLatch-Gate-App/0.3.0',
+        'X-GitHub-Api-Version': '2022-11-28',
+      },
+      body: '{}',
+    });
+    if (res.status < 200 || res.status >= 300) {
+      throw new GitHubApiError(res.status);
+    }
+    if (res.body.trim() !== '') {
+      try {
+        parseStrictJson(res.body, 'github.api');
+      } catch {
+        throw new OperationError('github');
+      }
+    }
   }
 
   public createReadOnlyForgeReader(token: string): AsyncForgeReader {
@@ -633,15 +655,15 @@ export class GitHubAppClient {
       return 'unverified';
     }
     const parentShas = rawParents.map((p) => sha(object(p, 'merge_group.commit.parent').sha, 'merge_group.commit.parent.sha'));
-    const baseParentSha = parentShas[0]!;
-    if (expectedBase !== null && !baseParentSha.startsWith(expectedBase)) {
-      return 'superseded';
-    }
     if (parentShas.length >= 2) {
+      const baseParentSha = parentShas[0]!;
+      if (expectedBase !== null && !baseParentSha.startsWith(expectedBase)) {
+        return 'superseded';
+      }
       return parentShas.slice(1).includes(prHeadSha) ? 'verified' : 'superseded';
     }
 
-    // 單親提交（squash / rebase 合併佇列策略）無法單靠 parents[1] 證明來源 PR commit，改由 GraphQL mergeQueueEntry 核對。
+    // 單親提交（squash 或多 commit rebase 合併佇列，後者頂端 c2' 之 parent 為前序 c1' 而非 base）統一交由權威 GraphQL mergeQueueEntry 一併核對 headCommit、PR headRefOid 與 baseCommit。
     const [owner, name] = repo.split('/');
     if (!owner || !name) throw new InputError('repository');
     const data = await this.postGraphql(MERGE_QUEUE_ENTRY_QUERY, { owner, name, pr: prNum }, authToken);

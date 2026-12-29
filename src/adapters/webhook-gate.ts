@@ -1514,14 +1514,14 @@ export function prepareFencedCompletion(options: {
     return { kind: 'abort_stale_lease', state };
   }
 
-  // 快照讀取期間若有新事件推進 dirtySeq，禁止寫入過期結論，直接釋放租約並保留／要求重新讀取最新快照。
+  // 快照讀取期間若有新事件推進 dirtySeq，禁止寫入過期結論，直接釋放租約並要求重新讀取最新快照；同時保留既有 snapshotFailures，避免 API 故障期間插隊事件重設退避計數而繞過 maxSnapshotRetries 停損。
   if (state.dirtySeq !== fence.snapshotSeq) {
     const requeuedState: OutboxTargetState = {
       ...state,
       status: 'dirty',
       leaseOwner: null,
       leaseExpiresAtMs: 0,
-      snapshotFailures: 0,
+      snapshotFailures: state.snapshotFailures,
       snapshotReadEligibleAtMs: Math.max(state.snapshotReadEligibleAtMs, nowMs),
     };
     return { kind: 'requeue_dirty_advanced', state: requeuedState };

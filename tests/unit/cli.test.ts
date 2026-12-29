@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, test } from 'bun:test';
 import { main, parseArgs } from '../../src/cli.ts';
+import { detectLocale, listMessageKeys, SUPPORTED_LOCALES, text } from '../../src/i18n.ts';
 import { BASE, fakeGitHub, HEAD } from '../fixtures.ts';
 
 const config = 'examples/reviewlatch.json';
@@ -14,10 +15,65 @@ test('offline demo runs without authentication or network', () => {
   expect(JSON.parse(output[0]!).decision.ready).toBe(true);
 });
 
-test.each(['en', 'zh', 'id'])('outputs an explicit blocked example in %s', (locale) => {
+test.each(['en', 'zh', 'id', 'ja', 'ko', 'es'] as const)('outputs an explicit blocked example in %s', (locale) => {
   const output: string[] = [];
   expect(main(['check', '--config', config, '--snapshot', 'examples/stale.json', '--locale', locale], undefined, (s) => output.push(s))).toBe(1);
   expect(output.join('\n')).not.toContain('undefined');
+});
+
+test('detectLocale and CLI --locale support en, zh, id, ja, ko, es and reject invalid locales', () => {
+  expect(detectLocale('ja_JP.UTF-8')).toBe('ja');
+  expect(detectLocale('ja-JP')).toBe('ja');
+  expect(detectLocale('ko_KR.UTF-8')).toBe('ko');
+  expect(detectLocale('ko-KR')).toBe('ko');
+  expect(detectLocale('es_ES.UTF-8')).toBe('es');
+  expect(detectLocale('es-419')).toBe('es');
+  expect(detectLocale('jafake')).toBe('en');
+  expect(detectLocale('kofake')).toBe('en');
+  expect(detectLocale('esfake')).toBe('en');
+
+  for (const locale of SUPPORTED_LOCALES) {
+    const helpOut: string[] = [];
+    expect(main(['--help', '--locale', locale], undefined, (s) => helpOut.push(s))).toBe(0);
+    expect(helpOut.join('\n')).toContain('ReviewLatch');
+    expect(helpOut.join('\n')).toContain('--locale en|zh|id|ja|ko|es');
+    expect(helpOut.join('\n')).not.toContain('undefined');
+
+    for (const key of listMessageKeys()) {
+      const value = text(key, locale);
+      expect(typeof value).toBe('string');
+      expect(value.trim().length).toBeGreaterThan(0);
+      expect(value).not.toContain('undefined');
+    }
+  }
+
+  for (const [langEnv, expected] of [
+    ['ja_JP.UTF-8', 'ja'],
+    ['ko_KR.UTF-8', 'ko'],
+    ['es_ES.UTF-8', 'es'],
+  ] as const) {
+    const saved = { LC_ALL: process.env.LC_ALL, LC_MESSAGES: process.env.LC_MESSAGES, LANG: process.env.LANG };
+    try {
+      // 清除更高優先權的環境變數，確保 CLI 直接讀到 LANG。
+      delete process.env.LC_ALL;
+      delete process.env.LC_MESSAGES;
+      process.env.LANG = langEnv;
+      const out: string[] = [];
+      expect(main(['check', '--config', config, '--snapshot', 'examples/stale.json'], undefined, (s) => out.push(s))).toBe(1);
+      expect(out.join('\n')).toContain(text('blocked', expected));
+      expect(out.join('\n')).not.toContain('undefined');
+    } finally {
+      if (saved.LC_ALL === undefined) delete process.env.LC_ALL; else process.env.LC_ALL = saved.LC_ALL;
+      if (saved.LC_MESSAGES === undefined) delete process.env.LC_MESSAGES; else process.env.LC_MESSAGES = saved.LC_MESSAGES;
+      if (saved.LANG === undefined) delete process.env.LANG; else process.env.LANG = saved.LANG;
+    }
+  }
+
+  expect(main(['check', '--config', config, '--snapshot', 'examples/ready.json', '--locale', 'fr'], undefined, () => {})).toBe(2);
+  expect(() => parseArgs(['--help', '--locale', 'fr'])).toThrow();
+  expect(() => parseArgs(['--help', '--locale', 'ja_JP'])).toThrow();
+  expect(() => parseArgs(['--help', '--locale', 'jp'])).toThrow();
+  expect(() => parseArgs(['--help', '--locale', 'kr'])).toThrow();
 });
 
 test('rejects mutation flags on read-only commands', () => {

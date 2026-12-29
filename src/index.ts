@@ -2,7 +2,7 @@
 export { parseSnapshot, InputError } from './model.ts';
 export type { Snapshot, Review, Check, Thread } from './model.ts';
 export { parsePolicy } from './policy.ts';
-export type { Policy } from './policy.ts';
+export type { Policy, ReviewKind } from './policy.ts';
 export {
   evaluate,
   currentReviewers,
@@ -14,6 +14,25 @@ export {
   completedStructuredSummary,
   structuredReviewedCommit,
   classifyReviewForPolicy,
+  isGeminiReview,
+  isGeminiFailure,
+  parseGeminiReview,
+  isCleanGeminiReview,
+  isCodeRabbitReview,
+  isCodeRabbitFailure,
+  parseCodeRabbitReview,
+  isCleanCodeRabbitReview,
+  isClaudeReview,
+  isClaudeFailure,
+  parseClaudeReview,
+  isCleanClaudeReview,
+  isCopilotReview,
+  isCopilotFailure,
+  parseCopilotReview,
+  isCleanCopilotReview,
+  isInlineCountReviewKind,
+  isBotFailureForKind,
+  isCleanBotReviewForKind,
 } from './gate.ts';
 export type {
   Decision,
@@ -21,6 +40,10 @@ export type {
   ReasonCode,
   StructuredReviewReceiptV1,
   CompletedStructuredSummary,
+  GeminiReviewSummary,
+  CodeRabbitReviewSummary,
+  ClaudeReviewSummary,
+  CopilotReviewSummary,
 } from './gate.ts';
 export { inspectPrState, inspectThreads } from './readiness.ts';
 export type { PrState, StatePolicy, StateReason, StateRule } from './readiness.ts';
@@ -29,8 +52,11 @@ export type { CheckOutcome, CheckRollup } from './checks.ts';
 export {
   DEFAULT_HISTORY_LIMIT,
   MAX_HISTORY_LIMIT,
+  REVIEWLATCH_VERSION,
+  SARIF_SCHEMA_URI,
   parseHistoryBundle,
   auditHistory,
+  auditHistoryToSarif,
 } from './history.ts';
 export type {
   HistoryFindingCode,
@@ -38,11 +64,19 @@ export type {
   AuditedPullRequest,
   HistorySummary,
   HistoryAuditReport,
+  SarifLevel,
+  SarifRule,
+  SarifResult,
+  SarifLog,
 } from './history.ts';
 export {
   MAX_AGY_REVIEW_ROUNDS,
   CODEX_MENTION_PATTERN,
+  GEMINI_COMMAND_PATTERN,
+  CODERABBIT_MENTION_PATTERN,
   assertNoCodexMention,
+  assertNoGeminiCommand,
+  assertNoCodeRabbitMention,
   isBlockingFinding,
   validateReviewPayload,
   evaluateRoundDecision,

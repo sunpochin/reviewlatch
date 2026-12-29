@@ -21,18 +21,27 @@ Thank you for helping tighten the last mile of AI-assisted delivery! ReviewLatch
   - **GitHub read adapter** (`src/github.ts`): invokes `gh api` with argv arrays only (never shell strings), paginates completely, and fails closed on missing/ambiguous evidence.
   - **Explicit writes & CLI** (`src/delivery.ts`, `src/review-post.ts`, `src/threads-write.ts`, `src/cli.ts`, `src/bin.ts`): dry-run by default; mutations require explicit flags (`--execute`, `--publish`, `--expect-head`).
 - **Synthetic test data only**: Never copy real private repos, PRs, operational IDs, or credentials into tests or fixtures. Use `example/project`, `author-example`, `reviewer-example`, and mocked `Runner` callbacks.
-- **Trilingual CLI parity**: Any user-facing message key added to `src/i18n.ts` must include `en`, `zh`, and `id`.
+- **Six-locale CLI parity**: Any user-facing message key added to `src/i18n.ts` must include `en`, `zh`, `id`, `ja`, `ko`, and `es`.
 - **Navigation header**: Human-maintained source, doc, and issue-template files include a brief header comment containing `檔案用途：` in lines 1–5 (verified for `src/*.ts`, `docs/*.md`, root markdown docs, and `assets/hero-latch-flow.svg` by `tests/unit/history-and-contracts.test.ts`).
 
 ## High-Impact Ways to Contribute (Great First PRs)
 
 1. **AI Reviewer Summary Parsers**: Extend `src/gate.ts` / `src/policy.ts` to recognize **CodeRabbit**, **Gemini Code Assist**, **Claude Code Review**, or **GitHub Copilot** exact-commit markers with strict fail-closed spoofing guards.
-2. **CLI Locales (`src/i18n.ts`)**: Add Japanese (`ja`), Korean (`ko`), Spanish (`es`), or other community translations.
+2. **CLI Locales (`src/i18n.ts`)**: Add additional community translations beyond `en`, `zh`, `id`, `ja`, `ko`, and `es`.
 3. **Output Formats (`src/cli.ts`)**: Add `--format markdown` (for `$GITHUB_STEP_SUMMARY`) or SARIF output without breaking `--json` schema `1`.
 4. **Adversarial Bypass Challenge**: Try to break the pure decision core with a new purely synthetic exploit vector in `tests/unit/adversarial-benchmark.test.ts` — use the [Adversarial Bypass Challenge](.github/ISSUE_TEMPLATE/adversarial-bypass-challenge.yml) issue form or open a PR with the failing test case.
+
+## AI-Assisted Contributions
+
+**AI-assisted PRs must be disclosed, verified locally, and scoped to an agreed issue.**
+
+- Disclose which AI tools or models were used in your PR description.
+- Run `bun run test` and `bun run smoke:node` locally on your final commit and include the exact command results (never submit unverified generated code).
+- Keep changes tightly scoped to an agreed issue—avoid drive-by refactors, speculative abstractions, or unrequested edits.
 
 ## Pull Request Checklist
 
 - [ ] Work on a feature branch off `main`.
 - [ ] Run `bun run test` and `bun run smoke:node` after your final edit.
 - [ ] Explain **why** in your PR description and summarize what tests ran.
+- [ ] Disclose any AI assistance and confirm the PR is scoped to an agreed issue.

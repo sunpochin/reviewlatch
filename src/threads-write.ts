@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { OperationError, type Runner } from './github.ts';
 import { array, boolean, InputError, integer, object, repository, string } from './model.ts';
-import { assertNoCodexMention } from './review-loop.ts';
+import { assertNoCodeRabbitMention, assertNoCodexMention, assertNoGeminiCommand } from './review-loop.ts';
 
 export type DetailedThread = {
   id: string;
@@ -34,6 +34,8 @@ export function validateReplyBody(body: string): string {
   // 同時檢查 UTF-16 長度與 UTF-8 位元組數，避免 CJK／emoji 超過 GitHub 65536 bytes 上限。
   if (trimmed.length > 65_536 || Buffer.byteLength(trimmed, 'utf8') > 65_536) throw new InputError('reply');
   assertNoCodexMention(trimmed, 'reply');
+  assertNoGeminiCommand(trimmed, 'reply');
+  assertNoCodeRabbitMention(trimmed, 'reply');
   return trimmed;
 }
 

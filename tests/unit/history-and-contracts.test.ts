@@ -1,18 +1,18 @@
 /*
-檔案用途：驗證歷史 PR 審計純函式、分頁讀取、三語 CLI 邊界與純核心/文件契約；所在層：單元與契約測試。
+檔案用途：驗證歷史 PR 審計純函式、分頁讀取、六語 CLI 邊界與純核心/文件契約；所在層：單元與契約測試。
 主要關聯：history.ts、github.ts、cli.ts、index.ts、assets/hero-latch-flow.svg、README.md。
 */
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, test } from 'bun:test';
 import { main } from '../../src/cli.ts';
-import { collectMergedHistory } from '../../src/github.ts';
+import { collectMergedHistory, OperationError, type Runner } from '../../src/github.ts';
 import { auditHistory, parseHistoryBundle } from '../../src/history.ts';
 import { InputError, type Snapshot } from '../../src/model.ts';
 import type { Policy } from '../../src/policy.ts';
 import { BASE, HEAD, policy, snapshot } from '../fixtures.ts';
-import { OperationError } from '../../src/github.ts';
 
 const ALT_HEAD_1 = 'c'.repeat(40);
 const ALT_HEAD_2 = 'd'.repeat(40);
@@ -650,6 +650,73 @@ test('collectMergedHistory fails closed on post-merge edited bot comments and un
   const [preMergedSnap] = collectMergedHistory(preMergedEditRunner, 'example/project', { limit: 1, policy: codexPolicy });
   expect(auditHistory([preMergedSnap!], codexPolicy).pullRequests[0]?.clean).toBe(true);
 
+  // 3b) Gemini 歷史審計：若信任 bot 失敗留言於 mergedAt 前建立（早於乾淨審查）但於 mergedAt 後再度編輯，
+  // 不可回溯至 created_at 讓乾淨審查勝出，必須 fail closed 判為 unreviewedHead；
+  // 且歷史上先通過的 Gemini 乾淨審查若後續推新 commit 或 retarget，必須歸類為 staleReview 而非 unreviewedHead。
+  const geminiPolicy: Policy = {
+    ...policy(),
+    review: { kind: 'gemini', logins: ['gemini-code-assist[bot]'], minimum: 1 },
+  };
+  const baseGeminiRun = makeRunner({
+    issueComments: [
+      {
+        user: { login: 'gemini-code-assist[bot]' },
+        body: 'You have reached your daily quota limit.',
+        created_at: '2026-12-20T09:00:00Z',
+        updated_at: '2026-12-21T01:00:00Z',
+      },
+    ],
+    checkRuns: [
+      { id: 1, name: 'test', status: 'completed', conclusion: 'success', started_at: '2026-12-20T11:00:00Z', completed_at: '2026-12-20T11:10:00Z', app: { id: 15368 } },
+    ],
+  });
+  const geminiPostEditRun: Runner = (args) => {
+    const endpoint = args[0]!;
+    if (endpoint.includes('/reviews?')) {
+      return [[{
+        id: 11,
+        user: { login: 'gemini-code-assist[bot]' },
+        state: 'COMMENTED',
+        commit_id: HEAD,
+        body: '## Code Review\n\nNo issues found.',
+        submitted_at: '2026-12-20T10:00:00Z',
+      }]];
+    }
+    if (endpoint.includes('/pulls/51/comments?')) return [[]];
+    return baseGeminiRun(args);
+  };
+  const [geminiPostEditedSnap] = collectMergedHistory(geminiPostEditRun, 'example/project', { limit: 1, policy: geminiPolicy });
+  expect(auditHistory([geminiPostEditedSnap!], geminiPolicy).pullRequests[0]?.findings).toEqual([{ code: 'unreviewedHead' }]);
+
+  const geminiStaleReport = auditHistory([
+    mergedSnapshot({
+      number: 501,
+      head: ALT_HEAD_1,
+      reviews: [{
+        login: 'gemini-code-assist[bot]',
+        state: 'COMMENTED',
+        commit: HEAD,
+        body: '## Code Review\n\nNo issues found.',
+        at: '2026-01-02T00:00:00.000Z',
+        inlineCommentCount: 0,
+      }],
+    }),
+    mergedSnapshot({
+      number: 502,
+      lastBaseChange: '2026-01-03T00:00:00.000Z',
+      reviews: [{
+        login: 'gemini-code-assist[bot]',
+        state: 'COMMENTED',
+        commit: HEAD,
+        body: '## Code Review\n\nNo issues found.',
+        at: '2026-01-02T00:00:00.000Z',
+        inlineCommentCount: 0,
+      }],
+    }),
+  ], geminiPolicy);
+  expect(geminiStaleReport.pullRequests[0]?.findings).toEqual([{ code: 'staleReview' }]);
+  expect(geminiStaleReport.pullRequests[1]?.findings).toEqual([{ code: 'staleReview' }]);
+
   // 4) 同名檢查同時出現舊 SUCCESS 與缺 started_at 的 queued 重跑（無論 API 回傳順序為何）皆必須保留 UNKNOWN 並擋下。
   const successRun = { id: 1, name: 'test', status: 'completed', conclusion: 'success', started_at: '2026-12-20T11:00:00Z', completed_at: '2026-12-20T11:10:00Z', app: { id: 15368 }, check_suite: { id: 901 } };
   const queuedRun = { id: 2, name: 'test', status: 'queued', conclusion: null, started_at: null, completed_at: null, app: { id: 15368 }, check_suite: { id: 901 } };
@@ -783,7 +850,7 @@ test('collectMergedHistory fails closed on repo mismatch, duplicate PRs, bad dat
   }, 'example/project')).toThrow(OperationError);
 });
 
-test.each(['en', 'zh', 'id'] as const)('CLI audit-history runs offline in baseline and policy modes in %s', (locale) => {
+test.each(['en', 'zh', 'id', 'ja', 'ko', 'es'] as const)('CLI audit-history runs offline in baseline and policy modes in %s', (locale) => {
   const baseOut: string[] = [];
   expect(main(['audit-history', '--snapshots', 'examples/history.json', '--locale', locale], () => { throw new Error('network'); }, (l) => baseOut.push(l))).toBe(1);
   expect(baseOut.join('\n')).not.toContain('undefined');
@@ -903,4 +970,46 @@ test('executable documentation contract: README offline commands run and match d
   expect(main(toArgv(pkg.scripts.demo!), () => { throw new Error('network'); }, () => {})).toBe(0);
   expect(main(['check', '--config', 'examples/reviewlatch.json', '--snapshot', 'examples/stale.json'], () => { throw new Error('network'); }, () => {})).toBe(1);
   expect(main(toArgv(pkg.scripts['demo:audit']!), () => { throw new Error('network'); }, () => {})).toBe(1);
+});
+
+test('action.yml contract: accepts ja/ko/es, emits localized fail_input, and rejects invalid locale', () => {
+  const yaml = readFileSync('action.yml', 'utf8');
+  const runIdx = yaml.indexOf('run: |');
+  expect(runIdx).toBeGreaterThan(0);
+  // 移除 bun 執行行，僅離線驗證 shell 的語系白名單與錯誤文案。
+  const script = yaml
+    .slice(runIdx + 'run: |'.length)
+    .split('\n')
+    .map((line) => line.replace(/^ {8}/, ''))
+    .filter((line) => !line.includes('bun --no-env-file'))
+    .join('\n');
+
+  const runAction = (env: Record<string, string>) =>
+    spawnSync('bash', ['-c', script], { encoding: 'utf8', env: { PATH: process.env.PATH ?? '/usr/bin:/bin', ...env } });
+
+  for (const [locale, expected] of [
+    ['ja', '入力が不正です: pull-request'],
+    ['ko', '잘못된 입력입니다: pull-request'],
+    ['es', 'Entrada no válida: pull-request'],
+  ] as const) {
+    const res = runAction({
+      REVIEWLATCH_LOCALE: locale,
+      REVIEWLATCH_PR: 'abc',
+      REVIEWLATCH_REPOSITORY: 'example/project',
+      REVIEWLATCH_CONFIG: 'examples/reviewlatch.json',
+      REVIEWLATCH_PUBLISH: 'false',
+    });
+    expect(res.status).toBe(2);
+    expect(res.stderr).toContain(expected);
+  }
+
+  const badLocale = runAction({
+    REVIEWLATCH_LOCALE: 'fr',
+    REVIEWLATCH_PR: '1',
+    REVIEWLATCH_REPOSITORY: 'example/project',
+    REVIEWLATCH_CONFIG: 'examples/reviewlatch.json',
+    REVIEWLATCH_PUBLISH: 'false',
+  });
+  expect(badLocale.status).toBe(2);
+  expect(badLocale.stderr).toContain('Invalid locale input');
 });

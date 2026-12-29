@@ -135,18 +135,22 @@ export const MAX_AGY_REVIEW_ROUNDS = 3;
 
 // 禁止在獨立審查留言中提及外部 bot 觸發字樣，避免意外消耗額外額度。
 export const CODEX_MENTION_PATTERN = /@codex\b/i;
+export const GEMINI_COMMAND_PATTERN = /(?:^|[\s(>])\/gemini(?:\s+(?:review|summary|help)\b|$)/i;
+export const CODERABBIT_MENTION_PATTERN = /@coderabbitai\b/i;
 
 const VALID_SEVERITIES: ReadonlySet<string> = new Set(['P0', 'P1', 'P2', 'P3']);
 const VALID_CONTEXTS: ReadonlySet<string> = new Set(['clean-subagent', 'workflow-agent']);
 const VALID_SIDES: ReadonlySet<string> = new Set(['RIGHT', 'LEFT']);
 const INVISIBLE_FORMAT_RE = /[\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g;
 const NAMED_HTML_ENTITIES: Readonly<Record<string, string>> = {
-  commat: '@', amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ',
+  commat: '@', sol: '/', amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ',
 };
 const CONFUSABLE_MAP: Readonly<Record<string, string>> = {
   '\u0430': 'a', '\u0410': 'a', '\u0441': 'c', '\u0421': 'c', '\u0435': 'e', '\u0415': 'e',
   '\u043e': 'o', '\u041e': 'o', '\u0440': 'p', '\u0420': 'p', '\u0445': 'x', '\u0425': 'x',
   '\u0501': 'd', '\u03bf': 'o', '\u039f': 'o', '\u03b1': 'a', '\u03b5': 'e',
+  '\u0456': 'i', '\u0406': 'i', '\u03b9': 'i', '\u0131': 'i', '\u0261': 'g', '\u03b3': 'g', '\u043c': 'm', '\u041c': 'm',
+  '\u0578': 'n', '\u03bd': 'n', '\u0412': 'b', '\u0392': 'b', '\u0422': 't', '\u03a4': 't', '\u0442': 't',
 };
 const MAX_FIELD_CHARS = 65_536;
 
@@ -187,6 +191,33 @@ export function assertNoCodexMention(text: string, fieldName: string): void {
   }
 }
 
+export function assertNoGeminiCommand(text: string, fieldName: string): void {
+  if (typeof text !== 'string') throw new InputError(fieldName);
+  // 防止在留言／審查意見誤送 /gemini review 等 bot 斜線指令（包含裸 CR 換行與清單／引用前綴），同時放行 .gemini/、google-gemini/gemini-cli 與 /gemini/foo.ts 等路徑。
+  const withoutComments = normalizeCandidateForCodexCheck(text.replace(/<!--[\s\S]*?(?:-->|$)/g, ''));
+  const withCommentBodies = normalizeCandidateForCodexCheck(text.replace(/<!--|-->/g, ''));
+  const lineStartGeminiRe = /(?:^|[\r\n])[ \t]*(?:[>\-*+][ \t]+)*\/gemini(?:\s|$)/i;
+  if (
+    GEMINI_COMMAND_PATTERN.test(withoutComments)
+    || GEMINI_COMMAND_PATTERN.test(withCommentBodies)
+    || lineStartGeminiRe.test(withoutComments)
+    || lineStartGeminiRe.test(withCommentBodies)
+  ) {
+    throw new InputError(`geminiCommand:${fieldName}`);
+  }
+}
+
+export function assertNoCodeRabbitMention(text: string, fieldName: string): void {
+  if (typeof text !== 'string') throw new InputError(fieldName);
+  // 防止在審查留言、摘要或交接提示誤提 @coderabbitai，避免意外觸發 CodeRabbit 重審、指令或額外額度消耗。
+  const withoutComments = normalizeCandidateForCodexCheck(text.replace(/<!--[\s\S]*?(?:-->|$)/g, ''));
+  const withCommentBodies = normalizeCandidateForCodexCheck(text.replace(/<!--|-->/g, ''));
+  // 比照 @codex 移除尾端 \b 邊界，攔截 @coderabbitai_resolve 與 @coderabbitai[bot]，同時放行 .coderabbit.yaml、coderabbitai[bot] 與 https://coderabbit.ai。
+  if (/@coderabbitai/i.test(withoutComments) || /@coderabbitai/i.test(withCommentBodies)) {
+    throw new InputError(`coderabbitMention:${fieldName}`);
+  }
+}
+
 export function isBlockingFinding(finding: ReviewFinding): boolean {
   return finding.severity === 'P0' || finding.severity === 'P1' || finding.impactClass;
 }
@@ -197,6 +228,8 @@ function requireNonEmptyString(value: unknown, fieldName: string): string {
   }
   const trimmed = value.trim();
   assertNoCodexMention(trimmed, fieldName);
+  assertNoGeminiCommand(trimmed, fieldName);
+  assertNoCodeRabbitMention(trimmed, fieldName);
   return trimmed;
 }
 
@@ -294,6 +327,8 @@ function validateGithubHttpsUrl(raw: unknown, fieldName: string): string {
   let decoded = urlText;
   try { decoded = decodeURIComponent(urlText); } catch { throw new InputError(fieldName); }
   assertNoCodexMention(decoded, fieldName);
+  assertNoGeminiCommand(decoded, fieldName);
+  assertNoCodeRabbitMention(decoded, fieldName);
   let parsedUrl: URL;
   try {
     parsedUrl = new URL(urlText);
@@ -584,6 +619,8 @@ export function formatPrSummaryComment(payload: ReviewRoundPayload): string {
 
   const output = lines.join('\n');
   assertNoCodexMention(output, 'summaryComment');
+  assertNoGeminiCommand(output, 'summaryComment');
+  assertNoCodeRabbitMention(output, 'summaryComment');
   return output;
 }
 
@@ -605,6 +642,8 @@ export function formatInlineThreadBody(
   ];
   const output = lines.join('\n');
   assertNoCodexMention(output, 'inlineThreadBody');
+  assertNoGeminiCommand(output, 'inlineThreadBody');
+  assertNoCodeRabbitMention(output, 'inlineThreadBody');
   return output;
 }
 
@@ -710,54 +749,138 @@ function replaceInlineCodeSpans(line: string): string {
 }
 
 const RECEIPT_CANDIDATE_RE = /<!--\s*agy-review-state:/i;
+const RECEIPT_OPEN_RE = /^<!--[ \t]*agy-review-state:/i;
 
 function isReceiptCandidateLine(line: string): boolean {
   // 僅將未落入 inline code span 的 HTML 註解式收據視為候選行，避免一般討論提及 agy-review-state:v1 造成誤判。
   return RECEIPT_CANDIDATE_RE.test(replaceInlineCodeSpans(line).replace(INVISIBLE_FORMAT_RE, ''));
 }
 
+// 依 CommonMark 左至右順序追蹤圍欄、引用、縮排區塊、inline code span 與非收據 HTML 註解，
+// 防止同行殘留或行中 `<!--` 開啟的未閉合外層註解把偽造收據偷渡進有效行。
 function activeReceiptLines(body: string): string[] | null {
   if (typeof body !== 'string') return null;
   const normalized = body.replace(/\r\n/g, '\n');
   if (normalized.includes('\r')) return null;
-  const lines = normalized.split('\n');
+  const workLines = normalized.split('\n');
   const active: string[] = [];
   let fenceChar: '`' | '~' | null = null;
   let fenceLen = 0;
   let inNonReceiptHtmlComment = false;
 
-  for (const line of lines) {
+  const isBlank = (line: string) => /^[ \t]*$/.test(line);
+  const isQuoteOrIndent = (line: string) => /^(?: {4}|\t)/.test(line) || line.trimStart().startsWith('>');
+  const isOpenFence = (line: string): { ch: '`' | '~'; len: number } | null => {
+    const m = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (!m) return null;
+    // 以 startsWith 推導字面量聯集，避免新增型別斷言。
+    const ch: '`' | '~' = m[1]!.startsWith('~') ? '~' : '`';
+    if (ch === '`' && m[2]!.includes('`')) return null;
+    return { ch, len: m[1]!.length };
+  };
+  const isBlockBoundary = (line: string) =>
+    isBlank(line) || isOpenFence(line) !== null || isQuoteOrIndent(line);
+
+  let idx = 0;
+  while (idx < workLines.length) {
+    const rawLine = workLines[idx]!;
     if (fenceChar !== null) {
-      const closeMatch = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
+      const closeMatch = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(rawLine);
       if (closeMatch && closeMatch[1]![0] === fenceChar && closeMatch[1]!.length >= fenceLen) {
         fenceChar = null;
         fenceLen = 0;
       }
+      idx++;
       continue;
     }
+    let resumedAfterComment = false;
     if (inNonReceiptHtmlComment) {
-      if (line.includes('-->')) inNonReceiptHtmlComment = false;
-      continue;
+      const closeIdx = rawLine.indexOf('-->');
+      if (closeIdx === -1) {
+        idx++;
+        continue;
+      }
+      inNonReceiptHtmlComment = false;
+      workLines[idx] = rawLine.slice(closeIdx + 3);
+      resumedAfterComment = true;
     }
-    const openMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
-    if (openMatch) {
-      const marker = openMatch[1]!;
-      const rest = openMatch[2]!;
-      if (!(marker[0] === '`' && rest.includes('`'))) {
-        fenceChar = marker[0] as '`' | '~';
-        fenceLen = marker.length;
+    const line = workLines[idx]!;
+    // 從 `-->` 行中恢復時不可再套用區塊起始判斷，避免行內殘留的縮排、`>` 或反引號偷渡後續註解或吞掉停損收據。
+    if (!resumedAfterComment) {
+      const openFence = isOpenFence(line);
+      if (openFence) {
+        fenceChar = openFence.ch;
+        fenceLen = openFence.len;
+        idx++;
+        continue;
+      }
+      if (isQuoteOrIndent(line)) {
+        idx++;
         continue;
       }
     }
-    // 排除 blockquote 與縮排程式碼區塊，避免引用他人收據或貼範例時誤判成真實審查收據。
-    if (/^(?: {4}|\t)/.test(line) || line.trimStart().startsWith('>')) continue;
-    // 略過非收據的單行或多行 HTML 註解（但保留含 agy-review-state: 的 HTML 註解行交由 parser 嚴格驗證／攔截異常格式）。
-    const trimmed = line.trimStart();
-    if (trimmed.startsWith('<!--') && !isReceiptCandidateLine(line)) {
-      if (!line.includes('-->')) inNonReceiptHtmlComment = true;
+    if (isBlank(line)) {
+      idx++;
       continue;
     }
-    active.push(line);
+    let end = idx + 1;
+    while (end < workLines.length && !isBlockBoundary(workLines[end]!)) end++;
+    const para = workLines.slice(idx, end).join('\n');
+    let out = '';
+    let p = 0;
+    while (p < para.length) {
+      if (para[p] === '`') {
+        let runEnd = p;
+        while (runEnd < para.length && para[runEnd] === '`') runEnd++;
+        const tickLen = runEnd - p;
+        let search = runEnd;
+        let closeStart = -1;
+        while (search < para.length) {
+          if (para[search] !== '`') { search++; continue; }
+          let closeEnd = search;
+          while (closeEnd < para.length && para[closeEnd] === '`') closeEnd++;
+          if (closeEnd - search === tickLen) { closeStart = search; break; }
+          search = closeEnd;
+        }
+        if (closeStart === -1) {
+          out += para.slice(p, runEnd);
+          p = runEnd;
+        } else {
+          // 保留非空白置換字元與原換行數，避免剝除後把前後殘留文字拼成假收據。
+          const spanContent = para.slice(runEnd, closeStart);
+          out += '\ufffd' + '\n'.repeat((spanContent.match(/\n/g) ?? []).length);
+          p = closeStart + tickLen;
+        }
+        continue;
+      }
+      if (para.startsWith('<!--', p)) {
+        const closeComment = para.indexOf('-->', p + 4);
+        if (closeComment !== -1) {
+          const slice = para.slice(p, closeComment + 3);
+          if (RECEIPT_OPEN_RE.test(slice.replace(INVISIBLE_FORMAT_RE, ''))) {
+            out += slice;
+          } else {
+            out += '\n'.repeat((slice.match(/\n/g) ?? []).length);
+          }
+          p = closeComment + 3;
+          continue;
+        }
+        const restOfPara = para.slice(p);
+        if (RECEIPT_OPEN_RE.test(restOfPara.replace(INVISIBLE_FORMAT_RE, '').split('\n')[0]!)) {
+          out += restOfPara;
+        } else {
+          out += '\n'.repeat((restOfPara.match(/\n/g) ?? []).length);
+          inNonReceiptHtmlComment = true;
+        }
+        break;
+      }
+      out += para[p]!;
+      p++;
+    }
+    for (const line of out.split('\n')) {
+      if (line.trim() !== '') active.push(line);
+    }
+    idx = end;
   }
   return active;
 }
@@ -871,8 +994,8 @@ export function deriveReviewLoopState(
     .sort((a, b) => a.instant - b.instant || a.index - b.index);
 
   let corrupted = false;
-  const valid: Array<{ receipt: AgyReviewReceiptV1; url: string; instant: number }> = [];
-  for (const { comment, instant } of eligible) {
+  const valid: Array<{ receipt: AgyReviewReceiptV1; url: string; instant: number; order: number }> = [];
+  for (const [order, { comment, instant }] of eligible.entries()) {
     if (!hasRawAgyReceiptMarker(comment.body)) continue;
     // 不可變收據留言若曾被事後編輯（updated_at > created_at），一律 fail closed 判為損毀收據。
     if (comment.edited === true) {
@@ -883,9 +1006,18 @@ export function deriveReviewLoopState(
     if (receipt === null) {
       corrupted = true;
     } else {
-      valid.push({ receipt, url: comment.url, instant });
+      valid.push({ receipt, url: comment.url, instant, order });
     }
   }
+
+  // 同時刻多筆合法收據須 fail closed 依嚴格度排序：stop_loss > needs_owner_decision > fix_and_continue > clean。
+  const receiptTiePriority = (status: LoopAction): number => {
+    if (status === 'stop_loss') return 3;
+    if (status === 'needs_owner_decision') return 2;
+    if (status === 'fix_and_continue') return 1;
+    return 0;
+  };
+  valid.sort((a, b) => a.instant - b.instant || receiptTiePriority(a.receipt.status) - receiptTiePriority(b.receipt.status) || a.order - b.order);
 
   const validReceiptCount = valid.length;
   const highestDeclared = valid.reduce((m, entry) => Math.max(m, entry.receipt.round), 0);
@@ -916,6 +1048,20 @@ export function deriveReviewLoopState(
       nextRound: 1,
       pendingFixForCurrentHead: false,
       stopReason: null,
+    };
+  }
+
+  // 曾出現 stop_loss 或總有效輪數已超越上限後，即使後續再出現 clean 收據也不可繞過停損閘門。
+  if (valid.some((entry) => entry.receipt.status === 'stop_loss') || completedRounds > maxRounds) {
+    return {
+      maxRounds,
+      completedRounds,
+      validReceiptCount,
+      latestReceipt: latest.receipt,
+      latestCommentUrl: latest.url,
+      nextRound: null,
+      pendingFixForCurrentHead: false,
+      stopReason: 'stop_loss',
     };
   }
 
@@ -1022,7 +1168,10 @@ export function buildHandoffPlan(input: {
   if (input.worktreePath !== undefined) {
     const wt = requireNonEmptyString(input.worktreePath, 'worktreePath');
     if (hasInvisibleChars(wt) || /[\u0000-\u001f\u007f]/.test(wt)) throw new InputError('worktreePath');
+    // 除 @codex 外亦須攔截 /gemini 斜線指令與 @coderabbitai 提及，防止交接摘要或 worktree 路徑將 bot 觸發指令帶入後續對話。
     assertNoCodexMention(wt, 'worktreePath');
+    assertNoGeminiCommand(wt, 'worktreePath');
+    assertNoCodeRabbitMention(wt, 'worktreePath');
     worktreePath = wt;
   }
 
@@ -1108,6 +1257,8 @@ export function buildHandoffPlan(input: {
   ];
   const anchorMarkdown = anchorLines.join('\n');
   assertNoCodexMention(anchorMarkdown, 'anchorMarkdown');
+  assertNoGeminiCommand(anchorMarkdown, 'anchorMarkdown');
+  assertNoCodeRabbitMention(anchorMarkdown, 'anchorMarkdown');
 
   let continuePrompt: string | null = null;
   if (relayMode === 'continue') {
@@ -1122,6 +1273,8 @@ export function buildHandoffPlan(input: {
       continuePrompt = `Resume authorized PR review loop on ${safeRepo} PR #${snapshot.number} at HEAD ${snapshot.head}: run clean-context Round ${loopState.nextRound}/${loopState.maxRounds} independent review${prevPart} and post via review-post --input <file> --execute. Stop at round ${loopState.maxRounds} or green delivery check; do not merge without explicit owner authorization.`;
     }
     assertNoCodexMention(continuePrompt, 'continuePrompt');
+    assertNoGeminiCommand(continuePrompt, 'continuePrompt');
+    assertNoCodeRabbitMention(continuePrompt, 'continuePrompt');
   }
 
   return {

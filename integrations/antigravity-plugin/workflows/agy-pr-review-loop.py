@@ -145,6 +145,11 @@ raw_skip = args.get("skip_implement", False)
 if not isinstance(raw_skip, bool):
     raise ValueError(f"skip_implement must be a boolean, got {raw_skip!r}")
 skip_implement = raw_skip
+raw_trigger_gemini = args.get("trigger_gemini_review", False)
+if not isinstance(raw_trigger_gemini, bool):
+    raise ValueError(f"trigger_gemini_review must be a boolean, got {raw_trigger_gemini!r}")
+# 外部 GitHub /gemini review 預設關閉，僅在使用者明確授權時才由流程觸發並追蹤至零行內意見。
+trigger_gemini_review = raw_trigger_gemini
 raw_cross_vendor = args.get("cross_vendor_review", False)
 if not isinstance(raw_cross_vendor, bool):
     raise ValueError(f"cross_vendor_review must be a boolean, got {raw_cross_vendor!r}")
@@ -309,6 +314,7 @@ def build_review_prompt(
             )
         # 將跨廠商唯讀複審排在寫入 payload 與 review-post --execute 之前，避免 subagent 執行完 finish 後直接跳過。
         # Claude CLI 未提供 OS 級 sandbox，故以 --disallowedTools 禁用 Bash 與寫入工具並透過 stdin 傳入 diff。
+        # 明確限定只禁止機器人提及與斜線指令而非整段子字串，避免審查者誤避開精確檔案路徑並與後續規則及 payload 驗證器一致。
         cross_vendor_block = f"""
 4. Cross-vendor second opinion is ENABLED (`{order_desc}`, excluding fixer vendor `{fixer_vendor}`):
    - Obtain a strictly READ-ONLY independent review following `{order_desc}` (never edit files, commit, push, or trigger GitHub bot mention comments):
@@ -316,7 +322,7 @@ def build_review_prompt(
      - `claude` (Anthropic Claude): run `cd {q_wt} && git diff {merge_base_sha}..{head_sha} | claude -p --permission-mode plan --no-session-persistence --disallowedTools Edit,Write,NotebookEdit,Bash --strict-mcp-config "Review PR #{active_pr} diff from stdin against AGENTS.md and list blocking P0/P1/impactClass vs non-impact P2/P3 findings."`.
      - `gemini` / `alternate` / `self`: perform the full clean-context review in this zero-history reviewer context (or another model tier).
    - If a vendor fails due to quota/rate limit (`429`, `quota`, `rate limit`, `usage limit`, `capacity`, `credit balance`) or CLI unavailability, immediately fall back to the next entry in `{order_desc}` ({fallback_tail}).{fail_closed_rule}
-   - Record the actual reviewer vendor/model in `ReviewRoundPayload.reviewerModel`, any fallback reason in `ReviewRoundPayload.limitations`, and echo both in `REVIEW_SCHEMA.summary` (never add `summary` to `payload_path` and never include `@codex` anywhere)."""
+   - Record the actual reviewer vendor/model in `ReviewRoundPayload.reviewerModel`, any fallback reason in `ReviewRoundPayload.limitations`, and echo both in `REVIEW_SCHEMA.summary` (never add `summary` to `payload_path` and never include `@codex` mentions, `/gemini` commands, or `@coderabbitai` mentions anywhere; keep exact file paths like `src/gemini/client.ts` allowed)."""
         classify_step_num = 5
         no_mention_step_num = 6
         post_step_num = 7
@@ -332,10 +338,29 @@ You have NO prior implementation context. Act as an adversarial read-only review
 2. Verify `git -C {q_wt} rev-parse HEAD` equals `{head_sha}`.
 3. Inspect `git -C {q_wt} diff {merge_base_sha}..{head_sha}` and changed files completely.{cross_vendor_block}
 {classify_step_num}. Classify findings strictly as P0/P1/impactClass (blocking) vs non-impact P2/P3 (non-blocking).
-{no_mention_step_num}. Never include "@codex" anywhere in any field.
+{no_mention_step_num}. Never include "@codex" mentions, "/gemini" bot commands, or "@coderabbitai" mentions anywhere in any field.
 {post_step_num}. {post_action_prefix} payload JSON to `{payload_path}` matching ReviewRoundPayload schema (`prNumber={active_pr}`, `round={round_idx}`, `maxRounds={max_rounds}`, `baseRef={json.dumps(base_ref)}`, `reviewerContext="workflow-agent"`, {prev_line} `highRiskNotice={json.dumps(high_risk)}`) and post via:{prior_stop_loss_note}
    `cd {q_wt} && bun --no-env-file {q_cli} review-post --input {q_payload} --repo {q_repo} --execute --json`
    Do NOT modify repo files, resolve threads, or merge. Return REVIEW_SCHEMA JSON via finish."""
+
+
+def build_gemini_assist_prompt(
+    *,
+    active_pr: int,
+    q_repo: str,
+    q_wt: str,
+    q_cfg: str,
+    q_cli: str,
+    head_sha: str,
+    round_idx: int,
+    max_rounds: int,
+) -> str:
+    """組合選配之 gemini-code-assist[bot] 審查檢核提示詞，嚴格要求當前 HEAD 零行內留言與零未解討論串才算過關。"""
+    return f"""Inspect or trigger `gemini-code-assist[bot]` review (Round {round_idx}/{max_rounds}) for PR #{active_pr} ({q_repo}) at exact head `{head_sha}` in {q_wt}.
+1. Check `gh api repos/{q_repo}/pulls/{active_pr}/reviews --paginate` and `gh api repos/{q_repo}/pulls/{active_pr}/comments --paginate` for `gemini-code-assist[bot]` on `{head_sha}`.
+2. If no completed `## Code Review` by `gemini-code-assist[bot]` exists on `{head_sha}`, post `/gemini review` ONCE via `gh pr comment {active_pr} --repo {q_repo} --body "/gemini review"` and wait until the bot posts its review for `{head_sha}` (never use shell `sleep`; report `review_found=False` if unavailable or quota-limited).
+3. Count inline comments linked to that review (`pull_request_review_id`) and run `cd {q_wt} && bun --no-env-file {q_cli} threads {active_pr} --repo {q_repo} --config {q_cfg} --json` to get `unresolved_thread_count`.
+4. Return GEMINI_ASSIST_SCHEMA JSON via finish. Zero new inline comments (`inline_comment_count == 0`, `unresolved_thread_count == 0`, `review_found == True`, and no quota/error body) is required to pass; otherwise list blocking inline findings (`security-critical`, `critical`, `high`, or impact-class `medium`) in `notes`. Do NOT edit files, push, resolve threads, or merge."""
 
 
 PREPARE_SCHEMA = {
@@ -412,6 +437,26 @@ DELIVERY_SCHEMA = {
         "head_sha": {"type": "string"},
         "ready_to_merge": {"type": "boolean"},
         "blockers": {"type": "array", "items": {"type": "string"}},
+        "notes": {"type": "string"},
+    },
+}
+
+GEMINI_ASSIST_SCHEMA = {
+    "type": "object",
+    "required": [
+        "reviewed_head_sha",
+        "review_found",
+        "inline_comment_count",
+        "unresolved_thread_count",
+        "quota_or_error",
+        "notes",
+    ],
+    "properties": {
+        "reviewed_head_sha": {"type": "string"},
+        "review_found": {"type": "boolean"},
+        "inline_comment_count": {"type": "integer", "minimum": 0},
+        "unresolved_thread_count": {"type": "integer", "minimum": 0},
+        "quota_or_error": {"type": "boolean"},
         "notes": {"type": "string"},
     },
 }
@@ -496,8 +541,8 @@ async def run_loop(scope):
                 pending_fix_prompt = f"""Verify and fix blocking review findings on PR #{active_pr} ({q_repo}) in {q_wt}.
 1. Read unresolved threads: `cd {q_wt} && bun --no-env-file {q_cli} threads {active_pr} --repo {q_repo} --config {q_cfg} --json`
 2. Validate each finding against code and tests. Fix verified blockers, run repository checks, commit, and push ONCE.
-   (For disputed findings, keep thread unresolved and reply with `--reply-ids <IDS> --body-file <file>`, without `@codex`, and increment `disputed_count`.)
-3. Resolve and reply to verified threads using a temp `--body-file` (no `@codex`):
+   (For disputed findings, keep thread unresolved and reply with `--reply-ids <IDS> --body-file <file>`, without `@codex`, `/gemini` commands, or `@coderabbitai`, and increment `disputed_count`.)
+3. Resolve and reply to verified threads using a temp `--body-file` (no `@codex`, `/gemini` commands, or `@coderabbitai`):
    `cd {q_wt} && bun --no-env-file {q_cli} threads {active_pr} --repo {q_repo} --resolve <IDS> --body-file <file> --execute --json`
 4. Do NOT merge. Return JSON via finish."""
                 pending_fix = await agent(
@@ -583,8 +628,8 @@ async def run_loop(scope):
                     fix_prompt = f"""Verify and fix blocking review findings on PR #{active_pr} ({q_repo}) in {q_wt}.
 1. Read unresolved threads: `cd {q_wt} && bun --no-env-file {q_cli} threads {active_pr} --repo {q_repo} --config {q_cfg} --json`
 2. Validate each finding against code and tests. Fix verified blockers, run repository checks, commit, and push ONCE.
-   (For disputed findings, keep thread unresolved and reply with `--reply-ids <IDS> --body-file <file>`, without `@codex`, and increment `disputed_count`.)
-3. Resolve and reply to verified threads using a temp `--body-file` (no `@codex`):
+   (For disputed findings, keep thread unresolved and reply with `--reply-ids <IDS> --body-file <file>`, without `@codex`, `/gemini` commands, or `@coderabbitai`, and increment `disputed_count`.)
+3. Resolve and reply to verified threads using a temp `--body-file` (no `@codex`, `/gemini` commands, or `@coderabbitai`):
    `cd {q_wt} && bun --no-env-file {q_cli} threads {active_pr} --repo {q_repo} --resolve <IDS> --body-file <file> --execute --json`
 4. Do NOT merge. Return JSON via finish."""
 
@@ -610,6 +655,74 @@ async def run_loop(scope):
         finally:
             shutil.rmtree(payload_dir, ignore_errors=True)
 
+    gemini_assist_status = "skipped"
+    gemini_assist_rounds = 0
+    if trigger_gemini_review and final_status == "clean":
+        for g_round in range(1, max_rounds + 1):
+            phase(f"Gemini Code Assist R{g_round}")
+            g_res = await agent(
+                build_gemini_assist_prompt(
+                    active_pr=active_pr,
+                    q_repo=q_repo,
+                    q_wt=q_wt,
+                    q_cfg=q_cfg,
+                    q_cli=q_cli,
+                    head_sha=head_sha,
+                    round_idx=g_round,
+                    max_rounds=max_rounds,
+                ),
+                schema=GEMINI_ASSIST_SCHEMA,
+                role=f"Gemini Assist Inspector R{g_round}",
+                workspace="inherit",
+                model="flash",
+            )
+            gemini_assist_rounds = g_round
+            if (
+                g_res["reviewed_head_sha"].strip() != head_sha
+                or not g_res["review_found"]
+                or g_res["quota_or_error"]
+            ):
+                gemini_assist_status = "needs_owner_decision"
+                final_status = "needs_owner_decision"
+                break
+            if g_res["inline_comment_count"] == 0 and g_res["unresolved_thread_count"] == 0:
+                gemini_assist_status = "clean"
+                break
+            if g_round >= max_rounds:
+                gemini_assist_status = "stop_loss_reached"
+                final_status = "stop_loss_reached"
+                break
+
+            phase(f"Gemini Code Assist Fix R{g_round}")
+            fixer_model = escalated_fixer_model if g_round >= 2 else implementer_model
+            g_fix_prompt = f"""Verify and fix findings raised by `gemini-code-assist[bot]` on PR #{active_pr} ({q_repo}) in {q_wt}.
+1. Read unresolved threads: `cd {q_wt} && bun --no-env-file {q_cli} threads {active_pr} --repo {q_repo} --config {q_cfg} --json` and inspect `gh api repos/{q_repo}/pulls/{active_pr}/comments --paginate`.
+2. Validate each finding against code and tests. Fix verified blockers, run repository checks, commit, and push ONCE.
+   (For disputed findings, keep thread unresolved and reply with `--reply-ids <IDS> --body-file <file>`, without `@codex`, `/gemini` commands, or `@coderabbitai`, and increment `disputed_count`.)
+3. Resolve and reply to verified threads using a temp `--body-file` (no `@codex`, `/gemini` commands, or `@coderabbitai`):
+   `cd {q_wt} && bun --no-env-file {q_cli} threads {active_pr} --repo {q_repo} --resolve <IDS> --body-file <file> --execute --json`
+4. Do NOT trigger `/gemini review` or merge here; return JSON via finish."""
+            g_fix = await agent(
+                g_fix_prompt,
+                schema=FIX_SCHEMA,
+                role=f"Gemini Assist Fixer R{g_round}",
+                workspace="inherit",
+                model=fixer_model,
+            )
+            new_sha = g_fix["new_head_sha"].strip()
+            if (
+                not SHA_RE.match(new_sha)
+                or new_sha == head_sha
+                or new_sha == merge_base_sha
+                or g_fix["disputed_count"] > 0
+                or not isinstance(g_fix["tests_passed"], bool)
+                or not g_fix["tests_passed"]
+            ):
+                gemini_assist_status = "needs_owner_decision"
+                final_status = "needs_owner_decision"
+                break
+            head_sha = new_sha
+
     phase("Check Delivery Readiness")
     delivery = await agent(
         f"""Inspect delivery readiness for PR #{active_pr} ({q_repo}) at head `{head_sha}` in {q_wt}.
@@ -629,6 +742,8 @@ Do NOT merge unless repository rules and user authorization allow it. Return JSO
         "head_sha": head_sha,
         "final_status": final_status,
         "rounds_completed": rounds_completed,
+        "gemini_assist_status": gemini_assist_status,
+        "gemini_assist_rounds": gemini_assist_rounds,
         "delivery": delivery,
     }
 

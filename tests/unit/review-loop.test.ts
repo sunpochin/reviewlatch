@@ -5,6 +5,8 @@ import { join } from 'node:path';
 import { expect, test } from 'bun:test';
 import { main } from '../../src/cli.ts';
 import {
+  assertNoCodeRabbitMention,
+  assertNoGeminiCommand,
   buildHandoffPlan,
   buildInlineThreadApiArgs,
   deriveReviewLoopState,
@@ -15,6 +17,7 @@ import {
   parseAgyReviewReceipt,
   validateReviewPayload,
 } from '../../src/review-loop.ts';
+import { validateReplyBody } from '../../src/threads-write.ts';
 import { collectPrIssueComments, OperationError } from '../../src/github.ts';
 import { postReviewRound } from '../../src/review-post.ts';
 import { HEAD, BASE, policy, snapshot } from '../fixtures.ts';
@@ -219,15 +222,21 @@ test('antigravity plugin defines opt-in cross-vendor BLOCKED_GATE re-review and 
     expect(doc).toContain('--sandbox read-only');
     expect(doc).toContain('--disallowedTools Edit,Write,NotebookEdit,Bash');
     expect(doc).toContain('ReviewRoundPayload.reviewerModel');
+    expect(doc).toContain('gemini-code-assist[bot]');
     expect(doc).not.toContain('@codex review');
   }
   expect(skillText).toContain('Quota / availability fallback chain');
   expect(skillText).toContain('strictly **read-only**');
+  expect(skillText).toContain('trigger_gemini_review');
+  expect(readmeText).toContain('trigger_gemini_review');
 
   expect(workflowText).toContain('ALLOWED_REVIEW_VENDORS');
   expect(workflowText).toContain('ALLOWED_FIXER_VENDORS');
   expect(workflowText).toContain('cross_vendor_review');
   expect(workflowText).toContain('cross_vendor_order');
+  expect(workflowText).toContain('trigger_gemini_review');
+  expect(workflowText).toContain('build_gemini_assist_prompt');
+  expect(workflowText).toContain('GEMINI_ASSIST_SCHEMA');
   expect(workflowText).toContain('--sandbox read-only');
   expect(workflowText).toContain('--disallowedTools Edit,Write,NotebookEdit,Bash');
   expect(workflowText).toContain('ReviewRoundPayload.reviewerModel');
@@ -277,6 +286,9 @@ assert shlex.quote(special_wt) not in claude_line.split("claude -p", 1)[1]
 assert "7. Unless Step 4 failed closed without a reviewer" in prompt_fail_closed
 assert prompt_fail_closed.index("4. Cross-vendor") < prompt_fail_closed.index("7. Unless Step 4")
 assert prompt_fail_closed.index("7. Unless Step 4") < prompt_fail_closed.index("Return REVIEW_SCHEMA JSON via finish.")
+# 確保跨廠商提示明確限定只擋機器人提及與斜線指令，避免誤禁含 gemini 的精確檔案路徑。
+assert "\`@codex\` mentions, \`/gemini\` commands, or \`@coderabbitai\` mentions" in prompt_fail_closed
+assert "src/gemini/client.ts" in prompt_fail_closed
 
 prompt_disabled = build_review_prompt(
     active_pr=7, q_repo="example-org/example-app", q_wt=shlex.quote(special_wt),
@@ -288,6 +300,16 @@ prompt_disabled = build_review_prompt(
 assert "4. Classify findings" in prompt_disabled
 assert "6. Write payload JSON" in prompt_disabled
 assert "Unless Step 4 failed closed" not in prompt_disabled
+assert trigger_gemini_review is False
+
+gemini_prompt = build_gemini_assist_prompt(
+    active_pr=7, q_repo="example-org/example-app", q_wt=shlex.quote(special_wt),
+    q_cfg="reviewlatch.json", q_cli="src/cli.ts", head_sha="a" * 40, round_idx=1, max_rounds=3,
+)
+assert "gemini-code-assist[bot]" in gemini_prompt
+assert "inline_comment_count == 0" in gemini_prompt
+assert "unresolved_thread_count == 0" in gemini_prompt
+assert "GEMINI_ASSIST_SCHEMA" in gemini_prompt
 
 # 驗證 resolve_resume_plan 五種續接狀態：clean、stop_loss、pending_fix_for_head、Round 2 續審、缺 previousCommentUrl fail closed
 assert resolve_resume_plan(
@@ -372,9 +394,11 @@ assert not is_valid_github_https_url("https://github.com:notaport/example/projec
   });
   expect(proc.exitCode).toBe(0);
 
-  // 驗證 cross_vendor_review 拒絕字串 "false"、不合法 fixer_vendor、start_round 越界與過濾後空清單。
+  // 驗證 cross_vendor_review、trigger_gemini_review、authorize_new_cycle 與 start_round 等參數檢查。
   for (const [badArgs, expectedMsg] of [
     [{ pr_number: 7, worktree_path: repoCwd, repo_slug: 'example-org/example-app', cross_vendor_review: 'false' }, 'cross_vendor_review must be a boolean'],
+    [{ pr_number: 7, worktree_path: repoCwd, repo_slug: 'example-org/example-app', trigger_gemini_review: 'true' }, 'trigger_gemini_review must be a boolean'],
+    [{ pr_number: 7, worktree_path: repoCwd, repo_slug: 'example-org/example-app', trigger_gemini_review: 1 }, 'trigger_gemini_review must be a boolean'],
     [{ pr_number: 7, worktree_path: repoCwd, repo_slug: 'example-org/example-app', authorize_new_cycle: 'true' }, 'authorize_new_cycle must be a boolean'],
     [{ pr_number: 7, worktree_path: repoCwd, repo_slug: 'example-org/example-app', fixer_vendor: 'openai' }, 'fixer_vendor must be one of'],
     [{ pr_number: 7, worktree_path: repoCwd, repo_slug: 'example-org/example-app', cross_vendor_review: true, fixer_vendor: 'codex', cross_vendor_order: ['codex'] }, 'no eligible reviewer'],
@@ -394,6 +418,75 @@ ${workflowText.slice(workflowText.indexOf('ALLOWED_MODELS ='), prefixEnd)}
     });
     expect(badProc.exitCode).not.toBe(0);
     expect(badProc.stderr.toString()).toContain(expectedMsg);
+  }
+});
+
+test('assertNoGeminiCommand blocks /gemini slash commands while allowing benign repo and config paths', () => {
+  for (const cmd of [
+    '/gemini review',
+    '/gemini summary',
+    '/gemini help',
+    '/gemini',
+    'Please check\n  /gemini\nthanks',
+    '/<!-- x -->gemini review',
+    '&#47;gemini review',
+    '/\u0261em\u0456n\u0456 review',
+  ]) {
+    expect(() => assertNoGeminiCommand(cmd, 'detail')).toThrow('geminiCommand:detail');
+  }
+  expect(() => validateReviewPayload(basePayload({ baseRef: '/gemini review' }))).toThrow('geminiCommand:baseRef');
+  expect(() => validateReplyBody('Fixed in abcdef1\n/gemini review')).toThrow('geminiCommand:reply');
+
+  for (const benign of [
+    '.gemini/agents/foo.md',
+    'google-gemini/gemini-cli',
+    '/Users/example/.gemini/config',
+    '/gemini/foo.ts',
+    'Fixed in abcdef1: verified with gemini-code-assist checks.',
+  ]) {
+    expect(() => assertNoGeminiCommand(benign, 'detail')).not.toThrow();
+    expect(() => validateReplyBody(benign)).not.toThrow();
+  }
+});
+
+test('assertNoCodeRabbitMention blocks @coderabbitai mentions across review, reply, and handoff paths while allowing benign strings', () => {
+  for (const mention of [
+    '@coderabbitai',
+    '@coderabbitai review',
+    '@coderabbitai[bot]',
+    '@coderabbitai_resolve',
+    '@<!-- x -->coderabbitai',
+    '<!-- @coderabbitai review -->',
+    '&#64;coderabbitai',
+    '&commat;coderabbitai',
+    '@ \tcoderabbitai',
+    '@\u0441\u043eder\u0430bb\u0456\u0442\u0430\u0456',
+    '*@coderabbitai*',
+  ]) {
+    expect(() => assertNoCodeRabbitMention(mention, 'detail')).toThrow('coderabbitMention:detail');
+  }
+  expect(() => validateReviewPayload(basePayload({ baseRef: '@coderabbitai review' }))).toThrow('coderabbitMention:baseRef');
+  expect(() => validateReviewPayload(basePayload({
+    round: 2,
+    previousCommentUrl: 'https://github.com/example/project/pull/42#%40coderabbitai',
+  }))).toThrow('coderabbitMention:previousCommentUrl');
+  expect(() => validateReplyBody('Fixed in abcdef1\n@coderabbitai resolve')).toThrow('coderabbitMention:reply');
+  expect(() => buildHandoffPlan({
+    snapshot: snapshot(),
+    comments: [],
+    worktreePath: '/tmp/@coderabbitai',
+  })).toThrow('coderabbitMention:worktreePath');
+
+  for (const benign of [
+    '.coderabbit.yaml',
+    'coderabbitai[bot]',
+    'https://coderabbit.ai',
+    'coderabbit-docs.md',
+    'owner@example.com',
+    'Fixed in abcdef1: verified CodeRabbit feedback.',
+  ]) {
+    expect(() => assertNoCodeRabbitMention(benign, 'detail')).not.toThrow();
+    expect(() => validateReplyBody(benign)).not.toThrow();
   }
 });
 
@@ -432,6 +525,13 @@ test('parseAgyReviewReceipt validates formatPrSummaryComment round-trip and igno
   expect(parseAgyReviewReceipt(`> ${validLine}`)).toBeNull();
   expect(parseAgyReviewReceipt(`    ${validLine}`)).toBeNull();
   expect(parseAgyReviewReceipt(`Inline docs: \`${validLine}\``)).toBeNull();
+  // 跨行 inline backtick code span（包含範例註解）不得被視為有效收據或觸發 raw marker。
+  expect(hasRawAgyReceiptMarker(`Example:\n\`\n${validLine}\n\``)).toBe(false);
+  expect(parseAgyReviewReceipt(`Example:\n\`\n${validLine}\n\``)).toBeNull();
+  expect(hasRawAgyReceiptMarker(`Example:\n\`\`\n<!-- note -->\n${validLine}\n\`\``)).toBe(false);
+  expect(parseAgyReviewReceipt(`Example:\n\`\`\n<!-- note -->\n${validLine}\n\`\``)).toBeNull();
+  // 前一段落的未閉合單一反引號不得跨空行遮蔽後續段落中的真實收據。
+  expect(parseAgyReviewReceipt(`Unclosed \` backtick\n\n${validLine}`)).toEqual(parsed);
   expect(parseAgyReviewReceipt(`${validLine}\n${validLine}`)).toBeNull();
   expect(parseAgyReviewReceipt('<!-- agy-review-state:v1 {"round":1,"round":2} -->')).toBeNull();
   expect(parseAgyReviewReceipt(`<!-- agy-review-state:v1 ${JSON.stringify({ ...parsed!, round: 4 })} -->`)).toBeNull();
@@ -590,6 +690,31 @@ test('deriveReviewLoopState and buildHandoffPlan enforce trust boundaries, stop-
   ], { currentHeadSha: HEAD, prAuthor: '\u212a-user' });
   expect(kelvinState.completedRounds).toBe(0);
   expect(kelvinState.stopReason).toBeNull();
+
+  // 5) buildHandoffPlan 必須於 worktreePath 與輸出稿件同步執行 assertNoGeminiCommand，並放行良性 .gemini/ 路徑。
+  expect(() => buildHandoffPlan({
+    snapshot: snapshot(),
+    comments: [r1FixComment],
+    autoContinueEnabled: true,
+    worktreePath: '/tmp/wt /gemini review',
+  })).toThrow('geminiCommand:worktreePath');
+
+  const injectedSnap = snapshot();
+  injectedSnap.threads = [{ id: 'PRRT_1', resolved: false, path: 'docs /gemini review' }];
+  expect(() => buildHandoffPlan({
+    snapshot: injectedSnap,
+    comments: [r1FixComment],
+    autoContinueEnabled: true,
+  })).toThrow('geminiCommand:anchorMarkdown');
+
+  const benignPlan = buildHandoffPlan({
+    snapshot: { ...snapshot(), threads: [{ id: 'PRRT_1', resolved: false, path: '.gemini/config.json' }] },
+    comments: [r1FixComment],
+    autoContinueEnabled: true,
+    worktreePath: '/tmp/gemini-work/.gemini',
+  });
+  expect(benignPlan.relayMode).toBe('continue');
+  expect(benignPlan.continuePrompt).toBeTruthy();
 });
 
 test('collectPrIssueComments orders by created_at, marks edited receipts, and fails closed on missing author_association or created_at', () => {

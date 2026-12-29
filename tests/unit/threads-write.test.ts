@@ -30,9 +30,10 @@ function threadGraphqlFixture(threads: Array<{ id: string; isResolved: boolean; 
   };
 }
 
-test('validateReplyBody rejects empty and @codex strings', () => {
+test('validateReplyBody rejects empty, @codex, and @coderabbitai strings', () => {
   expect(() => validateReplyBody('   ')).toThrow();
   expect(() => validateReplyBody('Please @codex look again')).toThrow();
+  expect(() => validateReplyBody('Please @coderabbitai resolve')).toThrow('coderabbitMention:reply');
   expect(validateReplyBody('  Fixed in abc1234  ')).toBe('Fixed in abc1234');
 });
 

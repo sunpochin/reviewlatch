@@ -11,19 +11,25 @@ import {
   isReviewLatchCheckName,
   object,
   parseSnapshot,
+  UNKNOWN_COMMIT_SHA,
   type Review,
   type Snapshot,
 } from './model.ts';
 import { parsePolicy, type Policy } from './policy.ts';
 import {
-  classifyReviewForPolicy,
+  codexReviewedCommit,
   currentReviewers,
+  isCleanBotReviewForKind,
+  isInlineCountReviewKind,
+  latestTrustedReviews,
   reviewTiePriority,
   reviewTimeInstant,
 } from './gate.ts';
 
 export const DEFAULT_HISTORY_LIMIT = 20;
 export const MAX_HISTORY_LIMIT = 50;
+export const REVIEWLATCH_VERSION = '0.3.0';
+export const SARIF_SCHEMA_URI = 'https://json.schemastore.org/sarif-2.1.0.json';
 
 export type HistoryFindingCode =
   | 'unreviewedHead'
@@ -103,38 +109,30 @@ function evaluateReviewCoverage(
     if (reviewers.length >= policy.review.minimum) {
       return { reviewers, gapCode: null };
     }
-    const trusted = new Set(policy.review.logins);
     const reviewerSet = new Set(reviewers);
-    const latest = new Map<string, { review: Review; instant: number; priority: number; isInvalidSummary: boolean; verifiedCommit: string | null }>();
-    for (const r of snapshot.reviews) {
-      if (!ASCII_LOGIN_RE.test(r.login)) continue;
-      const login = r.login.toLowerCase();
-      if (!trusted.has(login) || authorNorm === null || login === authorNorm) continue;
-      const instant = reviewTimeInstant(r.at);
-      if (!Number.isFinite(instant)) continue;
-      const { isInvalidSummary, verifiedCommit } = classifyReviewForPolicy(r, policy.review.kind);
-      if (r.state === 'COMMENTED' && (policy.review.kind === 'approval' || (!isInvalidSummary && !verifiedCommit))) continue;
-      if (!['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED', 'COMMENTED'].includes(r.state)) continue;
-      const priority = reviewTiePriority(r.state, isInvalidSummary);
-      const prev = latest.get(login);
-      if (!prev || instant > prev.instant || (instant === prev.instant && priority >= prev.priority)) {
-        latest.set(login, { review: r, instant, priority, isInvalidSummary, verifiedCommit });
-      }
-    }
+    const latest = latestTrustedReviews(snapshot, policy);
     let hasStalePositive = false;
     for (const [login, entry] of latest.entries()) {
       if (reviewerSet.has(login)) continue;
       const r = entry.review;
       if (policy.review.kind === 'approval') {
         if (r.state === 'APPROVED') { hasStalePositive = true; break; }
-      } else if (policy.review.kind === 'codex') {
-        if (['APPROVED', 'COMMENTED'].includes(r.state) && !entry.isInvalidSummary && Boolean(entry.verifiedCommit && r.commit.startsWith(entry.verifiedCommit))) {
+      } else if (isInlineCountReviewKind(policy.review.kind)) {
+        // 歷史上曾通過的 AI 機器人乾淨審查若因後續推新 commit 或 base retarget 而失效，應歸類為 staleReview 而非 unreviewedHead。
+        if (isCleanBotReviewForKind(policy.review.kind, r)) {
+          hasStalePositive = true;
+          break;
+        }
+      } else if (policy.review.kind === 'structured') {
+        // 結構化收據模式下，過去在舊 commit 通過的有效 APPROVED 或收據審查在後續推新 commit 後應歸類為 staleReview。
+        if (r.state === 'APPROVED' && !entry.isInvalidSummary) { hasStalePositive = true; break; }
+        if (r.state === 'COMMENTED' && !entry.isInvalidSummary && r.commit !== UNKNOWN_COMMIT_SHA && entry.verifiedCommit === r.commit) {
           hasStalePositive = true;
           break;
         }
       } else {
-        if (r.state === 'APPROVED' && !entry.isInvalidSummary) { hasStalePositive = true; break; }
-        if (r.state === 'COMMENTED' && !entry.isInvalidSummary && entry.verifiedCommit === r.commit) {
+        const stated = codexReviewedCommit(r.body);
+        if (['APPROVED', 'COMMENTED'].includes(r.state) && !entry.isInvalidCodex && r.commit !== UNKNOWN_COMMIT_SHA && Boolean(stated && r.commit.startsWith(stated))) {
           hasStalePositive = true;
           break;
         }
@@ -274,5 +272,215 @@ export function auditHistory(snapshotsInput: readonly Snapshot[], policyInput?: 
       unpinnedCheckPrs,
     },
     pullRequests,
+  };
+}
+
+export type SarifLevel = 'error' | 'warning' | 'note';
+
+export type SarifRule = {
+  id: string;
+  name: string;
+  shortDescription: { text: string };
+  helpUri: string;
+  defaultConfiguration: { level: SarifLevel };
+};
+
+export type SarifResult = {
+  ruleId: string;
+  level: SarifLevel;
+  message: { text: string };
+  locations: Array<{
+    physicalLocation: {
+      artifactLocation: { uri: string };
+    };
+    logicalLocations: Array<{
+      name: string;
+      fullyQualifiedName: string;
+      kind: 'pullRequest';
+    }>;
+  }>;
+  properties: Record<string, unknown>;
+};
+
+export type SarifLog = {
+  $schema: string;
+  version: '2.1.0';
+  runs: Array<{
+    tool: {
+      driver: {
+        name: 'reviewlatch';
+        version: string;
+        informationUri: string;
+        rules: SarifRule[];
+      };
+    };
+    invocations: Array<{ executionSuccessful: boolean }>;
+    results: SarifResult[];
+  }>;
+};
+
+type SarifRuleSpec = {
+  id: string;
+  name: string;
+  shortDescription: string;
+  level: SarifLevel;
+};
+
+const SARIF_HELP_URI = 'https://github.com/sunpochin/reviewlatch#readme';
+
+const SARIF_RULE_SPECS: Record<HistoryFindingCode | 'unpinnedChecks', SarifRuleSpec> = {
+  unreviewedHead: {
+    id: 'RL001',
+    name: 'UnreviewedMergedHead',
+    shortDescription: 'Merged head commit lacked qualifying review coverage.',
+    level: 'error',
+  },
+  staleReview: {
+    id: 'RL002',
+    name: 'StaleReviewCoverage',
+    shortDescription: 'Commits were pushed or base changed after the last qualifying review.',
+    level: 'error',
+  },
+  changesRequested: {
+    id: 'RL003',
+    name: 'OutstandingChangesRequested',
+    shortDescription: 'Merged PR still had an active changes-requested review.',
+    level: 'error',
+  },
+  unresolvedThreads: {
+    id: 'RL004',
+    name: 'UnresolvedReviewThreads',
+    shortDescription: 'Merged PR still had unresolved review threads.',
+    level: 'error',
+  },
+  baseNotAllowed: {
+    id: 'RL005',
+    name: 'DisallowedBaseBranch',
+    shortDescription: 'Merged into a branch outside policy baseBranches.',
+    level: 'error',
+  },
+  checkMissing: {
+    id: 'RL006',
+    name: 'MissingRequiredCheck',
+    shortDescription: 'Required CI check or pinned app evidence was missing at merge.',
+    level: 'error',
+  },
+  checkFailed: {
+    id: 'RL007',
+    name: 'NonSuccessCheckState',
+    shortDescription: 'Required or baseline CI check did not finish in SUCCESS state.',
+    level: 'error',
+  },
+  unpinnedChecks: {
+    id: 'RL008',
+    name: 'UnpinnedCheckProvenance',
+    shortDescription: 'PR relied on classic commit statuses or checks without a pinned GitHub App ID.',
+    level: 'note',
+  },
+};
+
+function sanitizeSarifText(value: string): string {
+  // 剝除終端機控制碼、雙向控制與零寬隱形字元，確保匯出的 SARIF 訊息無法注入偽造排版或控制序列。
+  return value
+    .replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function escapeSarifBraces(value: string): string {
+  // 依 SARIF 2.1.0 §3.11.5 成對跳脫字面大括號，避免無 arguments 的 message.text 被誤判為佔位符；properties 仍保留未跳脫的已消毒原值。
+  return value.replace(/[{}]/g, (ch) => ch + ch);
+}
+
+export function auditHistoryToSarif(report: HistoryAuditReport): SarifLog {
+  const safeRepo = report.repository ? sanitizeSarifText(report.repository) : '';
+  const rules: SarifRule[] = Object.values(SARIF_RULE_SPECS).map((spec) => ({
+    id: spec.id,
+    name: spec.name,
+    shortDescription: { text: spec.shortDescription },
+    helpUri: SARIF_HELP_URI,
+    defaultConfiguration: { level: spec.level },
+  }));
+
+  const results: SarifResult[] = [];
+  for (const pr of report.pullRequests) {
+    const safeHead = sanitizeSarifText(pr.head).slice(0, 10);
+    const safeBase = sanitizeSarifText(pr.baseBranch);
+    // 一律輸出相對 PR 參照路徑，絕不暴露本機檔案系統路徑或機密資訊。
+    const prUri = safeRepo ? `${safeRepo}/pull/${pr.number}` : `pull/${pr.number}`;
+    const logicalName = `PR #${pr.number}`;
+    const logicalFqn = safeRepo ? `${safeRepo}#${pr.number}` : `#${pr.number}`;
+    const location = {
+      physicalLocation: {
+        artifactLocation: { uri: prUri },
+      },
+      logicalLocations: [
+        {
+          name: logicalName,
+          fullyQualifiedName: logicalFqn,
+          kind: 'pullRequest' as const,
+        },
+      ],
+    };
+
+    for (const finding of pr.findings) {
+      const spec = SARIF_RULE_SPECS[finding.code];
+      const safeDetail = finding.detail ? sanitizeSarifText(finding.detail) : undefined;
+      const detailSuffix = safeDetail ? ` (${safeDetail})` : '';
+      results.push({
+        ruleId: spec.id,
+        level: spec.level,
+        message: {
+          text: escapeSarifBraces(`${logicalName} (${safeHead} -> ${safeBase}): ${spec.shortDescription}${detailSuffix}`),
+        },
+        locations: [location],
+        properties: {
+          mode: report.mode,
+          prNumber: pr.number,
+          head: sanitizeSarifText(pr.head),
+          baseBranch: safeBase,
+          findingCode: finding.code,
+          ...(safeDetail ? { detail: safeDetail } : {}),
+        },
+      });
+    }
+
+    if (pr.unpinnedChecks) {
+      const spec = SARIF_RULE_SPECS.unpinnedChecks;
+      results.push({
+        ruleId: spec.id,
+        level: spec.level,
+        message: {
+          text: escapeSarifBraces(`${logicalName} (${safeHead} -> ${safeBase}): ${spec.shortDescription}`),
+        },
+        locations: [location],
+        properties: {
+          mode: report.mode,
+          prNumber: pr.number,
+          head: sanitizeSarifText(pr.head),
+          baseBranch: safeBase,
+          unpinnedChecks: true,
+        },
+      });
+    }
+  }
+
+  return {
+    $schema: SARIF_SCHEMA_URI,
+    version: '2.1.0',
+    runs: [
+      {
+        tool: {
+          driver: {
+            name: 'reviewlatch',
+            version: REVIEWLATCH_VERSION,
+            informationUri: SARIF_HELP_URI,
+            rules,
+          },
+        },
+        invocations: [{ executionSuccessful: true }],
+        results,
+      },
+    ],
   };
 }

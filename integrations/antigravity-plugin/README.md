@@ -16,7 +16,8 @@ cp -R integrations/antigravity-plugin/* ~/.gemini/config/plugins/agy-pr-review-l
 
 - 本外掛**不綁任何專案名稱、預設分支或醫療／媒體詞彙**，所有專案規則均由工作區的 `AGENTS.md` 與 `reviewlatch.json` 決定。
 - 預設透過專案根目錄的 `bun run pr:status` / `pr:threads` / `pr:merge` / `agy:review-post`（或直接指向 `vendor/reviewlatch/src/cli.ts`）執行所有 GitHub 讀取與顯式寫入。
-- 嚴格遵循 `reviewlatch` 安全不變量：所有寫入預設 dry-run，合併必須帶 `--execute --expect-head <40-char SHA>`，絕不在獨立審查內文夾帶 `@codex`；Route A 與 Route B 執行 `threads` 回覆時皆優先使用 `--body-file` 寫檔後傳路徑，避免將自然語言塞進終端機指令而誤觸宿主靜態安全掃描器。
+- 嚴格遵循 `reviewlatch` 安全不變量：所有寫入預設 dry-run，合併必須帶 `--execute --expect-head <40-char SHA>`，絕不在獨立審查內文或回覆夾帶 `@codex` 提及或 `/gemini` bot 斜線指令；Route A 與 Route B 執行 `threads` 回覆時皆優先使用 `--body-file` 寫檔後傳路徑，避免將自然語言塞進終端機指令而誤觸宿主靜態安全掃描器。
+- **支援 `gemini-code-assist[bot]`（`review.kind: "gemini"` 與選配外部 Bot 迴圈）**：核心政策支援 `review.kind: "gemini"`（嚴格 fail-closed：必須在當前 `HEAD` 上具有 `## Code Review` 且帶 **0 則行內意見**、無未解討論串與無配額／失敗訊息才放行）；外掛層於獲得明確授權（`trigger_gemini_review: True`）時，亦會追蹤 `gemini-code-assist[bot]` 行內意見（`security-critical` / `critical` / `high` 等阻擋項目）、驗證修復、透過 `--body-file` 回覆與結案後再次請求審查，直到當前 `HEAD` 達到 0 則新行內意見或達 3 輪停損上限。
 
 ## 長對話自動接力續跑（可選搭配 `Compaction Guard`）
 

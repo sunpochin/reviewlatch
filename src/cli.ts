@@ -2,8 +2,9 @@
 /*
 檔案用途：可獨立安裝的命令列入口；所在層：CLI；主要關聯：policy、github、delivery、history、review-loop、review-post、threads-write、i18n。
 */
-import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { evaluate } from './gate.ts';
 import {
   collectMergedHistory,
@@ -16,11 +17,11 @@ import {
   runGh,
   type Runner,
 } from './github.ts';
-import { auditHistory, MAX_HISTORY_LIMIT, parseHistoryBundle } from './history.ts';
+import { auditHistory, auditHistoryToSarif, MAX_HISTORY_LIMIT, parseHistoryBundle } from './history.ts';
 import { mergePullRequest } from './delivery.ts';
 import { InputError, integer, parseSnapshot, parseStrictJson, repository, sha } from './model.ts';
 import { parsePolicy } from './policy.ts';
-import { detectLocale, hasMessageKey, text, type Locale } from './i18n.ts';
+import { detectLocale, hasMessageKey, isSupportedLocale, text, type Locale } from './i18n.ts';
 import { buildHandoffPlan, parseReviewIssueComments, validateReviewPayload } from './review-loop.ts';
 import { postReviewRound } from './review-post.ts';
 import { mutateReviewThreads } from './threads-write.ts';
@@ -28,7 +29,7 @@ import { mutateReviewThreads } from './threads-write.ts';
 const MAX_JSON_FILE_BYTES = 1_048_576;
 const MAX_BODY_FILE_BYTES = 65_536;
 const VALUE_FLAGS = new Set([
-  '--config', '--repo', '--snapshot', '--snapshots', '--limit', '--locale', '--expect-head',
+  '--config', '--repo', '--snapshot', '--snapshots', '--limit', '--locale', '--expect-head', '--format',
   '--input', '--resolve', '--reply-ids', '--reply', '--body-file',
   '--comments', '--disputed', '--anchor-out', '--prompt-out',
 ]);
@@ -52,6 +53,7 @@ type Args = {
   reply?: string;
   bodyFile?: string;
   json: boolean;
+  format?: 'sarif';
   locale: Locale;
   execute: boolean;
   publish: boolean;
@@ -83,7 +85,7 @@ function scanOutputPrefs(argv: string[]): { json: boolean; locale: Locale } {
     if (VALUE_FLAGS.has(token)) {
       if (token === '--locale') {
         const next = argv[i + 1];
-        if (next === 'en' || next === 'zh' || next === 'id') locale = next;
+        if (next && isSupportedLocale(next)) locale = next;
       }
       i++;
       continue;
@@ -101,7 +103,7 @@ export function parseArgs(argv: string[]): Args | null {
       const k = argv[i]!;
       if (k === '--locale') {
         const v = argv[++i];
-        if (!v || !['en', 'zh', 'id'].includes(v)) throw new InputError('locale');
+        if (!v || !isSupportedLocale(v)) throw new InputError('locale');
       } else {
         throw new InputError('argument');
       }
@@ -161,13 +163,18 @@ export function parseArgs(argv: string[]): Args | null {
       if (key === '--reply') result.reply = value;
       if (key === '--body-file') result.bodyFile = value;
       if (key === '--expect-head') result.expectedHead = sha(value, 'expect-head');
+      if (key === '--format') {
+        if (value !== 'sarif') throw new InputError('format');
+        result.format = value;
+      }
       if (key === '--locale') {
-        if (!['en', 'zh', 'id'].includes(value)) throw new InputError('locale');
-        result.locale = value as Locale;
+        if (!isSupportedLocale(value)) throw new InputError('locale');
+        result.locale = value;
       }
     } else throw new InputError('argument');
   }
 
+  if (result.format && (result.json || result.command !== 'audit-history')) throw new InputError('format');
   const hasThreadMutation = result.resolveIds.length > 0 || result.replyIds.length > 0 || result.reply !== undefined || result.bodyFile !== undefined;
   if (result.reply !== undefined && result.bodyFile !== undefined) throw new InputError('reply');
   if (result.command !== 'threads' && hasThreadMutation) throw new InputError('threadsMutation');
@@ -339,6 +346,8 @@ export function main(argv: string[], run: Runner = runGh, write: (line: string) 
       const report = auditHistory(snapshots, policy);
       if (args.json) {
         write(JSON.stringify({ schemaVersion: 1, ...report }));
+      } else if (args.format === 'sarif') {
+        write(JSON.stringify(auditHistoryToSarif(report)));
       } else {
         const modeLabel = text(report.mode === 'policy' ? 'historyModePolicy' : 'historyModeBaseline', locale);
         const repoPrefix = safeTerminal(report.repository ?? args.repo);
@@ -488,4 +497,17 @@ export function main(argv: string[], run: Runner = runGh, write: (line: string) 
     return 2;
   }
 }
-if (import.meta.main) process.exitCode = main(process.argv.slice(2));
+function isDirectEntrypoint(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    const currentFile = realpathSync(fileURLToPath(import.meta.url));
+    // 不寫 import.meta.main（bun build --target=node --format=esm 會轉成 __require.main 引發 ReferenceError），
+    // 且排除 .mjs 打包檔，避免 src/bin.ts 打包進 dist/cli.mjs 時 cli.ts 頂層守衛與 bin.ts 各執行一次 main()。
+    if (currentFile.endsWith('.mjs')) return false;
+    return realpathSync(entry) === currentFile;
+  } catch {
+    return false;
+  }
+}
+if (isDirectEntrypoint()) process.exitCode = main(process.argv.slice(2));

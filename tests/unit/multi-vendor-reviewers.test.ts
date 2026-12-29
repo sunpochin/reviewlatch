@@ -284,7 +284,7 @@ describe('receipt schema and strict JSON defenses', () => {
     expect(completedReviewLatchSummary(receiptBody({}, { rawJson }))).toBeNull();
   });
 
-  test('22. rejects unknown extra keys such as typos', () => {
+  test('22. rejects unknown extra keys like typos', () => {
     expect(completedReviewLatchSummary(receiptBody({ unresolvd_findings: 0 }))).toBeNull();
   });
 
@@ -715,7 +715,7 @@ describe('Round 1 hardening: list fences, raw HTML blocks, escaped backticks, co
 });
 
 describe('Round 2 hardening: CommonMark list-item fence dedent/tabs, multi-line HTML containers, abrupt comments, .0 decimals, and multi-line vendor banners', () => {
-  test('55. closes list-item fences on dedent, treats 5+ space indent after list marker as indented code, and supports tab-indented closing fences', () => {
+  test('55. closes list-item fences on dedent, treats 5+ space indent after list marker like indented code, and supports tab-indented closing fences', () => {
     const short = HEAD.slice(0, 7);
     expect(reviewedCommit(`- \`\`\`\n  foo\n\n**Reviewed commit:** \`${short}\``)).toBe(short);
 
@@ -810,5 +810,154 @@ describe('Round 2 hardening: CommonMark list-item fence dedent/tabs, multi-line 
 
     const negZeroJson = `{"schemaVersion":1,"provider":"claude-code","status":"completed","commit_sha":"${HEAD}","unresolved_findings":-0}`;
     expect(completedReviewLatchSummary(receiptBody({}, { rawJson: negZeroJson }))).toBeNull();
+  });
+});
+
+describe('Round 3 hardening: HTML5 attribute-state container tracking, unified Type 1 close scanning, complete visible commit outside containers, and inline-HTML failure normalization', () => {
+  test('61. skips double-quoted, single-quoted, unquoted, and multi-line non-container attributes containing </details> or </code>', () => {
+    const short = HEAD.slice(0, 7);
+    const commitLine = `**Reviewed commit:** \`${short}\``;
+    const rawReceipt = receiptBody({}, { commitLine: '' });
+    const p = structuredPolicy(['reviewer-bot[bot]'], 1);
+
+    const hiddenBodies = [
+      // 雙引號屬性中的 </details> 不可提早關閉 <details>
+      `<details>\n<span title="</details>"></span>\n\n${rawReceipt}\n${commitLine}\n</details>`,
+      // 單引號屬性中的 </details> 不可提早關閉 <details>
+      `<details>\n<span title='</details>'></span>\n\n${rawReceipt}\n${commitLine}\n</details>`,
+      // 無引號屬性中的 </details> 不可提早關閉 <details>
+      `<details>\n<span data-x=</details>></span>\n\n${rawReceipt}\n${commitLine}\n</details>`,
+      // 跨行非容器標籤屬性中的 </details> 不可提早關閉 <details>
+      `<details>\n<span\n  title="</details>"></span>\n\n${rawReceipt}\n${commitLine}\n</details>`,
+      // 跨行引號屬性內含 </details> 不可提早關閉 <details>
+      `<details>\n<span title="example\n</details>\n"></span>\n\n${rawReceipt}\n${commitLine}\n</details>`,
+      // 非容器標籤屬性中的 </code> 不可提早關閉 <code>
+      `<code>\n<span title="</code>"></span>\n${rawReceipt}\n${commitLine}\n</code>`,
+      `<code>\n<span title='</code>'></span>\n${rawReceipt}\n${commitLine}\n</code>`,
+      `<code>\n<span data-x=</code>></span>\n${rawReceipt}\n${commitLine}\n</code>`,
+      `<code>\n<span\n  title="</code>"></span>\n${rawReceipt}\n${commitLine}\n</code>`,
+      // 無引號屬性內含孤立引號（HTML5 §13.2.5.38）不可吞掉緊隨其後的 <code> 開啟標籤
+      `<span data-x=a"b><code><span title="x"></span>\n${rawReceipt}\n${commitLine}\n</code>`,
+      // 僅把 Reviewed commit 藏在含假閉合屬性的 <details> 或 <code> 內亦須拒收
+      `${rawReceipt}\n<details>\n<span title="</details>"></span>\n\n${commitLine}\n</details>`,
+      `${rawReceipt}\n<code>\n<span title="</code>"></span>\n${commitLine}\n</code>`,
+    ];
+
+    for (const body of hiddenBodies) {
+      expect(completedReviewLatchSummary(body)).toBeNull();
+      const s = snapshot();
+      s.reviews = [{ login: 'reviewer-bot[bot]', state: 'COMMENTED', commit: HEAD, body, at: '2026-01-02T01:00:00.000Z' }];
+      const decision = evaluate(s, p, { purpose: 'review' });
+      expect(decision.ready).toBe(false);
+      expect(decision.reviewers).toEqual([]);
+    }
+  });
+
+  test('62. handles quoted <!-- and --> attributes on </pre> closing line without dropping trailing <code> or <details>', () => {
+    const short = HEAD.slice(0, 7);
+    const commitLine = `**Reviewed commit:** \`${short}\``;
+    const rawReceipt = receiptBody({}, { commitLine: '' });
+    const p = structuredPolicy(['reviewer-bot[bot]'], 1);
+
+    const payloads = [
+      `<pre>\n<span title="<!--"></span></pre><span title="-->"></span> <code>\n${rawReceipt}\n${commitLine}\n</code>`,
+      `<pre>\n<span title="<!--"></span></pre><span title="-->"></span> <details>\n\n${rawReceipt}\n${commitLine}\n</details>`,
+      // 跨行非容器標籤的 title="<!--" 在 <pre> 內亦不可遮蔽 </pre> 與尾端 <code>
+      `<pre>\n<span\n  title="<!--"></span></pre><span title="-->"></span> <code>\n${rawReceipt}\n${commitLine}\n</code>`,
+      // <pre> 同行屬性中的 </pre> 不可提早結束 <pre>
+      `<pre><span title="</pre>"></span>\n${rawReceipt}\n${commitLine}\n</pre>`,
+    ];
+
+    for (const body of payloads) {
+      expect(completedReviewLatchSummary(body)).toBeNull();
+      const s = snapshot();
+      s.reviews = [{ login: 'reviewer-bot[bot]', state: 'COMMENTED', commit: HEAD, body, at: '2026-01-02T01:00:00.000Z' }];
+      const decision = evaluate(s, p, { purpose: 'review' });
+      expect(decision.ready).toBe(false);
+      expect(decision.reviewers).toEqual([]);
+    }
+  });
+
+  test('63. requires complete matching Reviewed commit label-and-SHA outside HTML containers (rejects bare outside label and same-line containers)', () => {
+    const short = HEAD.slice(0, 7);
+    const rawReceipt = receiptBody({}, { commitLine: '' });
+    const p = structuredPolicy(['reviewer-bot[bot]'], 1);
+
+    const bypassedPayloads = [
+      // 完整宣告藏於 <details> 內、外部僅補空標籤 **Reviewed commit:** 必須拒收
+      `${rawReceipt}\n<details>\n\n**Reviewed commit:** \`${short}\`\n\n</details>\n\n**Reviewed commit:**`,
+      // 完整宣告藏於 <code> 內、外部僅補空標籤必須拒收
+      `${rawReceipt}\n<code>\n**Reviewed commit:** \`${short}\`\n</code>\n\n**Reviewed commit:**`,
+      // 同行 <code>...</code> 或 <details>...</details> 包裹完整宣告亦必須拒收
+      `${rawReceipt}\n<code>**Reviewed commit:** \`${short}\`</code>`,
+      `${rawReceipt}\n<details><summary>meta</summary>**Reviewed commit:** \`${short}\`</details>`,
+      // <pre> 內含註解化 </pre> 亦不可放行其後的宣告
+      `${rawReceipt}\n<pre>\n<!-- </pre> -->\n**Reviewed commit:** \`${short}\`\n</pre>`,
+      // 僅將 SHA 藏於 <details> 內必須拒收
+      `${rawReceipt}\n**Reviewed commit:**\n<details>\n\`${short}\`\n</details>`,
+    ];
+
+    for (const body of bypassedPayloads) {
+      expect(completedReviewLatchSummary(body)).toBeNull();
+      const s = snapshot();
+      s.reviews = [{ login: 'reviewer-bot[bot]', state: 'COMMENTED', commit: HEAD, body, at: '2026-01-02T01:00:00.000Z' }];
+      const decision = evaluate(s, p, { purpose: 'review' });
+      expect(decision.ready).toBe(false);
+      expect(decision.reviewers).toEqual([]);
+    }
+
+    // 容器外部含完整宣告、容器前僅有良性行內 <code> 範例仍應正常放行
+    const benign = receiptBody({}, { header: 'Note: uses <code>foo</code> helper.' });
+    expect(completedReviewLatchSummary(benign)?.commit_sha).toBe(HEAD);
+  });
+
+  test('64. normalizes inline HTML tags in failure and unresolved banners while preserving comment/code exclusion and benign zero HTML', () => {
+    const p = structuredPolicy(['claude-bot[bot]'], 1);
+    const t1 = '2026-01-02T00:30:00.000Z';
+    const t2 = '2026-01-02T01:00:00.000Z';
+
+    for (const vendorFail of [
+      '<!-- claude-code-review -->\nReview <strong>failed</strong>.',
+      '<!-- claude-code-review -->\nReview <b>in<br>progress</b>.',
+      '<!-- gemini-code-assist-summary -->\n<b>Rate</b> <em>limit</em> exceeded.',
+      '<!-- coderabbit-summary -->\nUnresolved <strong>findings</strong>: 2',
+      '<!-- claude-code-review -->\nReview <!-- note --> failed.',
+    ]) {
+      expect(isStructuredSummary(vendorFail)).toBe(true);
+      const s = snapshot();
+      s.reviews = [
+        { login: 'claude-bot[bot]', state: 'APPROVED', commit: HEAD, body: 'Earlier approval', at: t1 },
+        { login: 'claude-bot[bot]', state: 'COMMENTED', commit: HEAD, body: vendorFail, at: t2 },
+      ];
+      const decision = evaluate(s, p, { purpose: 'review' });
+      expect(decision.ready).toBe(false);
+      expect(decision.reviewers).toEqual([]);
+    }
+
+    for (const badFooter of [
+      'Unresolved <strong>findings</strong>: 2',
+      'Unresolved findings: <b>1</b>',
+      'Review <strong>failed</strong>.',
+      'Review f<em>ail</em>ed.',
+      'Review<br>failed.',
+      '<p>Rate</p><p>limit exceeded.</p>',
+      '<strong>2</strong> unresolved findings.',
+      'Unresolved <span title="a>b">findings</span>: 3',
+    ]) {
+      expect(completedReviewLatchSummary(receiptBody({}, { footer: badFooter }))).toBeNull();
+      expect(completedStructuredSummary(`${codexSummary(HEAD)}\n${badFooter}`)).toBeNull();
+    }
+
+    // 保留註解與程式碼區塊排除，且容許含行內 HTML 排版的明確零未解聲明
+    for (const benignFooter of [
+      'Unresolved <strong>findings</strong>: 0',
+      'Unresolved findings: <span>0</span>',
+      '<strong>No</strong> unresolved findings.',
+      '<!-- Review <strong>failed</strong>. -->',
+      '```html\nReview <strong>failed</strong>.\n```',
+      'Fixed `Review <strong>failed</strong>` parser bug.',
+    ]) {
+      expect(completedReviewLatchSummary(receiptBody({}, { footer: benignFooter }))?.commit_sha).toBe(HEAD);
+    }
   });
 });

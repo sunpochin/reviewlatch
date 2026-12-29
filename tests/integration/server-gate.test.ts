@@ -9,6 +9,7 @@ import { InputError, isPlainObject, object, parseStrictJson } from '../../src/mo
 import { isGlobalPublicUnicastIp, StrictHttpClient } from '../../src/adapters/http.ts';
 import { createWebhookHttpServer, ServerGateApp } from '../../src/server/app.ts';
 import { DEFAULT_CHECK_NAME, GitHubAppClient, signGitHubAppJwt } from '../../src/server/check-run.ts';
+import { startServerFromEnv } from '../../src/server/cli.ts';
 import { upsertDirtyTarget } from '../../src/adapters/webhook-gate.ts';
 import { FileOutboxStore, InMemoryOutboxStore, verifyWebhookSignature, type OutboxStore } from '../../src/server/webhook.ts';
 
@@ -1211,5 +1212,716 @@ describe('Server-Gate Webhook, Outbox, Two-Phase Fencing, GraphQL Threads & Poli
       },
     });
     expect(reDirtied.state.snapshotFailures).toBe(2);
+  });
+
+  test('fails closed in ServerGateApp on Gemini COMMENTED reviews with Critical/Not ready for merge, mismatched Reviewed commit, or timeout', async () => {
+    const geminiPolicy = {
+      schemaVersion: 1,
+      baseBranches: ['main'],
+      releaseBranches: [],
+      requiredChecks: [{ name: 'ci/test', appId: 15368 }],
+      review: { kind: 'gemini', logins: ['gemini-code-assist[bot]'], minimum: 1 },
+      mergeMethod: 'squash',
+    };
+    let currentReviewBody = '## Code Review\n\nLooks clean.\n\n### Summary of Findings\nNone.';
+
+    const client = new GitHubAppClient({
+      appId: OWN_APP_ID,
+      privateKeyPem: TEST_PEM,
+      transport: async ({ method, path }) => {
+        if (method === 'POST' && path === '/app/installations/9001/access_tokens') {
+          return { status: 201, headers: {}, body: JSON.stringify({ token: 'ghs_tok' }) };
+        }
+        if (method === 'POST' && path.endsWith('/check-runs')) {
+          return { status: 201, headers: {}, body: JSON.stringify({ id: 1201 }) };
+        }
+        if (method === 'PATCH' && path.includes('/check-runs/')) {
+          return { status: 200, headers: {}, body: JSON.stringify({ id: 1201 }) };
+        }
+        if (method === 'POST' && path === '/graphql') {
+          return { status: 200, headers: {}, body: makeGraphqlThreadsResponse([], false, null, 7) };
+        }
+        if (method === 'GET' && path === '/repos/acme-corp/checkout-svc') {
+          return { status: 200, headers: {}, body: JSON.stringify({ default_branch: 'main' }) };
+        }
+        if (method === 'GET' && path.includes('/contents/reviewlatch.json')) {
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify({
+              encoding: 'base64',
+              content: Buffer.from(JSON.stringify(geminiPolicy), 'utf8').toString('base64'),
+            }),
+          };
+        }
+        if (method === 'GET' && path.includes(`/commits/${HEAD_SHA}/pulls`)) {
+          return { status: 200, headers: {}, body: JSON.stringify([{ number: 7, state: 'open', head: { sha: HEAD_SHA } }]) };
+        }
+        if (method === 'GET' && path.endsWith('/pulls/7')) {
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify({
+              number: 7,
+              state: 'open',
+              merged: false,
+              draft: false,
+              user: { login: 'bob-author' },
+              head: { sha: HEAD_SHA, ref: 'feat/gem', repo: { full_name: 'acme-corp/checkout-svc' } },
+              base: { sha: BASE_SHA, ref: 'main', repo: { full_name: 'acme-corp/checkout-svc' } },
+              mergeable: true,
+              mergeable_state: 'clean',
+            }),
+          };
+        }
+        if (method === 'GET' && path.includes('/pulls/7/reviews')) {
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify([
+              {
+                id: 301,
+                user: { login: 'gemini-code-assist[bot]' },
+                state: 'COMMENTED',
+                commit_id: HEAD_SHA,
+                submitted_at: '2026-12-28T10:00:00Z',
+                body: currentReviewBody,
+              },
+            ]),
+          };
+        }
+        if (method === 'GET' && path.includes('/check-runs')) {
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify({
+              total_count: 1,
+              check_runs: [{ name: 'ci/test', status: 'completed', conclusion: 'success', app: { id: 15368 } }],
+            }),
+          };
+        }
+        if (method === 'GET' && path.includes('/status')) {
+          return { status: 200, headers: {}, body: JSON.stringify({ total_count: 0, statuses: [] }) };
+        }
+        if (method === 'GET' && (path.includes('/comments') || path.includes('/events') || path.includes('/pulls?state=open'))) {
+          return { status: 200, headers: {}, body: '[]' };
+        }
+        return { status: 404, headers: {}, body: '{}' };
+      },
+    });
+
+    const store = new InMemoryOutboxStore();
+    const app = new ServerGateApp({ store, client, webhookSecret: SECRET });
+
+    await store.enqueueDirty(
+      { installationId: 9001, repository: 'acme-corp/checkout-svc', headSha: HEAD_SHA, prNumber: 7, event: 'pull_request_review' },
+      '91111111-1111-4111-8111-111111111111',
+    );
+    expect((await app.processNextOutboxItem()).conclusion).toBe('success');
+
+    const blockedBodies = [
+      '## Code Review\n\n🔴 Critical: Unvalidated redirect.\nNot ready for merge.',
+      `## Code Review\n\n**Reviewed commit:** \`${BASE_SHA}\`\n\n### Summary of Findings\nNone.`,
+      '## Code Review\n\nCode review timed out while evaluating this pull request.',
+    ];
+    for (let idx = 0; idx < blockedBodies.length; idx++) {
+      currentReviewBody = blockedBodies[idx]!;
+      await store.enqueueDirty(
+        { installationId: 9001, repository: 'acme-corp/checkout-svc', headSha: HEAD_SHA, prNumber: 7, event: 'pull_request_review' },
+        `91111111-1111-4111-8111-22222222222${idx}`,
+      );
+      expect((await app.processNextOutboxItem()).conclusion).toBe('failure');
+    }
+  });
+
+  test('mints fresh Check Run ID on expired-lease reclaim, extends lease 30s on fence pass, and enqueues late_write_repair if stalled PATCH finishes after deletion', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'rl-fence-window-'));
+    try {
+      for (const store of [new InMemoryOutboxStore(), new FileOutboxStore(join(dir, 'outbox.json'))]) {
+        await store.enqueueDirty(
+          { installationId: 9001, repository: 'acme-corp/checkout-svc', headSha: HEAD_SHA, prNumber: 7, event: 'pull_request' },
+          '92222222-1111-4111-8111-111111111111',
+          1_000,
+        );
+        const c1 = await store.claimNext(1_000, 5_000);
+        expect(c1).not.toBeNull();
+        expect(await store.recordInProgress(c1!.key, c1!.leaseToken!, 1001, c1!.dirtySeq, 1_500)).toBe(true);
+
+        // 通過 verifyFenceBeforeComplete 時（距離原 6_000ms 到期僅剩 1ms）必須原子展延至少 30 秒（至 35_999ms）
+        expect(
+          await store.verifyFenceBeforeComplete(c1!.key, c1!.leaseToken!, c1!.dirtySeq, 1001, 5_999),
+        ).toBe('ok');
+        expect(await store.claimNext(10_000, 5_000)).toBeNull();
+
+        // 超過 30 秒完成視窗（t = 36_500）後由新 Worker 接手：必須強制重設 needsInvalidation = true 與 checkRunId = null
+        const c2 = await store.claimNext(36_500, 5_000);
+        expect(c2).not.toBeNull();
+        expect(c2!.needsInvalidation).toBe(true);
+        expect(c2!.checkRunId).toBeNull();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    // 端到端模擬：Worker A 通過圍欄後 PATCH #2001 (success) 網路卡頓 > 30 秒；期間阻擋審查抵達，Worker B 建立 #2002 並 PATCH failure 後刪除 Outbox；
+    // 當 Worker A 遲到的 PATCH #2001 終於返回時，ackComplete 為 false 且 getDirtySeq 為 null，必須自動補入 late_write_repair 以建立 #2003 (failure) 覆蓋。
+    let nowClock = 1_000;
+    let nextCheckId = 2000;
+    let prApproved = true;
+    let workerBExecutedDuringStall = false;
+    const createdCheckIds: number[] = [];
+    const patchedConclusions: Array<{ id: number; conclusion: unknown }> = [];
+    const store = new InMemoryOutboxStore();
+
+    const policy = {
+      schemaVersion: 1,
+      baseBranches: ['main'],
+      releaseBranches: [],
+      requiredChecks: [{ name: 'ci/test', appId: 15368 }],
+      review: { kind: 'approval', logins: ['alice-reviewer'], minimum: 1 },
+      mergeMethod: 'squash',
+    };
+
+    let appRef: ServerGateApp | null = null;
+    const client = new GitHubAppClient({
+      appId: OWN_APP_ID,
+      privateKeyPem: TEST_PEM,
+      transport: async ({ method, path, body }) => {
+        if (method === 'POST' && path === '/app/installations/9001/access_tokens') {
+          return { status: 201, headers: {}, body: JSON.stringify({ token: 'ghs_tok' }) };
+        }
+        if (method === 'POST' && path.endsWith('/check-runs')) {
+          nextCheckId += 1;
+          createdCheckIds.push(nextCheckId);
+          return { status: 201, headers: {}, body: JSON.stringify({ id: nextCheckId }) };
+        }
+        if (method === 'PATCH' && path.includes('/check-runs/')) {
+          const id = Number(path.split('/').pop());
+          const parsed = object(parseStrictJson(body ?? '{}'));
+          if (id === 2001 && !workerBExecutedDuringStall && appRef !== null) {
+            workerBExecutedDuringStall = true;
+            // 模擬 PATCH #2001 在網路中滯留超過 30 秒圍欄視窗，期間新阻擋審查抵達並由 Worker B 完成且清空 Outbox
+            nowClock += 95_000;
+            prApproved = false;
+            await store.enqueueDirty(
+              { installationId: 9001, repository: 'acme-corp/checkout-svc', headSha: HEAD_SHA, prNumber: 7, event: 'pull_request_review' },
+              '92222222-1111-4111-8111-333333333333',
+              nowClock,
+            );
+            const workerBRes = await appRef.processNextOutboxItem();
+            expect(workerBRes.conclusion).toBe('failure');
+            expect(workerBRes.checkRunId).toBe(2002);
+            expect(store.snapshotCount()).toBe(0);
+          }
+          patchedConclusions.push({ id, conclusion: parsed.conclusion });
+          return { status: 200, headers: {}, body: JSON.stringify({ id }) };
+        }
+        if (method === 'POST' && path === '/graphql') {
+          return { status: 200, headers: {}, body: makeGraphqlThreadsResponse([], false, null, 7) };
+        }
+        if (method === 'GET' && path === '/repos/acme-corp/checkout-svc') {
+          return { status: 200, headers: {}, body: JSON.stringify({ default_branch: 'main' }) };
+        }
+        if (method === 'GET' && path.includes('/contents/reviewlatch.json')) {
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify({
+              encoding: 'base64',
+              content: Buffer.from(JSON.stringify(policy), 'utf8').toString('base64'),
+            }),
+          };
+        }
+        if (method === 'GET' && path.includes(`/commits/${HEAD_SHA}/pulls`)) {
+          return { status: 200, headers: {}, body: JSON.stringify([{ number: 7, state: 'open', head: { sha: HEAD_SHA } }]) };
+        }
+        if (method === 'GET' && path.endsWith('/pulls/7')) {
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify({
+              number: 7,
+              state: 'open',
+              merged: false,
+              draft: false,
+              user: { login: 'bob-author' },
+              head: { sha: HEAD_SHA, ref: 'feat/race', repo: { full_name: 'acme-corp/checkout-svc' } },
+              base: { sha: BASE_SHA, ref: 'main', repo: { full_name: 'acme-corp/checkout-svc' } },
+              mergeable: true,
+              mergeable_state: 'clean',
+            }),
+          };
+        }
+        if (method === 'GET' && path.includes('/pulls/7/reviews')) {
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify([
+              {
+                id: 1,
+                user: { login: 'alice-reviewer' },
+                state: prApproved ? 'APPROVED' : 'CHANGES_REQUESTED',
+                commit_id: HEAD_SHA,
+                submitted_at: '2026-12-28T10:00:00Z',
+                body: prApproved ? '' : 'blocker',
+              },
+            ]),
+          };
+        }
+        if (method === 'GET' && path.includes('/check-runs')) {
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify({
+              total_count: 1,
+              check_runs: [{ name: 'ci/test', status: 'completed', conclusion: 'success', app: { id: 15368 } }],
+            }),
+          };
+        }
+        if (method === 'GET' && path.includes('/status')) {
+          return { status: 200, headers: {}, body: JSON.stringify({ total_count: 0, statuses: [] }) };
+        }
+        if (method === 'GET' && (path.includes('/comments') || path.includes('/events') || path.includes('/pulls?state=open'))) {
+          return { status: 200, headers: {}, body: '[]' };
+        }
+        return { status: 404, headers: {}, body: '{}' };
+      },
+    });
+
+    const app = new ServerGateApp({
+      store,
+      client,
+      webhookSecret: SECRET,
+      nowMs: () => nowClock,
+    });
+    appRef = app;
+
+    await store.enqueueDirty(
+      { installationId: 9001, repository: 'acme-corp/checkout-svc', headSha: HEAD_SHA, prNumber: 7, event: 'pull_request' },
+      '92222222-1111-4111-8111-222222222222',
+      nowClock,
+    );
+    const workerARes = await app.processNextOutboxItem();
+    expect(workerARes.conclusion).toBe('requeued');
+    // Worker A 發現 Outbox 已空時自動補入修復項目
+    expect(store.snapshotCount()).toBe(1);
+
+    const repairRes = await app.processNextOutboxItem();
+    expect(repairRes.conclusion).toBe('failure');
+    expect(repairRes.checkRunId).toBe(2003);
+    expect(createdCheckIds).toEqual([2001, 2002, 2003]);
+    expect(patchedConclusions[patchedConclusions.length - 1]).toEqual({ id: 2003, conclusion: 'failure' });
+  });
+
+  test('persists active merge_group mappings across ackComplete, evaluates late CI on merge_group SHA, cross-invalidates on PR/comment/policy changes, fails closed on head_superseded, and prunes on destroyed', async () => {
+    let nowClock = 10_000;
+    let mgCiStatus: 'in_progress' | 'completed' = 'in_progress';
+    let prHeadSha = HEAD_SHA;
+    let prReviewState: 'APPROVED' | 'CHANGES_REQUESTED' = 'APPROVED';
+    let minApprovals = 1;
+    const checkPatches: Array<{ headSha: string; conclusion: unknown; summary: string }> = [];
+    const checkIdToSha = new Map<number, string>();
+    let seqCheckId = 3000;
+
+    const client = new GitHubAppClient({
+      appId: OWN_APP_ID,
+      privateKeyPem: TEST_PEM,
+      transport: async ({ method, path, body }) => {
+        if (method === 'POST' && path === '/app/installations/9001/access_tokens') {
+          return { status: 201, headers: {}, body: JSON.stringify({ token: 'ghs_tok' }) };
+        }
+        if (method === 'POST' && path.endsWith('/check-runs')) {
+          seqCheckId += 1;
+          const parsed = object(parseStrictJson(body ?? '{}'));
+          checkIdToSha.set(seqCheckId, String(parsed.head_sha ?? ''));
+          return { status: 201, headers: {}, body: JSON.stringify({ id: seqCheckId }) };
+        }
+        if (method === 'PATCH' && path.includes('/check-runs/')) {
+          const id = Number(path.split('/').pop());
+          const parsed = object(parseStrictJson(body ?? '{}'));
+          const out = isPlainObject(parsed.output) ? parsed.output : {};
+          checkPatches.push({
+            headSha: checkIdToSha.get(id) ?? '',
+            conclusion: parsed.conclusion,
+            summary: String(out.summary ?? ''),
+          });
+          return { status: 200, headers: {}, body: JSON.stringify({ id }) };
+        }
+        if (method === 'POST' && path === '/graphql') {
+          return { status: 200, headers: {}, body: makeGraphqlThreadsResponse([], false, null, 7) };
+        }
+        if (method === 'GET' && path === '/repos/acme-corp/checkout-svc') {
+          return { status: 200, headers: {}, body: JSON.stringify({ default_branch: 'main' }) };
+        }
+        if (method === 'GET' && path.includes('/contents/reviewlatch.json')) {
+          const dynPolicy = {
+            schemaVersion: 1,
+            baseBranches: ['main'],
+            releaseBranches: [],
+            requiredChecks: [{ name: 'ci/test', appId: 15368 }],
+            review: { kind: 'approval', logins: ['alice-reviewer', 'carol-reviewer'], minimum: minApprovals },
+            mergeMethod: 'squash',
+          };
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify({
+              encoding: 'base64',
+              content: Buffer.from(JSON.stringify(dynPolicy), 'utf8').toString('base64'),
+            }),
+          };
+        }
+        if (method === 'GET' && path.includes('/commits/') && path.includes('/pulls')) {
+          if (path.includes(`/commits/${prHeadSha}/pulls`)) {
+            return { status: 200, headers: {}, body: JSON.stringify([{ number: 7, state: 'open', head: { sha: prHeadSha } }]) };
+          }
+          return { status: 200, headers: {}, body: '[]' };
+        }
+        if (method === 'GET' && path.endsWith('/pulls/7')) {
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify({
+              number: 7,
+              state: 'open',
+              merged: false,
+              draft: false,
+              user: { login: 'bob-author' },
+              head: { sha: prHeadSha, ref: 'feat/mg', repo: { full_name: 'acme-corp/checkout-svc' } },
+              base: { sha: BASE_SHA, ref: 'main', repo: { full_name: 'acme-corp/checkout-svc' } },
+              mergeable: true,
+              mergeable_state: 'clean',
+            }),
+          };
+        }
+        if (method === 'GET' && path.includes('/pulls/7/reviews')) {
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify([
+              {
+                id: 1,
+                user: { login: 'alice-reviewer' },
+                state: prReviewState,
+                commit_id: prHeadSha,
+                submitted_at: '2026-12-28T10:00:00Z',
+                body: '',
+              },
+            ]),
+          };
+        }
+        if (method === 'GET' && path.includes(`/commits/${MERGE_GROUP_SHA}/check-runs`)) {
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify({
+              total_count: 1,
+              check_runs: [
+                {
+                  name: 'ci/test',
+                  status: mgCiStatus,
+                  conclusion: mgCiStatus === 'completed' ? 'success' : null,
+                  app: { id: 15368 },
+                },
+              ],
+            }),
+          };
+        }
+        if (method === 'GET' && path.includes('/check-runs')) {
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify({
+              total_count: 1,
+              check_runs: [{ name: 'ci/test', status: 'completed', conclusion: 'success', app: { id: 15368 } }],
+            }),
+          };
+        }
+        if (method === 'GET' && path.includes('/status')) {
+          return { status: 200, headers: {}, body: JSON.stringify({ total_count: 0, statuses: [] }) };
+        }
+        if (method === 'GET' && path.includes('/pulls?state=open')) {
+          if (path.includes('&base=')) return { status: 200, headers: {}, body: '[]' };
+          return { status: 200, headers: {}, body: JSON.stringify([{ number: 7, head: { sha: prHeadSha } }]) };
+        }
+        if (method === 'GET' && (path.includes('/comments') || path.includes('/events'))) {
+          return { status: 200, headers: {}, body: '[]' };
+        }
+        return { status: 404, headers: {}, body: '{}' };
+      },
+    });
+
+    const dir = mkdtempSync(join(tmpdir(), 'rl-mg-persist-'));
+    try {
+      const store = new FileOutboxStore(join(dir, 'outbox.json'));
+      const app = new ServerGateApp({ store, client, webhookSecret: SECRET, nowMs: () => nowClock });
+
+      const drainAll = async () => {
+        while ((await app.processNextOutboxItem()).processed) {
+          // 排空佇列中所有待處理項目
+        }
+      };
+
+      // 1) merge_group checks_requested 抵達時 CI 仍在執行 -> 暫時 failure 並 ackComplete 清空 items，但持久化保留 mergeGroups 映射
+      const mgReqBody = Buffer.from(
+        JSON.stringify({
+          action: 'checks_requested',
+          installation: { id: 9001 },
+          repository: { full_name: 'acme-corp/checkout-svc' },
+          merge_group: {
+            head_sha: MERGE_GROUP_SHA,
+            base_ref: 'refs/heads/main',
+            head_ref: `refs/heads/gh-readonly-queue/main/pr-7-${HEAD_SHA.slice(0, 12)}`,
+          },
+        }),
+        'utf8',
+      );
+      await app.handleHttpWebhook(mgReqBody, {
+        'x-github-event': 'merge_group',
+        'x-github-delivery': '93333333-1111-4111-8111-111111111111',
+        'x-hub-signature-256': signBody(mgReqBody),
+      });
+      expect((await app.processNextOutboxItem()).conclusion).toBe('failure');
+      expect(await store.getActiveMergeGroup('acme-corp/checkout-svc', MERGE_GROUP_SHA, nowClock)).toMatchObject({
+        headSha: MERGE_GROUP_SHA,
+        prNumbers: [7],
+        expectedPrShas: { 7: HEAD_SHA.slice(0, 12) },
+      });
+
+      // 2) ackComplete 之後，MERGE_GROUP_SHA 上的外部 CI check_run 完成（pull_requests 為空陣列）：必須透過持久化映射還原為 merge_group 並通過
+      mgCiStatus = 'completed';
+      checkPatches.length = 0;
+      const mgCheckBody = Buffer.from(
+        JSON.stringify({
+          action: 'completed',
+          installation: { id: 9001 },
+          repository: { full_name: 'acme-corp/checkout-svc' },
+          check_run: {
+            app: { id: 15368 },
+            head_sha: MERGE_GROUP_SHA,
+            pull_requests: [],
+          },
+        }),
+        'utf8',
+      );
+      await app.handleHttpWebhook(mgCheckBody, {
+        'x-github-event': 'check_run',
+        'x-github-delivery': '93333333-1111-4111-8111-222222222222',
+        'x-hub-signature-256': signBody(mgCheckBody),
+      });
+      expect((await app.processNextOutboxItem()).conclusion).toBe('success');
+      expect(checkPatches[0]?.headSha).toBe(MERGE_GROUP_SHA);
+      expect(checkPatches[0]?.conclusion).toBe('success');
+
+      // 3) PR #7 收到 CHANGES_REQUESTED 審查：必須同步跨目標失效 MERGE_GROUP_SHA 使其轉為 failure
+      prReviewState = 'CHANGES_REQUESTED';
+      checkPatches.length = 0;
+      const reviewWebhookBody = Buffer.from(
+        JSON.stringify({
+          action: 'submitted',
+          installation: { id: 9001 },
+          repository: { full_name: 'acme-corp/checkout-svc' },
+          pull_request: {
+            number: 7,
+            head: { sha: HEAD_SHA, repo: { id: 100 } },
+            base: { ref: 'main', repo: { id: 100 } },
+          },
+        }),
+        'utf8',
+      );
+      await app.handleHttpWebhook(reviewWebhookBody, {
+        'x-github-event': 'pull_request_review',
+        'x-github-delivery': '93333333-1111-4111-8111-333333333333',
+        'x-hub-signature-256': signBody(reviewWebhookBody),
+      });
+      await drainAll();
+      expect(checkPatches.some((p) => p.headSha === MERGE_GROUP_SHA && p.conclusion === 'failure')).toBe(true);
+
+      // 4) PR #7 恢復核准並透過 issue_comment (processPrLookupItem) 觸發跨目標重評 -> MERGE_GROUP_SHA 重新轉為 success
+      prReviewState = 'APPROVED';
+      checkPatches.length = 0;
+      const issueCommentBody = Buffer.from(
+        JSON.stringify({
+          action: 'created',
+          installation: { id: 9001 },
+          repository: { full_name: 'acme-corp/checkout-svc' },
+          issue: { number: 7, pull_request: { url: 'https://api.github.com/repos/acme-corp/checkout-svc/pulls/7' } },
+        }),
+        'utf8',
+      );
+      await app.handleHttpWebhook(issueCommentBody, {
+        'x-github-event': 'issue_comment',
+        'x-github-delivery': '93333333-1111-4111-8111-444444444444',
+        'x-hub-signature-256': signBody(issueCommentBody),
+      });
+      await drainAll();
+      expect(checkPatches.some((p) => p.headSha === MERGE_GROUP_SHA && p.conclusion === 'success')).toBe(true);
+
+      // 5) 預設分支 reviewlatch.json 政策推升 minimum = 2 (processRepoFanoutItem)：必須扇出使 MERGE_GROUP_SHA 轉為 failure
+      minApprovals = 2;
+      checkPatches.length = 0;
+      const policyPushBody = Buffer.from(
+        JSON.stringify({
+          ref: 'refs/heads/main',
+          after: BASE_SHA,
+          forced: false,
+          installation: { id: 9001 },
+          repository: { full_name: 'acme-corp/checkout-svc', default_branch: 'main' },
+          commits: [{ added: [], modified: ['reviewlatch.json'], removed: [] }],
+        }),
+        'utf8',
+      );
+      await app.handleHttpWebhook(policyPushBody, {
+        'x-github-event': 'push',
+        'x-github-delivery': '93333333-1111-4111-8111-555555555555',
+        'x-hub-signature-256': signBody(policyPushBody),
+      });
+      await drainAll();
+      expect(checkPatches.some((p) => p.headSha === MERGE_GROUP_SHA && p.conclusion === 'failure')).toBe(true);
+
+      // 6) PR #7 推進至新提交 HEAD_SHA_2：舊 MERGE_GROUP_SHA 因 expectedPrShas 前綴不符必須以 head_superseded fail closed
+      minApprovals = 1;
+      prHeadSha = HEAD_SHA_2;
+      checkPatches.length = 0;
+      const syncBody = makePrWebhookBody(HEAD_SHA_2, 7);
+      await app.handleHttpWebhook(syncBody, {
+        'x-github-event': 'pull_request',
+        'x-github-delivery': '93333333-1111-4111-8111-666666666666',
+        'x-hub-signature-256': signBody(syncBody),
+      });
+      await drainAll();
+      const mgSuperseded = checkPatches.find((p) => p.headSha === MERGE_GROUP_SHA);
+      expect(mgSuperseded?.conclusion).toBe('failure');
+      expect(mgSuperseded?.summary).toContain('head_superseded');
+
+      // 7) merge_group action === 'destroyed' 抵達：清除持久化映射與任何尚未處理的佇列項目
+      const destroyBody = Buffer.from(
+        JSON.stringify({
+          action: 'destroyed',
+          installation: { id: 9001 },
+          repository: { full_name: 'acme-corp/checkout-svc' },
+          merge_group: { head_sha: MERGE_GROUP_SHA, base_ref: 'refs/heads/main' },
+        }),
+        'utf8',
+      );
+      const destroyRes = await app.handleHttpWebhook(destroyBody, {
+        'x-github-event': 'merge_group',
+        'x-github-delivery': '93333333-1111-4111-8111-777777777777',
+        'x-hub-signature-256': signBody(destroyBody),
+      });
+      expect(destroyRes.status).toBe(202);
+      expect(await store.getActiveMergeGroup('acme-corp/checkout-svc', MERGE_GROUP_SHA, nowClock)).toBeNull();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('enumerates installation repositories with pagination and schedules recovery & reconciliation intervals in startServerFromEnv', async () => {
+    const client = new GitHubAppClient({
+      appId: OWN_APP_ID,
+      privateKeyPem: TEST_PEM,
+      transport: async ({ method, path, body }) => {
+        if (method === 'GET' && path === '/app/installations?per_page=100&page=1') {
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify([
+              { id: 9001, suspended_at: null },
+              { id: 9002, suspended_at: '2026-12-01T00:00:00Z' },
+              { id: 9003, suspended_at: null },
+            ]),
+          };
+        }
+        if (method === 'POST' && (path === '/app/installations/9001/access_tokens' || path === '/app/installations/9003/access_tokens')) {
+          const parsed = object(parseStrictJson(body ?? '{}'));
+          expect(parsed.permissions).toEqual({ metadata: 'read' });
+          return { status: 201, headers: {}, body: JSON.stringify({ token: `tok_${path.split('/')[3]}` }) };
+        }
+        if (method === 'GET' && path === '/installation/repositories?per_page=100&page=1') {
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify({
+              total_count: 1,
+              repositories: [{ full_name: 'acme-corp/checkout-svc' }],
+            }),
+          };
+        }
+        return { status: 404, headers: {}, body: '{}' };
+      },
+    });
+
+    const repos = await client.listInstallationRepositories();
+    expect(repos).toEqual([
+      { installationId: 9001, repository: 'acme-corp/checkout-svc' },
+      { installationId: 9003, repository: 'acme-corp/checkout-svc' },
+    ]);
+
+    const scheduled: Array<{ intervalMs: number; callback: () => void; cancelled: boolean }> = [];
+    let workerTicks = 0;
+    let recoveryTicks = 0;
+    const reconciledTargets: Array<{ installationId: number; repository: string }> = [];
+    let serverClosed = false;
+    let listenedPort = 0;
+
+    const handle = startServerFromEnv({
+      env: {
+        PORT: '9898',
+        REVIEWLATCH_RECOVERY_INTERVAL_MS: '45000',
+        REVIEWLATCH_RECONCILE_INTERVAL_MS: '180000',
+      },
+      client,
+      app: {
+        handleHttpWebhook: async () => ({ status: 202, body: { ok: true } }),
+        processNextOutboxItem: async () => {
+          workerTicks += 1;
+          return { processed: false };
+        },
+        pollAndRedeliverFailedWebhooks: async () => {
+          recoveryTicks += 1;
+          return 0;
+        },
+        reconcileOpenPulls: async (installationId, repository) => {
+          reconciledTargets.push({ installationId, repository });
+          return 1;
+        },
+      },
+      server: {
+        listen: (port, _host, onListen) => {
+          listenedPort = port;
+          onListen?.();
+        },
+        close: () => {
+          serverClosed = true;
+        },
+      },
+      log: () => {},
+      scheduleInterval: (callback, intervalMs) => {
+        const entry = { intervalMs, callback, cancelled: false };
+        scheduled.push(entry);
+        return () => {
+          entry.cancelled = true;
+        };
+      },
+    });
+
+    expect(listenedPort).toBe(9898);
+    expect(scheduled.map((s) => s.intervalMs)).toEqual([1_000, 45_000, 180_000]);
+
+    scheduled[0]!.callback();
+    scheduled[1]!.callback();
+    scheduled[2]!.callback();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    expect(workerTicks).toBe(1);
+    expect(recoveryTicks).toBe(1);
+    expect(reconciledTargets).toEqual([
+      { installationId: 9001, repository: 'acme-corp/checkout-svc' },
+      { installationId: 9003, repository: 'acme-corp/checkout-svc' },
+    ]);
+
+    handle.close();
+    expect(scheduled.every((s) => s.cancelled)).toBe(true);
+    expect(serverClosed).toBe(true);
   });
 });

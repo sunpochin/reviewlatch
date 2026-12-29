@@ -18,7 +18,7 @@ export const DEFAULT_SEEN_DELIVERY_CAPACITY = 65_536;
 const DELIVERY_UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 const GIT_SHA40_RE = /^[0-9a-fA-F]{40}$/;
 const SIGNATURE_256_HEADER_RE = /^sha256=([0-9a-f]{64})$/;
-const MERGE_GROUP_HEAD_REF_PR_RE = /^(?:refs\/heads\/)?gh-readonly-queue\/.+\/pr-([1-9]\d*)-[0-9a-fA-F]{7,64}$/;
+const MERGE_GROUP_HEAD_REF_PR_RE = /^(?:refs\/heads\/)?gh-readonly-queue\/.+\/pr-([1-9]\d*)-([0-9a-fA-F]{7,64})$/;
 const POLICY_PATHS = new Set(['reviewlatch.json', '.github/reviewlatch.json']);
 const PERMANENT_DELIVERY_HTTP_CODES = new Set([400, 401, 403, 404, 410, 422]);
 
@@ -71,12 +71,27 @@ export type WebhookVerificationResult =
 
 export type DirtyTargetKind = 'pull_request_head' | 'commit_head' | 'merge_group';
 
+export type ActiveMergeGroupMapping = {
+  readonly repository: string;
+  readonly installationId: number;
+  readonly headSha: string;
+  readonly prNumbers: readonly number[];
+  readonly baseBranch: string | null;
+  readonly expectedPrShas?: Readonly<Record<number, string>>;
+  readonly updatedAtMs: number;
+};
+
+export function makeMergeGroupMappingKey(repository: string, headSha: string): string {
+  return `${repository.toLowerCase()}:${headSha.toLowerCase()}`;
+}
+
 export type DirtyTargetDescriptor = {
   readonly targetKind: DirtyTargetKind;
   readonly installationId: number;
   readonly repository: string;
   readonly headSha: string;
   readonly prNumbers: readonly number[];
+  readonly expectedPrShas?: Readonly<Record<number, string>>;
   readonly supersededHeadSha: string | null;
   readonly baseBranch: string | null;
   readonly actorLogin: string | null;
@@ -89,6 +104,14 @@ export type WebhookClassification =
       readonly deliveryId: string;
       readonly eventName: string;
       readonly target: DirtyTargetDescriptor;
+    }
+  | {
+      readonly kind: 'destroy_merge_group';
+      readonly deliveryId: string;
+      readonly eventName: 'merge_group';
+      readonly installationId: number;
+      readonly repository: string;
+      readonly headSha: string;
     }
   | {
       readonly kind: 'enqueue_pr_lookup';
@@ -175,6 +198,7 @@ export type OutboxTargetState = {
   readonly headSha: string;
   readonly targetKind: DirtyTargetKind;
   readonly prNumbers: readonly number[];
+  readonly expectedPrShas?: Readonly<Record<number, string>>;
   readonly dirtySeq: number;
   readonly lastCompletedSeq: number;
   readonly lastCompletedConclusion: 'success' | 'failure' | null;
@@ -878,6 +902,20 @@ export function classifyGitHubWebhook(options: {
 
   if (eventName === 'merge_group') {
     const action = typeof payload.action === 'string' ? payload.action : '';
+    if (action === 'destroyed') {
+      if (!isPlainObject(payload.merge_group)) {
+        throw new InputError('webhookBody.merge_group');
+      }
+      const headSha = assertGitSha40(payload.merge_group.head_sha, 'webhookBody.merge_group.head_sha');
+      return {
+        kind: 'destroy_merge_group',
+        deliveryId,
+        eventName: 'merge_group',
+        installationId,
+        repository,
+        headSha,
+      };
+    }
     if (action !== 'checks_requested') {
       return { kind: 'ignore', deliveryId, eventName, reason: 'non_evaluation_action' };
     }
@@ -892,10 +930,14 @@ export function classifyGitHubWebhook(options: {
     const rawHeadRef = typeof payload.merge_group.head_ref === 'string' ? payload.merge_group.head_ref : '';
     const headRefMatch = MERGE_GROUP_HEAD_REF_PR_RE.exec(rawHeadRef);
     const extractedPrs: number[] = [];
+    const expectedPrShas: Record<number, string> = {};
     if (headRefMatch && headRefMatch[1] !== undefined) {
       const parsedPr = Number(headRefMatch[1]);
       if (Number.isSafeInteger(parsedPr) && parsedPr >= 1) {
         extractedPrs.push(parsedPr);
+        if (headRefMatch[2] !== undefined) {
+          expectedPrShas[parsedPr] = headRefMatch[2].toLowerCase();
+        }
       }
     }
     return {
@@ -908,6 +950,7 @@ export function classifyGitHubWebhook(options: {
         repository,
         headSha,
         prNumbers: extractedPrs,
+        ...(Object.keys(expectedPrShas).length > 0 ? { expectedPrShas } : {}),
         supersededHeadSha: null,
         baseBranch,
         actorLogin,
@@ -1060,6 +1103,7 @@ export function upsertDirtyTarget(
         headSha,
         targetKind: target.targetKind,
         prNumbers: mergeSortedNumbers([], target.prNumbers),
+        ...(target.expectedPrShas ? { expectedPrShas: { ...target.expectedPrShas } } : {}),
         dirtySeq: 1,
         lastCompletedSeq: 0,
         lastCompletedConclusion: null,
@@ -1082,13 +1126,19 @@ export function upsertDirtyTarget(
     };
   }
 
-  // 若先前沒有進行中的 in_progress Check Run（例如曾完成為 success），新事件抵達必須立刻設為 needsInvalidation = true，絕不在 POST 成功前丟棄。
+  // 若先前沒有進行中的 in_progress Check Run（例如曾完成為 success），或先前租約已逾時失效，
+  // 必須立刻設為 needsInvalidation = true 並作廢舊 checkRunId，迫使新世代建立全新 Check Run。
+  const hadExpiredLease = previous.status === 'leased' && nowMs >= previous.leaseExpiresAtMs;
   const requiresFreshInvalidation =
-    previous.needsInvalidation || previous.activeInProgressCheckRunId === null;
+    previous.needsInvalidation || previous.activeInProgressCheckRunId === null || hadExpiredLease;
   const mergedTargetKind: DirtyTargetKind =
     previous.targetKind === 'merge_group' && target.targetKind === 'commit_head'
       ? 'merge_group'
       : target.targetKind;
+  const mergedExpectedPrShas =
+    previous.expectedPrShas || target.expectedPrShas
+      ? { ...(previous.expectedPrShas ?? {}), ...(target.expectedPrShas ?? {}) }
+      : undefined;
 
   return {
     duplicateDelivery: false,
@@ -1096,9 +1146,14 @@ export function upsertDirtyTarget(
       ...previous,
       targetKind: mergedTargetKind,
       prNumbers: mergeSortedNumbers(previous.prNumbers, target.prNumbers),
+      ...(mergedExpectedPrShas ? { expectedPrShas: mergedExpectedPrShas } : {}),
       dirtySeq: previous.dirtySeq + 1,
       needsInvalidation: requiresFreshInvalidation,
+      activeInProgressCheckRunId: hadExpiredLease ? null : previous.activeInProgressCheckRunId,
+      activeInProgressSeq: hadExpiredLease ? null : previous.activeInProgressSeq,
       status: previous.status === 'leased' && nowMs < previous.leaseExpiresAtMs ? 'leased' : 'dirty',
+      leaseOwner: hadExpiredLease ? null : previous.leaseOwner,
+      leaseExpiresAtMs: hadExpiredLease ? 0 : previous.leaseExpiresAtMs,
       // 保留累積的快照失敗次數，避免上游 API 故障期間新進 Webhook 反覆把退避與失敗計數歸零而阻礙停損告警。
       snapshotFailures: previous.snapshotFailures,
       invalidationEligibleAtMs: requiresFreshInvalidation
@@ -1134,7 +1189,10 @@ export function claimOutboxLease(options: {
     return { kind: 'deferred', state, reason: 'lease_active', retryAtMs: state.leaseExpiresAtMs };
   }
 
-  if (state.needsInvalidation || state.activeInProgressCheckRunId === null) {
+  // 若由逾時過期的舊租約接手（status === 'leased' 或殘留 leaseOwner），禁止重用舊 Worker 的 activeInProgressCheckRunId，
+  // 強制重發全新 POST in_progress Check Run，防止甦醒的舊 Worker 延遲送達 PATCH success 時覆寫最新檢查結論。
+  const reclaimingExpiredLease = state.status === 'leased' || state.leaseOwner !== null;
+  if (state.needsInvalidation || state.activeInProgressCheckRunId === null || reclaimingExpiredLease) {
     if (nowMs < state.invalidationEligibleAtMs) {
       return {
         kind: 'deferred',
@@ -1147,6 +1205,9 @@ export function claimOutboxLease(options: {
     const nextFence = state.fenceSeq + 1;
     const leasedState: OutboxTargetState = {
       ...state,
+      needsInvalidation: true,
+      activeInProgressCheckRunId: null,
+      activeInProgressSeq: null,
       status: 'leased',
       leaseOwner: options.workerId,
       leaseExpiresAtMs: nowMs + leaseTtlMs,

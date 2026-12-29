@@ -318,6 +318,78 @@ export class GitHubAppClient {
     return nonBlankString(obj.token, 'installationToken.token');
   }
 
+  public async listInstallationRepositories(): Promise<Array<{ installationId: number; repository: string }>> {
+    const jwt = signGitHubAppJwt(this.appId, this.privateKeyPem);
+    const activeInstallationIds: number[] = [];
+    const seenInstIds = new Set<number>();
+
+    for (let page = 1; page <= MAX_PAGINATION_PAGES; page++) {
+      const rows = array(
+        await this.requestJson('GET', `/app/installations?per_page=100&page=${page}`, jwt),
+        'app.installations',
+      );
+      for (const rawInst of rows) {
+        const inst = object(rawInst, 'app.installation');
+        // 已停權的安裝無法簽發權杖，直接略過以免阻斷其餘正常安裝之定期對帳。
+        if (inst.suspended_at !== null && inst.suspended_at !== undefined) continue;
+        const instId = integer(inst.id, 'app.installation.id', 1);
+        if (!seenInstIds.has(instId)) {
+          seenInstIds.add(instId);
+          activeInstallationIds.push(instId);
+        }
+      }
+      if (rows.length < 100) break;
+      if (page === MAX_PAGINATION_PAGES) throw new OperationError('github');
+    }
+
+    const result: Array<{ installationId: number; repository: string }> = [];
+    const seenPairs = new Set<string>();
+
+    for (const installationId of activeInstallationIds) {
+      // 列舉安裝底下儲存庫僅需最小 metadata:read 權限，後續逐庫對帳仍會換發單一儲存庫範圍之最小權限權杖。
+      const tokenRaw = await this.requestJson('POST', `/app/installations/${installationId}/access_tokens`, jwt, {
+        permissions: { metadata: 'read' },
+      });
+      const instToken = nonBlankString(object(tokenRaw, 'installationToken').token, 'installationToken.token');
+      let instCount = 0;
+
+      for (let repoPage = 1; repoPage <= MAX_PAGINATION_PAGES; repoPage++) {
+        const wrap = object(
+          await this.requestJson('GET', `/installation/repositories?per_page=100&page=${repoPage}`, instToken),
+          'installation.repositories',
+        );
+        const totalCount =
+          typeof wrap.total_count === 'number'
+            ? integer(wrap.total_count, 'installation.repositories.total_count', 0)
+            : null;
+        const repoRows = array(wrap.repositories, 'installation.repositories.list');
+        for (const rawRepo of repoRows) {
+          const repoObj = object(rawRepo, 'installation.repository');
+          const repository = validateRepositoryPath(
+            'github',
+            repoObj.full_name,
+            'installation.repository.full_name',
+          );
+          instCount += 1;
+          const pairKey = `${installationId}:${repository.toLowerCase()}`;
+          if (!seenPairs.has(pairKey)) {
+            seenPairs.add(pairKey);
+            result.push({ installationId, repository });
+          }
+        }
+        if (repoRows.length < 100) {
+          if (totalCount !== null && instCount < totalCount) {
+            throw new OperationError('github');
+          }
+          break;
+        }
+        if (repoPage === MAX_PAGINATION_PAGES) throw new OperationError('github');
+      }
+    }
+
+    return result;
+  }
+
   public async fetchDefaultBranchPolicy(repoFullName: string, token: string): Promise<Policy> {
     const repo = validateRepositoryPath('github', repoFullName);
     const repoMeta = object(await this.requestJson('GET', `/repos/${repo}`, token), 'repo');

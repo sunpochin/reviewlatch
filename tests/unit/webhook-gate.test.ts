@@ -450,7 +450,39 @@ describe('classifyGitHubWebhook', () => {
       }),
     ).toMatchObject({
       kind: 'enqueue_dirty',
-      target: { targetKind: 'merge_group', headSha: HEAD_SHA, baseBranch: 'release/2026', prNumbers: [108] },
+      target: {
+        targetKind: 'merge_group',
+        headSha: HEAD_SHA,
+        baseBranch: 'release/2026',
+        prNumbers: [108],
+        expectedPrShas: { 108: PREV_SHA },
+      },
+    });
+
+    expect(
+      classifyGitHubWebhook({
+        eventName: 'merge_group',
+        deliveryId: DELIVERY_3,
+        ownAppId: OWN_APP_ID,
+        rawBody: encodeUtf8Strict(
+          JSON.stringify({
+            action: 'destroyed',
+            installation: { id: 9001 },
+            repository: { full_name: 'acme-corp/billing-api' },
+            merge_group: {
+              head_sha: HEAD_SHA,
+              base_ref: 'refs/heads/release/2026',
+            },
+          }),
+        ),
+      }),
+    ).toEqual({
+      kind: 'destroy_merge_group',
+      deliveryId: DELIVERY_3,
+      eventName: 'merge_group',
+      installationId: 9001,
+      repository: 'acme-corp/billing-api',
+      headSha: HEAD_SHA,
     });
 
     // pull_request_review / comment / thread 缺少 head.repo 或 base.repo 時必須 fail closed 標記 isFork: true
@@ -590,19 +622,30 @@ describe('durable dirty outbox, pre-read invalidation retries, rate-limit headro
     expect(postedA.kind).toBe('proceed_to_snapshot_read');
     if (postedA.kind !== 'proceed_to_snapshot_read') return;
 
-    // 模擬 worker-a GC 卡頓超過租約 10s，worker-b 接手租約
+    // 模擬 worker-a GC 卡頓超過租約 10s，worker-b 接手租約時必須作廢舊 checkRunId (8001) 並強制重發全新 in_progress Check Run (8002)
     const claimB = claimOutboxLease({
       state: postedA.state,
       workerId: 'worker-b',
       nowMs: 12_000,
       leaseTtlMs: 10_000,
     });
-    expect(claimB.kind).toBe('claimed_for_snapshot_read');
-    if (claimB.kind !== 'claimed_for_snapshot_read') return;
+    expect(claimB.kind).toBe('claimed_for_invalidation');
+    if (claimB.kind !== 'claimed_for_invalidation') return;
+    expect(claimB.state.needsInvalidation).toBe(true);
+    expect(claimB.state.activeInProgressCheckRunId).toBeNull();
 
-    // 殭屍 worker-a 甦醒後試圖 PATCH success：雙階段圍欄必須直接拒絕
-    const zombieAttempt = prepareFencedCompletion({
+    const postedB = recordInvalidatingPostResult({
       state: claimB.state,
+      fence: claimB.fence,
+      postResult: { ok: true, checkRunId: 8002 },
+      nowMs: 12_200,
+    });
+    expect(postedB.kind).toBe('proceed_to_snapshot_read');
+    if (postedB.kind !== 'proceed_to_snapshot_read') return;
+
+    // 殭屍 worker-a 甦醒後試圖 PATCH success：雙階段圍欄必須直接拒絕，且最新 Check Run 已切換為 8002
+    const zombieAttempt = prepareFencedCompletion({
+      state: postedB.state,
       fence: postedA.fence,
       outcome: { kind: 'evaluated', ready: true },
       nowMs: 12_500,
@@ -610,14 +653,14 @@ describe('durable dirty outbox, pre-read invalidation retries, rate-limit headro
     expect(zombieAttempt.kind).toBe('abort_stale_lease');
 
     // worker-b 讀取快照期間又有新審閱事件（dirtySeq 1 -> 2）：禁止寫入過期 success，必須重排
-    const midFlightDirty = upsertDirtyTarget(claimB.state, {
+    const midFlightDirty = upsertDirtyTarget(postedB.state, {
       deliveryId: DELIVERY_2,
       target: SAMPLE_TARGET,
       nowMs: 13_000,
     });
     const staleSnapshotCompletion = prepareFencedCompletion({
       state: midFlightDirty.state,
-      fence: claimB.fence,
+      fence: postedB.fence,
       outcome: { kind: 'evaluated', ready: true },
       nowMs: 13_500,
     });
@@ -662,7 +705,7 @@ describe('durable dirty outbox, pre-read invalidation retries, rate-limit headro
     });
     expect(exhausted).toMatchObject({
       kind: 'patch_check_run',
-      checkRunId: 8001,
+      checkRunId: 8002,
       conclusion: 'failure',
       reason: 'snapshot_retries_exhausted',
     });

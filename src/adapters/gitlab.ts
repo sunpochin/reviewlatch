@@ -308,6 +308,12 @@ export class GitLabForgeReader implements AsyncForgeReader {
 
     for (const disc of discussionRows) {
       const notes = array(disc.notes, 'discussion.notes').map((n) => object(n, 'note'));
+      for (const n of notes) {
+        // GitLab API 對每則 discussion note 均回傳明確布林值 resolvable；缺漏或型別異常（如字串 "true"）必須直接 fail closed，防止未解決討論串遭靜默濾除。
+        if (typeof n.resolvable !== 'boolean') {
+          throw new OperationError('github');
+        }
+      }
       const resolvableNotes = notes.filter((n) => n.resolvable === true);
       if (resolvableNotes.length > 0) {
         const allResolved = resolvableNotes.every((n) => boolean(n.resolved, 'note.resolved'));
@@ -392,7 +398,7 @@ export class GitLabForgeReader implements AsyncForgeReader {
       }
     }
 
-    // 雙次讀取 head/base 防禦蒐集期間異動。
+    // 雙次讀取完整版本狀態（含草稿、可合併性與跨倉屬性）防禦蒐集期間異動。
     const rev2 = await this.readRevision(validPath, iid);
     if (
       rev2.head !== rev1.head
@@ -400,6 +406,10 @@ export class GitLabForgeReader implements AsyncForgeReader {
       || rev2.headBranch !== rev1.headBranch
       || rev2.baseBranch !== rev1.baseBranch
       || rev2.state !== rev1.state
+      || rev2.draft !== rev1.draft
+      || rev2.mergeable !== rev1.mergeable
+      || rev2.mergeState !== rev1.mergeState
+      || rev2.isCrossRepo !== rev1.isCrossRepo
     ) {
       throw new OperationError('changed');
     }

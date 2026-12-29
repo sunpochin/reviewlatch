@@ -383,6 +383,7 @@ export class GiteaForgeReader implements AsyncForgeReader {
       }
     }
 
+    // 雙次讀取完整版本狀態（含草稿、可合併性與跨倉屬性），攔截證據蒐集期間的任何狀態翻轉。
     const rev2 = await this.readRevision(repo, prNumber);
     if (
       rev2.head !== rev1.head
@@ -390,6 +391,10 @@ export class GiteaForgeReader implements AsyncForgeReader {
       || rev2.headBranch !== rev1.headBranch
       || rev2.baseBranch !== rev1.baseBranch
       || rev2.state !== rev1.state
+      || rev2.draft !== rev1.draft
+      || rev2.mergeable !== rev1.mergeable
+      || rev2.mergeState !== rev1.mergeState
+      || rev2.isCrossRepo !== rev1.isCrossRepo
     ) {
       throw new OperationError('changed');
     }
@@ -417,6 +422,28 @@ export class GiteaForgeReader implements AsyncForgeReader {
 }
 
 export class GiteaForgeAdapter extends GiteaForgeReader implements AsyncForgeAdapter {
+  private async assertSupportsHeadCommitLock(): Promise<void> {
+    // Gitea < 1.16.0（PR #18032 之前）會靜默忽略 merge API 的 head_commit_id 造成 TOCTOU 競態；
+    // 發送任何合併 POST 前必須先查驗伺服器版本 >= 1.16.0（亦涵蓋 Forgejo >= 1.16 / >= 7.x），缺失或過舊直接 fail closed。
+    const versionRes = await this.requestJson('GET', '/api/v1/version');
+    if (!isPlainObject(versionRes.data) || typeof versionRes.data.version !== 'string') {
+      throw new OperationError('github');
+    }
+    const match = /^v?(\d+)\.(\d+)/.exec(versionRes.data.version.trim());
+    if (!match || match[1] === undefined || match[2] === undefined) {
+      throw new OperationError('github');
+    }
+    const major = Number(match[1]);
+    const minor = Number(match[2]);
+    if (
+      !Number.isSafeInteger(major)
+      || !Number.isSafeInteger(minor)
+      || !(major > 1 || (major === 1 && minor >= 16))
+    ) {
+      throw new OperationError('github');
+    }
+  }
+
   public async mergeHeadLocked(
     target: string,
     number: number,
@@ -426,6 +453,8 @@ export class GiteaForgeAdapter extends GiteaForgeReader implements AsyncForgeAda
     const repo = validateRepositoryPath('gitea', target);
     const prNumber = integer(number, 'number');
     const headSha = sha(expectedHead, 'expectedHead');
+
+    await this.assertSupportsHeadCommitLock();
 
     try {
       await this.requestJson('POST', `/api/v1/repos/${repo}/pulls/${prNumber}/merge`, {

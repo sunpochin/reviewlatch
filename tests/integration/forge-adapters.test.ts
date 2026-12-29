@@ -4,6 +4,7 @@ import { assertNoSmuggledHostFlag, buildGhEnv, GhesForgeAdapter, GhesForgeReader
 import { ForgeContractError, GiteaForgeAdapter, GiteaForgeReader } from '../../src/adapters/gitea.ts';
 import { GitLabForgeAdapter, GitLabForgeReader } from '../../src/adapters/gitlab.ts';
 import { evaluate } from '../../src/gate.ts';
+import { OperationError } from '../../src/github.ts';
 import { InputError, object, parseStrictJson, UNKNOWN_COMMIT_SHA } from '../../src/model.ts';
 import { parsePolicy } from '../../src/policy.ts';
 
@@ -181,6 +182,124 @@ describe('GitLab ForgeReader & ForgeAdapter', () => {
     expect(putPayload?.auto_merge).toBe(false);
     expect(putPayload?.should_remove_source_branch).toBe(false);
   });
+
+  test('fails closed on missing or non-boolean GitLab discussion resolvable metadata and on rev2 draft/mergeable/mergeState/isCrossRepo flips', async () => {
+    for (const badNotes of [
+      [{ id: 11, resolved: false, position: { new_path: 'src/app.ts' } }],
+      [{ id: 12, resolvable: 'true', resolved: false, position: { new_path: 'src/app.ts' } }],
+      [{ id: 13, system: true, body: 'changed target branch' }],
+    ]) {
+      const badDiscussionReader = new GitLabForgeReader({
+        host: 'gitlab.corp.example',
+        allowedHosts: ['gitlab.corp.example'],
+        transport: async ({ method, path }) => {
+          if (method === 'GET' && path === '/api/v4/projects/acme-corp%2Fbilling-api') {
+            return {
+              status: 200,
+              headers: {},
+              body: JSON.stringify({
+                path_with_namespace: 'acme-corp/billing-api',
+                web_url: 'https://gitlab.corp.example/acme-corp/billing-api',
+              }),
+            };
+          }
+          if (method === 'GET' && path === '/api/v4/projects/acme-corp%2Fbilling-api/merge_requests/5') {
+            return {
+              status: 200,
+              headers: {},
+              body: JSON.stringify({
+                iid: 5,
+                state: 'opened',
+                draft: false,
+                sha: HEAD_SHA,
+                diff_refs: { head_sha: HEAD_SHA, base_sha: BASE_SHA },
+                source_branch: 'feat/gl',
+                target_branch: 'main',
+                source_project_id: 10,
+                target_project_id: 10,
+                has_conflicts: false,
+                detailed_merge_status: 'mergeable',
+                merge_commit_sha: null,
+                web_url: 'https://gitlab.corp.example/acme-corp/billing-api/-/merge_requests/5',
+                author: { username: 'bob-author' },
+                updated_at: '2026-12-28T10:00:00Z',
+                reviewers: [],
+              }),
+            };
+          }
+          if (method === 'GET' && path.includes('/discussions')) {
+            return {
+              status: 200,
+              headers: { 'x-next-page': '' },
+              body: JSON.stringify([{ id: 'd1', notes: badNotes }]),
+            };
+          }
+          if (method === 'GET' && path.includes('/approvals')) {
+            return { status: 200, headers: {}, body: JSON.stringify({ approved_by: [] }) };
+          }
+          return { status: 200, headers: { 'x-next-page': '' }, body: '[]' };
+        },
+      });
+
+      await expect(
+        badDiscussionReader.collectSnapshot('acme-corp/billing-api', 5, null, { includeDependents: false }),
+      ).rejects.toMatchObject({ name: 'OperationError', code: 'github' });
+    }
+
+    // rev2 雙次讀取期間若 MR 被標為草稿（draft: true / detailed_merge_status: 'draft_status'），必須拋出 OperationError('changed')
+    let mrReadCount = 0;
+    const raceReader = new GitLabForgeReader({
+      host: 'gitlab.corp.example',
+      allowedHosts: ['gitlab.corp.example'],
+      transport: async ({ method, path }) => {
+        if (method === 'GET' && path === '/api/v4/projects/acme-corp%2Fbilling-api') {
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify({
+              path_with_namespace: 'acme-corp/billing-api',
+              web_url: 'https://gitlab.corp.example/acme-corp/billing-api',
+            }),
+          };
+        }
+        if (method === 'GET' && path === '/api/v4/projects/acme-corp%2Fbilling-api/merge_requests/5') {
+          mrReadCount += 1;
+          // collectSnapshot 會先呼叫 fetchProjectAndMr (1) + readRevision rev1 (2)，結尾再呼叫 readRevision rev2 (3)
+          const flippedToDraft = mrReadCount >= 3;
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify({
+              iid: 5,
+              state: 'opened',
+              draft: flippedToDraft,
+              sha: HEAD_SHA,
+              diff_refs: { head_sha: HEAD_SHA, base_sha: BASE_SHA },
+              source_branch: 'feat/gl',
+              target_branch: 'main',
+              source_project_id: 10,
+              target_project_id: 10,
+              has_conflicts: false,
+              detailed_merge_status: flippedToDraft ? 'draft_status' : 'mergeable',
+              merge_commit_sha: null,
+              web_url: 'https://gitlab.corp.example/acme-corp/billing-api/-/merge_requests/5',
+              author: { username: 'bob-author' },
+              updated_at: '2026-12-28T10:00:00Z',
+              reviewers: [],
+            }),
+          };
+        }
+        if (method === 'GET' && path.includes('/approvals')) {
+          return { status: 200, headers: {}, body: JSON.stringify({ approved_by: [] }) };
+        }
+        return { status: 200, headers: { 'x-next-page': '' }, body: '[]' };
+      },
+    });
+
+    await expect(
+      raceReader.collectSnapshot('acme-corp/billing-api', 5, null, { includeDependents: false }),
+    ).rejects.toMatchObject({ name: 'OperationError', code: 'changed' });
+  });
 });
 
 describe('Gitea ForgeReader & ForgeAdapter', () => {
@@ -218,6 +337,9 @@ describe('Gitea ForgeReader & ForgeAdapter', () => {
       host: 'gitea.acme.corp',
       allowedHosts: ['gitea.acme.corp'],
       transport: async ({ method, path, body }) => {
+        if (method === 'GET' && path === '/api/v1/version') {
+          return { status: 200, headers: {}, body: JSON.stringify({ version: '1.22.0' }) };
+        }
         if (method === 'GET' && path.endsWith('/pulls/3')) {
           return {
             status: 200,
@@ -367,5 +489,79 @@ describe('Gitea ForgeReader & ForgeAdapter', () => {
         readerMalformed.collectSnapshot('acme-corp/edge-proxy', 9, policy, { includeDependents: false }),
       ).rejects.toThrow(ForgeContractError);
     }
+  });
+
+  test('rejects Gitea < 1.16.0 or malformed /api/v1/version BEFORE sending any merge POST, and detects rev2 draft/mergeable flips', async () => {
+    for (const badVersionBody of [
+      JSON.stringify({ version: '1.15.11' }),
+      JSON.stringify({ version: 'v1.15.99' }),
+      JSON.stringify({ version: 'unknown' }),
+      JSON.stringify({}),
+    ]) {
+      let mergePostCount = 0;
+      const legacyAdapter = new GiteaForgeAdapter({
+        host: 'gitea.acme.corp',
+        allowedHosts: ['gitea.acme.corp'],
+        transport: async ({ method, path }) => {
+          if (method === 'GET' && path === '/api/v1/version') {
+            return { status: 200, headers: {}, body: badVersionBody };
+          }
+          if (method === 'POST' && path.endsWith('/merge')) {
+            mergePostCount += 1;
+            return { status: 200, headers: {}, body: '' };
+          }
+          return { status: 404, headers: {}, body: '{}' };
+        },
+      });
+
+      await expect(
+        legacyAdapter.mergeHeadLocked('acme-corp/edge-proxy', 3, HEAD_SHA, 'squash'),
+      ).rejects.toThrow(OperationError);
+      await expect(
+        legacyAdapter.mergeHeadLocked('acme-corp/edge-proxy', 3, HEAD_SHA, 'squash'),
+      ).rejects.toMatchObject({ code: 'github' });
+      expect(mergePostCount).toBe(0);
+    }
+
+    // rev2 雙次讀取期間若 PR 轉為草稿（draft: true）或可合併狀態翻轉，必須拋出 OperationError('changed')
+    let prReads = 0;
+    const giteaRaceReader = new GiteaForgeReader({
+      host: 'gitea.acme.corp',
+      allowedHosts: ['gitea.acme.corp'],
+      transport: async ({ path }) => {
+        if (path.endsWith('/pulls/9')) {
+          prReads += 1;
+          const flippedDraft = prReads >= 3;
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify({
+              number: 9,
+              state: 'open',
+              merged: false,
+              draft: flippedDraft,
+              mergeable: true,
+              user: { login: 'bob-author' },
+              html_url: 'https://gitea.acme.corp/acme-corp/edge-proxy/pulls/9',
+              head: { sha: HEAD_SHA, ref: 'feat/gt-race', repo_id: 1 },
+              base: {
+                sha: BASE_SHA,
+                ref: 'main',
+                repo_id: 1,
+                repo: {
+                  full_name: 'acme-corp/edge-proxy',
+                  html_url: 'https://gitea.acme.corp/acme-corp/edge-proxy',
+                },
+              },
+            }),
+          };
+        }
+        return { status: 200, headers: { 'x-total-count': '0' }, body: '[]' };
+      },
+    });
+
+    await expect(
+      giteaRaceReader.collectSnapshot('acme-corp/edge-proxy', 9, null, { includeDependents: false }),
+    ).rejects.toMatchObject({ name: 'OperationError', code: 'changed' });
   });
 });

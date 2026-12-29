@@ -649,6 +649,10 @@ export class GitHubAppClient {
       }
       expectedBase = expectedBaseShaOrPrefix.toLowerCase();
     }
+    // 缺少來自 merge_group.base_sha 或 head_ref 的基準雜湊／前綴時無法驗證基準分支父節點綁定，必須直接 fail closed 為 unverified。
+    if (expectedBase === null) {
+      return 'unverified';
+    }
 
     // 驗證合成 merge_group 提交之父節點與目標 PR HEAD 的權威綁定，避免 PR force-push 後以新核准認證舊佇列提交。
     const commitObj = object(await this.getRestJson(`/repos/${repo}/commits/${mgSha}`, authToken), 'merge_group.commit');
@@ -1141,7 +1145,11 @@ class GitHubAppForgeReader implements AsyncForgeReader {
       );
       for (const dep of depRows) {
         const depNum = integer(dep.number, 'dep.number', 1);
-        if (depNum !== prNumber) dependents.push(depNum);
+        if (depNum === prNumber) continue;
+        if (isPlainObject(dep.base) && typeof dep.base.ref === 'string' && dep.base.ref !== rev1.headBranch) {
+          continue;
+        }
+        dependents.push(depNum);
       }
     }
 

@@ -246,7 +246,8 @@ export class GiteaForgeReader implements AsyncForgeReader {
     else throw new OperationError('github');
 
     const title = typeof pr.title === 'string' ? pr.title : '';
-    const draft = typeof pr.draft === 'boolean' ? pr.draft : /^WIP:/i.test(title);
+    // Gitea 1.24+ 原生回傳布林 pr.draft；一旦欄位存在就必須嚴格為 boolean（拒絕 "true"/1/null 退回標題正則而誤放行草稿），僅在舊版完全省略欄位時回退檢查 WIP: 前綴。
+    const draft = pr.draft !== undefined ? boolean(pr.draft, 'pr.draft') : /^WIP:/i.test(title);
     const headRepoId = headObj.repo_id;
     const baseRepoId = baseObj.repo_id;
     const isCrossRepo = typeof headRepoId !== 'number' || typeof baseRepoId !== 'number' || headRepoId !== baseRepoId;
@@ -325,6 +326,10 @@ export class GiteaForgeReader implements AsyncForgeReader {
       const login = assertAsciiLogin(rUser.login, 'review.user.login');
       const at = nonBlankString(r.submitted_at, 'review.submitted_at');
       if (parseIsoInstant(at, { allowSubMsNonZero: true }) === null) throw new OperationError('github');
+      // Gitea PullReview.stale 必為明確布林值；缺漏或非布林型別（如 "true"/1/null）一律以契約錯誤 fail closed，避免過期核准被當成覆蓋最新 HEAD。
+      if (typeof r.stale !== 'boolean') {
+        throw new ForgeContractError('gitea', 'review.stale');
+      }
       // 嚴格保留 null -> UNKNOWN_COMMIT_SHA 與 stale === true 無法覆蓋目前 head 的規則，且絕不丟棄 REQUEST_CHANGES。
       let commit: string;
       if (r.commit_id === null) {

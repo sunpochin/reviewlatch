@@ -3606,6 +3606,30 @@ describe('Server-Gate Webhook, Outbox, Two-Phase Fencing, GraphQL Threads & Poli
         },
       });
       await expect(dupRepoClient.listInstallationRepositories()).rejects.toMatchObject({ name: 'OperationError' });
+
+      // verifyMergeGroupCommitBinding 缺少 expectedBaseShaOrPrefix（null/undefined/''）時，對 2-parent merge commit 亦須 fail closed 回傳 'unverified'。
+      const nullBaseClient = new GitHubAppClient({
+        appId: OWN_APP_ID,
+        privateKeyPem: TEST_PEM,
+        transport: async () => ({
+          status: 200,
+          headers: {},
+          body: JSON.stringify({
+            sha: MERGE_GROUP_SHA,
+            parents: [{ sha: BASE_SHA }, { sha: HEAD_SHA }],
+          }),
+        }),
+      });
+      expect(
+        await nullBaseClient.verifyMergeGroupCommitBinding(
+          'acme-corp/billing',
+          42,
+          MERGE_GROUP_SHA,
+          null,
+          HEAD_SHA,
+          'tok',
+        ),
+      ).toBe('unverified');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

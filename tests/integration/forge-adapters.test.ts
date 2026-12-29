@@ -561,6 +561,7 @@ describe('Gitea ForgeReader & ForgeAdapter', () => {
               {
                 id: 101,
                 state: 'APPROVED',
+                stale: false,
                 comments_count: 2,
                 commit_id: HEAD_SHA,
                 submitted_at: '2026-12-28T10:00:00Z',
@@ -738,6 +739,7 @@ describe('Gitea ForgeReader & ForgeAdapter', () => {
             const fiftyReviews = Array.from({ length: 50 }, (_, idx) => ({
               id: idx + 1,
               state: 'COMMENTED',
+              stale: false,
               comments_count: 0,
               commit_id: HEAD_SHA,
               submitted_at: '2026-12-28T10:00:00Z',
@@ -758,6 +760,7 @@ describe('Gitea ForgeReader & ForgeAdapter', () => {
                 {
                   id: 51,
                   state: 'COMMENTED',
+                  stale: false,
                   comments_count: 0,
                   commit_id: HEAD_SHA,
                   submitted_at: '2026-12-28T10:01:00Z',
@@ -864,6 +867,177 @@ describe('Gitea ForgeReader & ForgeAdapter', () => {
         }),
       });
       expect(() => ghesReader.readRevision('acme-corp/billing', 5)).toThrow(InputError);
+    }
+
+    // GitLab requested_changes 時間戳無效或 reviewers 非陣列時必須拋出 ForgeContractError，防止 src/gate.ts 靜默略過。
+    for (const badMrPatch of [
+      { reviewers: 'not-an-array', updated_at: '2026-12-28T09:00:00Z' },
+      { reviewers: null, updated_at: '2026-12-28T09:00:00Z' },
+      { reviewers: [{ username: 'alice-reviewer', state: 'requested_changes' }], updated_at: 'not-a-timestamp' },
+      { reviewers: [{ username: 'alice-reviewer', state: 'requested_changes' }], updated_at: '2026-02-30T00:00:00Z' },
+    ]) {
+      const glBadRevReader = new GitLabForgeReader({
+        host: 'gitlab.corp.example',
+        allowedHosts: ['gitlab.corp.example'],
+        transport: async ({ method, path }) => {
+          if (method === 'GET' && path.endsWith('/projects/acme-corp%2Fbilling')) {
+            return {
+              status: 200,
+              headers: {},
+              body: JSON.stringify({
+                id: 7,
+                path_with_namespace: 'acme-corp/billing',
+                web_url: 'https://gitlab.corp.example/acme-corp/billing',
+              }),
+            };
+          }
+          if (method === 'GET' && path === '/api/v4/projects/acme-corp%2Fbilling/merge_requests/5') {
+            return {
+              status: 200,
+              headers: {},
+              body: JSON.stringify({
+                iid: 5,
+                state: 'opened',
+                draft: false,
+                sha: HEAD_SHA,
+                source_branch: 'feat/x',
+                target_branch: 'main',
+                source_project_id: 7,
+                target_project_id: 7,
+                has_conflicts: false,
+                detailed_merge_status: 'mergeable',
+                merge_commit_sha: null,
+                web_url: 'https://gitlab.corp.example/acme-corp/billing/-/merge_requests/5',
+                author: { username: 'bob-author' },
+                created_at: '2026-12-28T01:00:00Z',
+                updated_at: badMrPatch.updated_at,
+                reviewers: badMrPatch.reviewers,
+                diff_refs: { base_sha: BASE_SHA, head_sha: HEAD_SHA },
+              }),
+            };
+          }
+          if (method === 'GET' && path.includes('/approvals')) {
+            return { status: 200, headers: {}, body: JSON.stringify({ approved_by: [] }) };
+          }
+          return { status: 200, headers: { 'x-next-page': '' }, body: '[]' };
+        },
+      });
+      await expect(
+        glBadRevReader.collectSnapshot('acme-corp/billing', 5, null, { includeDependents: false }),
+      ).rejects.toThrow(ForgeContractError);
+    }
+
+    // Gitea review.stale 必須為明確布林值，且 stale: true 的 APPROVED 必須降級為 UNKNOWN_COMMIT_SHA；pr.draft 非布林時必須拋出 InputError。
+    const giteaPolicy = parsePolicy({
+      schemaVersion: 1,
+      baseBranches: ['main'],
+      releaseBranches: [],
+      requiredChecks: [{ name: 'ci/gitea', appId: null }],
+      review: { kind: 'approval', logins: ['alice-reviewer'], minimum: 1 },
+      mergeMethod: 'squash',
+    });
+    const mkGiteaPrBody = (draftVal: unknown, title = 'feat: normal title') =>
+      JSON.stringify({
+        number: 12,
+        title,
+        state: 'open',
+        merged: false,
+        ...(draftVal === 'OMIT' ? {} : { draft: draftVal }),
+        mergeable: true,
+        user: { login: 'bob-author' },
+        html_url: 'https://gitea.acme.corp/acme-corp/edge-proxy/pulls/12',
+        head: { sha: HEAD_SHA, ref: 'feat/gt-stale', repo_id: 1 },
+        base: {
+          sha: BASE_SHA,
+          ref: 'main',
+          repo_id: 1,
+          repo: { full_name: 'acme-corp/edge-proxy', html_url: 'https://gitea.acme.corp/acme-corp/edge-proxy' },
+        },
+      });
+
+    for (const badDraft of ['true', 'false', 1, null]) {
+      const badDraftReader = new GiteaForgeReader({
+        host: 'gitea.acme.corp',
+        allowedHosts: ['gitea.acme.corp'],
+        transport: async () => ({ status: 200, headers: {}, body: mkGiteaPrBody(badDraft) }),
+      });
+      await expect(badDraftReader.readRevision('acme-corp/edge-proxy', 12)).rejects.toThrow(InputError);
+    }
+    const legacyWipReader = new GiteaForgeReader({
+      host: 'gitea.acme.corp',
+      allowedHosts: ['gitea.acme.corp'],
+      transport: async () => ({ status: 200, headers: {}, body: mkGiteaPrBody('OMIT', 'WIP: legacy draft') }),
+    });
+    expect((await legacyWipReader.readRevision('acme-corp/edge-proxy', 12)).draft).toBe(true);
+
+    const staleApprovedReader = new GiteaForgeReader({
+      host: 'gitea.acme.corp',
+      allowedHosts: ['gitea.acme.corp'],
+      transport: async ({ path }) => {
+        if (path.endsWith('/pulls/12')) return { status: 200, headers: {}, body: mkGiteaPrBody(false) };
+        if (path.includes('/pulls/12/reviews')) {
+          return {
+            status: 200,
+            headers: { 'x-total-count': '1' },
+            body: JSON.stringify([
+              {
+                id: 1,
+                state: 'APPROVED',
+                stale: true,
+                comments_count: 0,
+                commit_id: HEAD_SHA,
+                submitted_at: '2026-12-28T10:00:00Z',
+                body: 'stale approval',
+                user: { login: 'alice-reviewer' },
+              },
+            ]),
+          };
+        }
+        if (path.includes('/statuses')) {
+          return {
+            status: 200,
+            headers: { 'x-total-count': '1' },
+            body: JSON.stringify([{ context: 'ci/gitea', status: 'success' }]),
+          };
+        }
+        return { status: 200, headers: { 'x-total-count': '0' }, body: '[]' };
+      },
+    });
+    const staleSnap = await staleApprovedReader.collectSnapshot('acme-corp/edge-proxy', 12, giteaPolicy, {
+      includeDependents: false,
+    });
+    expect(evaluate(staleSnap, giteaPolicy, { purpose: 'review' }).ready).toBe(false);
+
+    for (const badStale of ['true', 1, null, undefined]) {
+      const badStaleReader = new GiteaForgeReader({
+        host: 'gitea.acme.corp',
+        allowedHosts: ['gitea.acme.corp'],
+        transport: async ({ path }) => {
+          if (path.endsWith('/pulls/12')) return { status: 200, headers: {}, body: mkGiteaPrBody(false) };
+          if (path.includes('/pulls/12/reviews')) {
+            return {
+              status: 200,
+              headers: { 'x-total-count': '1' },
+              body: JSON.stringify([
+                {
+                  id: 1,
+                  state: 'APPROVED',
+                  ...(badStale === undefined ? {} : { stale: badStale }),
+                  comments_count: 0,
+                  commit_id: HEAD_SHA,
+                  submitted_at: '2026-12-28T10:00:00Z',
+                  body: 'malformed stale',
+                  user: { login: 'alice-reviewer' },
+                },
+              ]),
+            };
+          }
+          return { status: 200, headers: { 'x-total-count': '0' }, body: '[]' };
+        },
+      });
+      await expect(
+        badStaleReader.collectSnapshot('acme-corp/edge-proxy', 12, giteaPolicy, { includeDependents: false }),
+      ).rejects.toMatchObject({ name: 'ForgeContractError', field: 'review.stale' });
     }
   });
 });

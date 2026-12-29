@@ -360,18 +360,25 @@ export class GitLabForgeReader implements AsyncForgeReader {
       }
     }
 
-    // 檢查變更要求（reviewers[].state === 'requested_changes'）與有 commit SHA 綁定之核准。
+    // 檢查變更要求（reviewers[].state === 'requested_changes'）與有 commit SHA 綁定之核准；非陣列型別或畸形時間戳必須 fail closed，防止 src/gate.ts 靜默略過無效時間戳。
+    if (mr.reviewers !== undefined && !Array.isArray(mr.reviewers)) {
+      throw new ForgeContractError('gitlab', 'mr.reviewers');
+    }
     if (Array.isArray(mr.reviewers)) {
       for (const rawRev of mr.reviewers) {
         const r = object(rawRev, 'mr.reviewer');
         if (r.state === 'requested_changes') {
           const login = assertAsciiLogin(r.username, 'reviewer.username');
+          const changeAt = nonBlankString(mr.updated_at ?? mr.created_at, 'mr.updated_at');
+          if (parseIsoInstant(changeAt, { allowSubMsNonZero: true }) === null) {
+            throw new ForgeContractError('gitlab', 'mr.updated_at');
+          }
           reviews.push({
             login,
             state: 'CHANGES_REQUESTED',
             commit: rev1.head,
             body: '',
-            at: nonBlankString(mr.updated_at ?? mr.created_at, 'mr.updated_at'),
+            at: changeAt,
           });
         }
       }

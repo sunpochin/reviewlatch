@@ -111,12 +111,12 @@ export class GhesForgeReader implements ForgeReader {
     target: string,
     number: number,
     policy: Policy | null,
-    opts: SnapshotCollectOptions,
+    _opts: SnapshotCollectOptions,
   ): Snapshot {
     const repo = validateRepositoryPath('github', target);
     const prNumber = integer(number, 'number');
     if (!policy) throw new InputError('policy');
-    return collectSnapshot(this.run, repo, prNumber, policy, opts);
+    return collectSnapshot(this.run, repo, prNumber, policy);
   }
 }
 

@@ -2234,3 +2234,183 @@ test('handles escaped space before #, YAML decoded backslash-newline continuatio
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('fails closed on missing or JSON-null empirical summary, multiline shell quotes, escaped leading backticks, and Action flow/quoted with mappings', () => {
+  const dir = createCleanSyntheticRepo();
+  try {
+    writeFixture(
+      dir,
+      'package.json',
+      JSON.stringify({ name: 'synthetic-round3', private: true, scripts: { test: 'bun test' } }),
+    );
+    writeFixture(
+      dir,
+      'src/cli.ts',
+      [
+        '/* 檔案用途：合成 CLI 入口；所在層：CLI；主要關聯：package.json。 */',
+        'const VALUE_FLAGS = new Set(["--config"]);',
+        'export function parse(argv: string[]) {',
+        '  const result = { command: argv[0] ?? "" };',
+        '  if (!["check"].includes(result.command)) throw new Error("cmd");',
+        '  return { result, VALUE_FLAGS };',
+        '}',
+      ].join('\n'),
+    );
+    writeFixture(
+      dir,
+      'action.yml',
+      '# 檔案用途：合成 Action；所在層：根目錄；主要關聯：package.json。\ninputs:\n  repository:\n    required: true\n',
+    );
+    writeFixture(
+      dir,
+      'docs/empirical-150-audit.md',
+      '<!-- 檔案用途：合成實證報告；所在層：研究文件；主要關聯：README.md。 -->\n# Empirical\n',
+    );
+    writeFixture(
+      dir,
+      'README.md',
+      [
+        '<!-- 檔案用途：合成英文專案入口；所在層：根目錄；主要關聯：docs/adversarial-benchmark.md。 -->',
+        '# Synthetic Repo',
+        '',
+        '![Adversarial](https://img.shields.io/badge/adversarial%20benchmark-374%2F374%20pass%20(0%25%20FP)-10b981?style=flat-square)',
+        '',
+        '[繁體中文](README.zh-TW.md) · [Security](docs/security.md) · [Benchmark](docs/adversarial-benchmark.md) · [Jump](#hardened-against-374-adversarial--control-cases)',
+        '',
+        '> - **57.7%** (1,720 / 2,980) had gaps; see [report](docs/empirical-150-audit.md).',
+        '',
+        '## Hardened Against 374 Adversarial & Control Cases',
+        '',
+        'Up to **374/374 passing adversarial and benign control cases**.',
+      ].join('\n'),
+    );
+
+    // 1. 缺漏 docs/data/empirical-150-summary.json 時必須對 README 實證區塊回報 ORPHAN_DOC_METRIC（覆蓋全部六語文案）。
+    for (const locale of SUPPORTED_LOCALES) {
+      const missingEmpReport = runGardenCheck(dir, locale);
+      expect(missingEmpReport.ok).toBe(false);
+      expect(
+        missingEmpReport.findings.some(
+          (f: { code: string; path: string; line: number; message: string }) =>
+            f.code === 'ORPHAN_DOC_METRIC' && f.path === 'README.md' && f.line === 8 && f.message.length > 0,
+        ),
+      ).toBe(true);
+    }
+
+    // 2. docs/data/empirical-150-summary.json 內容為合法 JSON `null` 時不可靜默放行。
+    writeFixture(dir, 'docs/data/empirical-150-summary.json', 'null\n');
+    const nullEmpReport = runGardenCheck(dir);
+    expect(nullEmpReport.ok).toBe(false);
+    expect(
+      nullEmpReport.findings.some(
+        (f: { code: string; path: string }) =>
+          f.code === 'ORPHAN_DOC_METRIC' && f.path === 'docs/data/empirical-150-summary.json',
+      ),
+    ).toBe(true);
+
+    // 補回合法 empirical summary 後驗證其餘四項解析修補。
+    writeFixture(
+      dir,
+      'docs/data/empirical-150-summary.json',
+      JSON.stringify({
+        studyScope: { totalMergedPrs: 2980 },
+        aggregate: {
+          flaggedExcludingChecks: 1720,
+          cleanExcludingChecks: 1260,
+          flaggedMerged: 2500,
+          cleanMerged: 480,
+          unresolvedThreadsPrs: 300,
+          approvedWithUnresolvedThreads: 120,
+        },
+      }),
+    );
+
+    writeFixture(
+      dir,
+      'docs/multiline-quotes-and-backticks.md',
+      [
+        '<!-- 檔案用途：驗證跨行引號奇偶性、跳脫前導反引號與大小寫無關 Action with 解析；所在層：測試文件；主要關聯：scripts/garden-check.mjs。 -->',
+        '# Edge Cases',
+        '',
+        'Escaped first backtick before code span: \\``bun run missing-escaped-tick` and \\```[ignored](nope.md)``',
+        '',
+        '```sh',
+        'echo "line1',
+        'bun run literal-inside-multiline-dq',
+        'line3" && bun run missing-after-multiline-dq',
+        'reviewlatch check \\',
+        "  --config 'cfg-line1",
+        "cfg-line2' \\",
+        '  --bad-multiline-flag',
+        '```',
+      ].join('\n'),
+    );
+
+    writeFixture(
+      dir,
+      '.github/workflows/action-edge-cases.yml',
+      [
+        '# 檔案用途：驗證大小寫無關 uses、單行／跨行 flow with 與引號包覆鍵名；所在層：測試工作流；主要關聯：scripts/garden-check.mjs。',
+        'name: Action Edge Cases',
+        'on: push',
+        'jobs:',
+        '  verify:',
+        '    runs-on: ubuntu-latest',
+        '    steps:',
+        '      - uses: SunPoChin/ReviewLatch@v1',
+        '        with: { repository: owner/repo, "bad-flow-dq": 1, \'bad-flow-sq\': { nested_ok: 2 }, bare-bad: true }',
+        '      - uses: SUNPOCHIN/REVIEWLATCH@main',
+        '        with:',
+        '          "quoted-block-bad": yes',
+        "          'single-quoted-bad': yes",
+      ].join('\n'),
+    );
+
+    const report = runGardenCheck(dir);
+    expect(report.ok).toBe(false);
+
+    const brokenLinks = report.findings.filter((f: { code: string }) => f.code === 'BROKEN_RELATIVE_LINK');
+    expect(brokenLinks).toEqual([]);
+
+    const scriptDrifts = report.findings
+      .filter((f: { code: string }) => f.code === 'DOC_SCRIPT_DRIFT')
+      .map((f: { path: string; line: number; params?: { script?: string } }) => ({
+        path: f.path,
+        line: f.line,
+        script: f.params?.script,
+      }));
+    expect(scriptDrifts).toEqual([
+      { path: 'docs/multiline-quotes-and-backticks.md', line: 4, script: 'missing-escaped-tick' },
+      { path: 'docs/multiline-quotes-and-backticks.md', line: 9, script: 'missing-after-multiline-dq' },
+    ]);
+
+    const cliDrifts = report.findings
+      .filter((f: { code: string }) => f.code === 'DOC_CLI_DRIFT')
+      .map((f: { path: string; line: number; params?: { subcommand?: string; flag?: string } }) => ({
+        path: f.path,
+        line: f.line,
+        subcommand: f.params?.subcommand,
+        flag: f.params?.flag,
+      }));
+    expect(cliDrifts).toEqual([
+      { path: 'docs/multiline-quotes-and-backticks.md', line: 10, subcommand: 'check', flag: '--bad-multiline-flag' },
+    ]);
+
+    const actionDrifts = report.findings
+      .filter((f: { code: string }) => f.code === 'DOC_ACTION_INPUT_DRIFT')
+      .map((f: { path: string; line: number; params?: { input?: string } }) => ({
+        path: f.path,
+        line: f.line,
+        input: f.params?.input,
+      }));
+    expect(actionDrifts).toEqual([
+      { path: '.github/workflows/action-edge-cases.yml', line: 9, input: 'bad-flow-dq' },
+      { path: '.github/workflows/action-edge-cases.yml', line: 9, input: 'bad-flow-sq' },
+      { path: '.github/workflows/action-edge-cases.yml', line: 9, input: 'bare-bad' },
+      { path: '.github/workflows/action-edge-cases.yml', line: 12, input: 'quoted-block-bad' },
+      { path: '.github/workflows/action-edge-cases.yml', line: 13, input: 'single-quoted-bad' },
+    ]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

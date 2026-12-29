@@ -249,6 +249,22 @@ const messages = {
     ko: '리뷰 스레드 증빙이 불완전합니다.',
     es: 'La evidencia de los hilos de revisión está incompleta.',
   },
+  externalHumanComment: {
+    en: 'An unacknowledged external human or ambiguous-author comment requires review.',
+    zh: '仍有未確認的外部人員或身分不明留言需要人工審查。',
+    id: 'Ada komentar dari pihak eksternal atau penulis yang tidak jelas yang perlu ditinjau.',
+    ja: '未確認の外部の人物または投稿者不明のコメントがあり、レビューが必要です。',
+    ko: '확인되지 않은 외부 사용자 또는 작성자 불명 댓글이 있어 검토가 필요합니다.',
+    es: 'Un comentario externo sin confirmar o de autor ambiguo requiere revisión.',
+  },
+  externalCommentsIncomplete: {
+    en: 'External comment evidence is incomplete or invalid.',
+    zh: '外部留言的證據不完整或格式無效。',
+    id: 'Bukti komentar eksternal tidak lengkap atau tidak valid.',
+    ja: '外部コメントの証跡が不完全または無効です。',
+    ko: '외부 댓글 증빙이 불완전하거나 유효하지 않습니다.',
+    es: 'La evidencia de comentarios externos está incompleta o no es válida.',
+  },
   dependents: {
     en: 'Other open PRs depend on this branch; handle the stack before merging.',
     zh: '其他開啟的 PR 依賴此分支，請先處理疊接順序。',

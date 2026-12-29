@@ -13,6 +13,7 @@ Use [the example](../examples/reviewlatch.json) as a starting point. JSON does n
 | `review.logins` | Trusted GitHub logins, case-insensitive. PR authors cannot count as their own reviewer. |
 | `review.minimum` | Number of distinct trusted reviewers, at least one. |
 | `mergeMethod` | `merge`, `squash`, or `rebase`; the repository must allow it. |
+| `externalComments` | Optional opt-in gate for external human / ambiguous-author comments outside inline review threads (`enabled`, `trustedLogins`, `allowlistedBots`, `includeLinkedIssues`, optional `acknowledgedIds`). |
 
 Unknown policy keys and missing fields are errors. `requiredChecks[].appId` must be an explicit positive integer or `null`. An integer pins the app; `null` intentionally accepts any producer with that name, including classic commit statuses. Prefer pinned apps. Duplicate matching results must all succeed. `reviewlatch/` contexts cannot be configured as required checks inside this policy.
 
@@ -24,6 +25,16 @@ Unknown policy keys and missing fields are errors. `requiredChecks[].appId` must
 
 - Every qualifying review must match the bot's clean summary format (`## Code Review` with non-empty active body, no `Summary of Findings` blockers, no `critical`/`high`/`medium` severity badges or `Merge Readiness` blocking statements, and matching `**Reviewed commit:**` when stated for `gemini`; single `**Actionable comments posted: 0**` with `outsideDiffCount === 0`, complete batch publication, and no conflicting commit SHA for `coderabbit`; `bhfs`/`bhrv` markers or `## Claude Code Review` with no `🔴`/blocking findings or `**Nothing blocking.**` for `claude`; `<!-- ccr-overview-v2 -->` with `Approval recommended` + `**No open issues**`, or `## Pull request overview` with full `N out of N` file coverage and `no comments` for `copilot`), carry no quota/rate-limit/skipped/failure banner (in either PR reviews or trusted PR issue comments), and have **0 inline pull request review comments** (`inlineCommentCount === 0`) as well as 0 unresolved review threads.
 - Any review with inline comments, missing review/comment correlation IDs, missing `inlineCommentCount`, bare `\r`, or bidi controls is rejected.
+
+`externalComments` is **opt-in** (`enabled: true`) to stay backward compatible with existing policies and collaborator-review workflows where teammates routinely comment on PRs. When omitted or `enabled: false`, no extra GitHub API calls are made and the `Decision` / `Snapshot` shapes stay unchanged. When `enabled: true`:
+
+- `trustedLogins` and `allowlistedBots` are unique lowercase ASCII GitHub login allowlists validated strictly and **never** inherit `review.logins` or the PR author implicitly.
+- A comment is ignored only if its exact prefixed ID is listed in `acknowledgedIds`, or its ASCII login is in `allowlistedBots` with `authorType: "Bot"`, or its ASCII login is in `trustedLogins` with `authorType: "User"`.
+- Every other comment fails closed with `externalHumanComment` (classified as `ambiguous_author` for `null`/deleted authors, non-ASCII logins, `Unknown`/`Mannequin`/`Organization`/`Bot` types, `[bot]` logins without `Bot` type, or `trustedLogins` without `User` type; otherwise `external_human`).
+- Prefixed IDs use `pr_comment:<id>`, `pr_review:<id>`, `pr_inline_comment:<id>`, and `linked_issue_comment:<owner/repo>#<issue>:<id>` (lowercased `owner/repo`) so IDs never collide across sources or cross-repo linked issues.
+- Empty/ASCII-whitespace-only PR review bodies (such as bare `APPROVED` reviews or inline-only review containers) are not duplicated as `pr_review` comments; non-empty bodies (including invisible-only strings such as ZWSP, BOM, LS, PS, or NBSP) are inspected, and inline comments are fetched individually.
+- When `includeLinkedIssues: true`, linked issues are discovered from paginated GraphQL `closingIssuesReferences` unioned with explicit PR body keywords (`Fixes`/`Closes`/`Resolves`/`Refs`/`References`/`Relates to`, including Markdown links `[#N](https://github.com/...)` and bold keywords) parsed outside fenced code blocks, inline code spans, and HTML comments. Comments on each linked issue are fetched via `/repos/<owner>/<repo>/issues/<N>/comments`.
+- Missing or incomplete evidence fails closed with `externalCommentsIncomplete`. The gate applies to both `purpose: "merge"` (`check`, `status`, `merge`) and `purpose: "review"` (`gate`). Historical `audit-history` scans skip live external-comment fetches (`asOfInstant !== undefined`).
 
 `review-post` and `threads` mutation inputs also block accidental `@codex` mentions, `/gemini` bot slash commands (such as `/gemini review`, `/gemini summary`, `/gemini help`, or standalone `/gemini`), and `@coderabbitai` mentions so independent review comments and thread replies do not unexpectedly trigger GitHub bot reruns.
 

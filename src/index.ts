@@ -1,8 +1,17 @@
 /* 檔案用途：公開純函式 API；所在層：套件入口；主要關聯：model、policy、gate、review-loop、history。 */
 export { parseSnapshot, InputError } from './model.ts';
-export type { Snapshot, Review, Check, Thread } from './model.ts';
+export type {
+  Snapshot,
+  Review,
+  Check,
+  Thread,
+  ExternalCommentSource,
+  ExternalCommentAuthorType,
+  ExternalComment,
+  ExternalCommentsEvidence,
+} from './model.ts';
 export { parsePolicy } from './policy.ts';
-export type { Policy, ReviewKind } from './policy.ts';
+export type { Policy, ReviewKind, ExternalCommentsPolicy } from './policy.ts';
 export {
   evaluate,
   currentReviewers,
@@ -37,8 +46,8 @@ export type {
   ClaudeReviewSummary,
   CopilotReviewSummary,
 } from './gate.ts';
-export { inspectPrState, inspectThreads } from './readiness.ts';
-export type { PrState, StatePolicy, StateReason, StateRule } from './readiness.ts';
+export { inspectPrState, inspectThreads, extractLinkedIssueNumbers, inspectExternalComments } from './readiness.ts';
+export type { PrState, StatePolicy, StateReason, StateRule, ExternalCommentBlocker } from './readiness.ts';
 export { checkOutcome, latestChecksByName } from './checks.ts';
 export type { CheckOutcome, CheckRollup } from './checks.ts';
 export {

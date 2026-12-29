@@ -274,3 +274,186 @@ describe('input boundary', () => {
     expect(() => parseSnapshot({ ...snapshot(), head: 'aaaaaaa' })).toThrow();
   });
 });
+
+describe('external comments gate (#49)', () => {
+  const ecPolicy = (overrides: Partial<ReturnType<typeof parsePolicy>['externalComments']> = {}) =>
+    parsePolicy({
+      ...policy(),
+      externalComments: {
+        enabled: true,
+        trustedLogins: ['Maintainer-Example'],
+        allowlistedBots: ['Ci-Bot[bot]'],
+        includeLinkedIssues: true,
+        ...overrides,
+      },
+    });
+
+  const makeComment = (overrides: Record<string, unknown> = {}) => ({
+    id: 'pr_comment:1',
+    source: 'pr_comment',
+    login: 'outside-contributor',
+    authorType: 'User',
+    at: '2026-01-02T01:00:00.000Z',
+    url: 'https://github.com/example/project/pull/7#issuecomment-1',
+    body: 'Please handle empty input.',
+    ...overrides,
+  });
+
+  test('omitting externalComments preserves exact policy, snapshot, and decision shapes', () => {
+    const p = parsePolicy(policy());
+    const s = parseSnapshot(snapshot());
+    expect('externalComments' in p).toBe(false);
+    expect('externalComments' in s).toBe(false);
+    expect(evaluate(s, p)).toEqual({ ready: true, reasons: [], reviewers: ['reviewer-example'] });
+  });
+
+  test('blocks external comments in both merge and review purposes and ignores disabled gate', () => {
+    const s = parseSnapshot({
+      ...snapshot(),
+      externalComments: {
+        complete: true,
+        linkedIssueNumbers: [12],
+        comments: [
+          makeComment({ id: 'pr_comment:1', source: 'pr_comment' }),
+          makeComment({ id: 'pr_review:2', source: 'pr_review', url: 'https://github.com/example/project/pull/7#pullrequestreview-2' }),
+          makeComment({ id: 'pr_inline_comment:3', source: 'pr_inline_comment', url: 'https://github.com/example/project/pull/7#discussion_r3' }),
+          makeComment({ id: 'linked_issue_comment:example/project#12:4', source: 'linked_issue_comment', issueNumber: 12, url: 'https://github.com/example/project/issues/12#issuecomment-4' }),
+        ],
+      },
+    });
+
+    const disabled = ecPolicy({ enabled: false });
+    expect(evaluate(s, disabled)).toEqual({ ready: true, reasons: [], reviewers: ['reviewer-example'] });
+
+    const enabled = ecPolicy();
+    for (const purpose of ['merge', 'review'] as const) {
+      const decision = evaluate({ ...s, checks: purpose === 'review' ? [] : s.checks }, enabled, { purpose });
+      expect(decision.ready).toBe(false);
+      expect(decision.reasons.map((r) => r.code)).toEqual([
+        'externalHumanComment',
+        'externalHumanComment',
+        'externalHumanComment',
+        'externalHumanComment',
+      ]);
+      expect(decision.externalCommentBlockers).toHaveLength(4);
+    }
+
+    // 正向控制：全部皆為信任帳號與 allowlisted bot 時放行且不附帶 blockers。
+    const clean = parseSnapshot({
+      ...snapshot(),
+      externalComments: {
+        complete: true,
+        linkedIssueNumbers: [],
+        comments: [
+          makeComment({ id: 'pr_comment:10', login: 'Maintainer-Example', authorType: 'User' }),
+          makeComment({ id: 'pr_comment:11', login: 'ci-bot[bot]', authorType: 'Bot' }),
+        ],
+      },
+    });
+    expect(evaluate(clean, enabled)).toEqual({ ready: true, reasons: [], reviewers: ['reviewer-example'] });
+  });
+
+  test('never implicitly trusts review.logins or PR author', () => {
+    const s = parseSnapshot({
+      ...snapshot(),
+      externalComments: {
+        complete: true,
+        linkedIssueNumbers: [],
+        comments: [
+          makeComment({ id: 'pr_comment:1', login: 'reviewer-example', authorType: 'User' }),
+          makeComment({ id: 'pr_comment:2', login: 'author-example', authorType: 'User' }),
+        ],
+      },
+    });
+    const decision = evaluate(s, ecPolicy({ trustedLogins: [] }));
+    expect(decision.ready).toBe(false);
+    expect(decision.externalCommentBlockers).toHaveLength(2);
+  });
+
+  test('fails closed on missing/incomplete evidence and malformed JS policy object', () => {
+    expect(evaluate(snapshot(), ecPolicy()).reasons).toEqual([{ code: 'externalCommentsIncomplete' }]);
+    const incomplete = parseSnapshot({
+      ...snapshot(),
+      externalComments: { complete: false, linkedIssueNumbers: [], comments: [] },
+    });
+    expect(evaluate(incomplete, ecPolicy()).reasons).toEqual([{ code: 'externalCommentsIncomplete' }]);
+    const badPolicy = { ...policy(), externalComments: { enabled: 'true' } } as unknown as ReturnType<typeof parsePolicy>;
+    expect(evaluate(snapshot(), badPolicy).reasons).toEqual([{ code: 'externalCommentsIncomplete' }]);
+  });
+
+  test('validates parsePolicy externalComments schema strictly', () => {
+    const parsed = ecPolicy({ acknowledgedIds: ['pr_comment:1'] });
+    expect(parsed.externalComments).toEqual({
+      enabled: true,
+      trustedLogins: ['maintainer-example'],
+      allowlistedBots: ['ci-bot[bot]'],
+      includeLinkedIssues: true,
+      acknowledgedIds: ['pr_comment:1'],
+    });
+    expect(() => parsePolicy({ ...policy(), externalComments: { enabled: 'yes', trustedLogins: [], allowlistedBots: [], includeLinkedIssues: false } })).toThrow();
+    expect(() => parsePolicy({ ...policy(), externalComments: { enabled: true, trustedLogins: [], allowlistedBots: [], includeLinkedIssues: 'false' } })).toThrow();
+    expect(() => parsePolicy({ ...policy(), externalComments: { enabled: true, trustedLogins: ['Alice', 'alice'], allowlistedBots: [], includeLinkedIssues: false } })).toThrow();
+    expect(() => parsePolicy({ ...policy(), externalComments: { enabled: true, trustedLogins: [], allowlistedBots: ['Bot', 'bot'], includeLinkedIssues: false } })).toThrow();
+    expect(() => parsePolicy({ ...policy(), externalComments: { enabled: true, trustedLogins: ['\u212aelvin'], allowlistedBots: [], includeLinkedIssues: false } })).toThrow();
+    expect(() => parsePolicy({ ...policy(), externalComments: { enabled: true, trustedLogins: [], allowlistedBots: [], includeLinkedIssues: false, extra: true } })).toThrow();
+    expect(() => parsePolicy({ ...policy(), externalComments: { enabled: true, trustedLogins: [], allowlistedBots: [], includeLinkedIssues: false, acknowledgedIds: ['ok', 'ok'] } })).toThrow();
+    expect(() => parsePolicy({ ...policy(), externalComments: { enabled: true, trustedLogins: [], allowlistedBots: [], includeLinkedIssues: false, acknowledgedIds: ['bad\u200bid'] } })).toThrow();
+  });
+
+  test('validates parseSnapshot externalComments schema strictly', () => {
+    const valid = {
+      complete: true,
+      linkedIssueNumbers: [5],
+      comments: [makeComment({ id: 'linked_issue_comment:example/project#5:9', source: 'linked_issue_comment', issueNumber: 5, url: 'https://github.com/example/project/issues/5#issuecomment-9' })],
+    };
+    expect(parseSnapshot({ ...snapshot(), externalComments: valid }).externalComments).toEqual(valid);
+
+    // 拒絕多餘鍵、重複 ID、重複 issueNumber、錯誤 URL（http/port/userinfo/非 github.com/控制字元）、隱形字元與錯誤 issueNumber 搭配。
+    expect(() => parseSnapshot({ ...snapshot(), externalComments: { ...valid, extra: 1 } })).toThrow();
+    expect(() => parseSnapshot({ ...snapshot(), externalComments: { ...valid, linkedIssueNumbers: [5, 5] } })).toThrow();
+    expect(() => parseSnapshot({ ...snapshot(), externalComments: { ...valid, comments: [makeComment(), makeComment()] } })).toThrow();
+    expect(() => parseSnapshot({ ...snapshot(), externalComments: { ...valid, comments: [makeComment({ issueNumber: 5 })] } })).toThrow();
+    expect(() => parseSnapshot({ ...snapshot(), externalComments: { ...valid, comments: [makeComment({ source: 'linked_issue_comment' })] } })).toThrow();
+    expect(() => parseSnapshot({ ...snapshot(), externalComments: { ...valid, comments: [makeComment({ id: 'id\u200b1' })] } })).toThrow();
+    expect(() => parseSnapshot({ ...snapshot(), externalComments: { ...valid, comments: [makeComment({ login: 'bad\u202elogin' })] } })).toThrow();
+    for (const badUrl of [
+      'http://github.com/example/project/pull/7#issuecomment-1',
+      'https://github.com:443/example/project/pull/7#issuecomment-1',
+      'https://user:pass@github.com/example/project/pull/7#issuecomment-1',
+      'https://evil.example/example/project/pull/7#issuecomment-1',
+      'https://github.com/',
+      'https://github.com/example/project/pull/7\n',
+      'https://github.com/example/project/pull/7\u009b31m',
+      'https://github.com//',
+      'https://github.com\\example/project/pull/7',
+    ]) {
+      expect(() => parseSnapshot({ ...snapshot(), externalComments: { ...valid, comments: [makeComment({ url: badUrl })] } })).toThrow();
+    }
+    expect(() => parseSnapshot({
+      ...snapshot(),
+      externalComments: {
+        complete: true,
+        linkedIssueNumbers: [],
+        comments: [makeComment({ id: 'linked_issue_comment:example/project#5:9', source: 'linked_issue_comment', issueNumber: 5, url: 'https://github.com/example/project/issues/5#issuecomment-9' })],
+      },
+    })).toThrow();
+    expect(() => parseSnapshot({ ...snapshot(), externalComments: { ...valid, comments: [makeComment({ id: 'pr_comment:1\u001b[31m' })] } })).toThrow();
+    expect(() => parseSnapshot({ ...snapshot(), externalComments: { ...valid, comments: [makeComment({ login: 'ext\u009b' })] } })).toThrow();
+  });
+
+  test('guards against getter TOCTOU on policy.externalComments in evaluate()', () => {
+    let ecReads = 0;
+    const toctouPolicy = {
+      ...policy(),
+      get externalComments() {
+        ecReads++;
+        return ecReads === 1
+          ? { enabled: true, trustedLogins: [], allowlistedBots: [], includeLinkedIssues: true }
+          : { enabled: false, trustedLogins: [], allowlistedBots: [], includeLinkedIssues: true };
+      },
+    } as unknown as ReturnType<typeof parsePolicy>;
+    expect(evaluate(snapshot(), toctouPolicy).reasons).toEqual([{ code: 'externalCommentsIncomplete' }]);
+    expect(ecReads).toBe(1);
+  });
+});
+

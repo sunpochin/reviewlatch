@@ -8,12 +8,30 @@ export type Review = {
 };
 export type Check = { name: string; state: string; appId: number | null };
 export type Thread = { id: string; resolved: boolean; path: string };
+export type ExternalCommentSource = 'pr_comment' | 'pr_review' | 'pr_inline_comment' | 'linked_issue_comment';
+export type ExternalCommentAuthorType = 'User' | 'Bot' | 'Organization' | 'Mannequin' | 'Unknown';
+export type ExternalComment = {
+  id: string;
+  source: ExternalCommentSource;
+  login: string | null;
+  authorType: ExternalCommentAuthorType;
+  at: string;
+  url: string;
+  body: string;
+  issueNumber?: number;
+};
+export type ExternalCommentsEvidence = {
+  complete: boolean;
+  linkedIssueNumbers: number[];
+  comments: ExternalComment[];
+};
 export type Snapshot = {
   schemaVersion: 1; repository: string; number: number; author: string;
   state: 'OPEN' | 'CLOSED' | 'MERGED'; draft: boolean;
   head: string; headBranch: string; base: string; baseBranch: string;
   mergeable: string; mergeState: string; lastBaseChange: string | null;
   checks: Check[]; reviews: Review[]; threads: Thread[]; dependents: number[];
+  externalComments?: ExternalCommentsEvidence;
 };
 
 export class InputError extends Error {
@@ -190,24 +208,128 @@ export function time(value: unknown, field: string): string {
   if (instant === null) throw new InputError(field);
   return new Date(instant).toISOString();
 }
+function parseExternalCommentSource(value: unknown): ExternalCommentSource | null {
+  switch (value) {
+    case 'pr_comment':
+    case 'pr_review':
+    case 'pr_inline_comment':
+    case 'linked_issue_comment':
+      return value;
+    default:
+      return null;
+  }
+}
+function parseExternalCommentAuthorType(value: unknown): ExternalCommentAuthorType | null {
+  switch (value) {
+    case 'User':
+    case 'Bot':
+    case 'Organization':
+    case 'Mannequin':
+    case 'Unknown':
+      return value;
+    default:
+      return null;
+  }
+}
+// 僅接受標準 https://github.com/... 網址（拒絕自訂連接埠、帳密、反斜線、空白、C0/C1 控制與隱形字元及空路徑段）。
+export function githubHttpsUrl(value: unknown, field: string): string {
+  const s = nonBlankString(value, field);
+  if (/[\s\u0000-\u001f\u007f-\u009f\\]/.test(s) || hasInvisibleChars(s)) throw new InputError(field);
+  if (!/^https:\/\/github\.com\//i.test(s)) throw new InputError(field);
+  let parsed: URL;
+  try {
+    parsed = new URL(s);
+  } catch {
+    throw new InputError(field);
+  }
+  if (
+    parsed.protocol !== 'https:'
+    || parsed.hostname !== 'github.com'
+    || parsed.port !== ''
+    || parsed.username !== ''
+    || parsed.password !== ''
+    || parsed.pathname.length <= 1
+    || parsed.pathname.startsWith('//')
+  ) {
+    throw new InputError(field);
+  }
+  return s;
+}
+function parseSnapshotState(value: unknown): Snapshot['state'] | null {
+  switch (value) {
+    case 'OPEN':
+    case 'CLOSED':
+    case 'MERGED':
+      return value;
+    default:
+      return null;
+  }
+}
+function parseExternalComments(value: unknown): ExternalCommentsEvidence {
+  const ec = object(value, 'externalComments');
+  assertOwnKeys(ec, ['complete', 'linkedIssueNumbers', 'comments'], 'externalComments.keys');
+  const complete = boolean(ec.complete, 'externalComments.complete');
+  const linkedIssueNumbers = array(ec.linkedIssueNumbers, 'externalComments.linkedIssueNumbers')
+    .map((item) => integer(item, 'externalComments.linkedIssueNumber'));
+  const linkedIssueSet = new Set(linkedIssueNumbers);
+  if (linkedIssueSet.size !== linkedIssueNumbers.length) {
+    throw new InputError('externalComments.linkedIssueNumbers');
+  }
+  const seenIds = new Set<string>();
+  const comments = array(ec.comments, 'externalComments.comments').map((item) => {
+    const c = object(item, 'externalComment');
+    assertOwnKeys(c, ['id', 'source', 'login', 'authorType', 'at', 'url', 'body', 'issueNumber'], 'externalComment.keys');
+    const id = nonBlankString(c.id, 'externalComment.id');
+    if (hasInvisibleChars(id) || /[\u0000-\u001f\u007f-\u009f]/.test(id) || seenIds.has(id)) {
+      throw new InputError('externalComment.id');
+    }
+    seenIds.add(id);
+    const source = parseExternalCommentSource(c.source);
+    if (source === null) throw new InputError('externalComment.source');
+    const rawLogin = c.login;
+    const login = rawLogin === null ? null : nonBlankString(rawLogin, 'externalComment.login');
+    if (login !== null && (hasInvisibleChars(login) || /[\u0000-\u001f\u007f-\u009f]/.test(login))) {
+      throw new InputError('externalComment.login');
+    }
+    const authorType = parseExternalCommentAuthorType(c.authorType);
+    if (authorType === null) throw new InputError('externalComment.authorType');
+    const at = time(c.at, 'externalComment.at');
+    const url = githubHttpsUrl(c.url, 'externalComment.url');
+    const body = c.body;
+    if (typeof body !== 'string') throw new InputError('externalComment.body');
+    const parsedComment: ExternalComment = { id, source, login, authorType, at, url, body };
+    const rawIssueNumber = c.issueNumber;
+    if (source === 'linked_issue_comment') {
+      if (rawIssueNumber === undefined) throw new InputError('externalComment.issueNumber');
+      const issueNumber = integer(rawIssueNumber, 'externalComment.issueNumber');
+      if (!linkedIssueSet.has(issueNumber)) throw new InputError('externalComment.issueNumber');
+      parsedComment.issueNumber = issueNumber;
+    } else if (rawIssueNumber !== undefined) {
+      throw new InputError('externalComment.issueNumber');
+    }
+    return parsedComment;
+  });
+  return { complete, linkedIssueNumbers, comments };
+}
 export function parseSnapshot(value: unknown): Snapshot {
   const v = object(value, 'snapshot');
   assertOwnKeys(v, [
     'schemaVersion', 'repository', 'number', 'author', 'state', 'draft',
     'head', 'headBranch', 'base', 'baseBranch', 'mergeable', 'mergeState',
-    'lastBaseChange', 'checks', 'reviews', 'threads', 'dependents',
+    'lastBaseChange', 'checks', 'reviews', 'threads', 'dependents', 'externalComments',
   ], 'snapshot.keys');
   if (v.schemaVersion !== 1) throw new InputError('schemaVersion');
-  const state = string(v.state, 'state');
-  if (!['OPEN', 'CLOSED', 'MERGED'].includes(state)) throw new InputError('state');
+  const state = parseSnapshotState(v.state);
+  if (state === null) throw new InputError('state');
   const number = integer(v.number, 'number');
   const author = nonBlankString(v.author, 'author');
   if (hasInvisibleChars(author)) throw new InputError('author');
   const dependents = array(v.dependents, 'dependents').map((item) => integer(item, 'dependent'));
   if (dependents.includes(number)) throw new InputError('dependents');
-  return {
+  const rawExternalComments = v.externalComments;
+  const snapshot: Snapshot = {
     schemaVersion: 1, repository: repository(v.repository), number,
-    author, state: state as Snapshot['state'], draft: boolean(v.draft, 'draft'),
+    author, state, draft: boolean(v.draft, 'draft'),
     head: sha(v.head, 'head'), base: sha(v.base, 'base'),
     headBranch: nonBlankString(v.headBranch, 'headBranch'), baseBranch: nonBlankString(v.baseBranch, 'baseBranch'),
     mergeable: nonBlankString(v.mergeable, 'mergeable'), mergeState: nonBlankString(v.mergeState, 'mergeState'),
@@ -236,4 +358,9 @@ export function parseSnapshot(value: unknown): Snapshot {
     }),
     dependents,
   };
+  // 僅在明確提供時保留 externalComments，維持既有無該欄位快照與結構相等測試的相容性。
+  if (rawExternalComments !== undefined) {
+    snapshot.externalComments = parseExternalComments(rawExternalComments);
+  }
+  return snapshot;
 }

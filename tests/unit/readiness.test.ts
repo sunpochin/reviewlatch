@@ -1,6 +1,17 @@
 /* 檔案用途：鎖住可組合 API 的嚴格預設與明示相容政策；所在層：單元測試；主要關聯：readiness.ts、checks.ts。 */
 import { expect, test } from 'bun:test';
-import { checkOutcome, latestChecksByName, inspectPrState, inspectThreads, evaluate, type StateRule } from '../../src/index.ts';
+import {
+  checkOutcome,
+  latestChecksByName,
+  inspectPrState,
+  inspectThreads,
+  extractLinkedIssueNumbers,
+  inspectExternalComments,
+  evaluate,
+  type StateRule,
+  type ExternalCommentsEvidence,
+  type ExternalCommentsPolicy,
+} from '../../src/index.ts';
 import { policy, snapshot } from '../fixtures.ts';
 
 test('strict state checks reject unknown states; review mode avoids its own CI dependency', () => {
@@ -124,3 +135,191 @@ test('sub-millisecond instants cannot collapse into an input-order tie', () => {
   const equivalent = { ...failure, startedAt: '2026-01-01T01:00:00.123+01:00' };
   expect(latestChecksByName([exact, equivalent])).toEqual([equivalent]);
 });
+
+test('extractLinkedIssueNumbers parses keywords across formats while ignoring code blocks, inline code, HTML comments, and cross-repo refs', () => {
+  const body = [
+    'Fixes #12, closes: #5 and resolves #12',
+    'Fixed example/project#20',
+    'Closed EXAMPLE/PROJECT#21',
+    'Resolved https://github.com/example/project/issues/30',
+    'Refs https://github.com/example/project/issues/31#issuecomment-99, references #32',
+    'Relates to #40 & #41',
+    'Prefixes #999 unfixes #998 a/fixes #997',
+    'Fixes other/repo#100',
+    'Closes https://github.com/other/repo/issues/101',
+    'Closes http://github.com/example/project/issues/102',
+    '```markdown',
+    'Fixes #200',
+    '```',
+    '~~~',
+    'Closes #201',
+    '~~~',
+    'Inline `Fixes #202` and ``Resolves #203`` should be ignored.',
+    '<!-- Fixes #204 --> Closes #50',
+    '<!--',
+    'Fixes #205',
+    '-->',
+    'Fixes #60\rRefs #61\r\nCloses #62',
+    '> Fixes #70',
+    '`` `Fixes #209` ``',
+    '```js\nFixes #206\n````\nFixes #207',
+    '````md\n```\nFixes #208\n```\n````\nFixes #75',
+  ].join('\n');
+
+  expect(extractLinkedIssueNumbers(body, 'example/project')).toEqual([
+    5, 12, 20, 21, 30, 31, 32, 40, 41, 50, 60, 61, 62, 70, 75, 207,
+  ]);
+  expect(extractLinkedIssueNumbers('```md\nFixes #90\n```', 'example/project')).toEqual([]);
+  expect(extractLinkedIssueNumbers('Fixes #99999999999999999999', 'example/project')).toEqual([]);
+});
+
+test('inspectExternalComments classifies trusted humans, allowlisted bots, external humans, ambiguous authors, and acknowledgements deterministically', () => {
+  const ecPolicy: ExternalCommentsPolicy = {
+    enabled: true,
+    trustedLogins: ['owner-example'],
+    allowlistedBots: ['ci-bot[bot]'],
+    includeLinkedIssues: true,
+    acknowledgedIds: ['pr_comment:ack'],
+  };
+
+  const disabledPolicy: ExternalCommentsPolicy = { ...ecPolicy, enabled: false };
+  expect(inspectExternalComments(undefined, disabledPolicy)).toEqual({ reasons: [], blockers: [] });
+  expect(inspectExternalComments(undefined, ecPolicy)).toEqual({ reasons: [{ code: 'externalCommentsIncomplete' }], blockers: [] });
+  expect(inspectExternalComments({ complete: false, linkedIssueNumbers: [], comments: [] }, ecPolicy))
+    .toEqual({ reasons: [{ code: 'externalCommentsIncomplete' }], blockers: [] });
+
+  const evidence: ExternalCommentsEvidence = {
+    complete: true,
+    linkedIssueNumbers: [12],
+    comments: [
+      { id: 'pr_comment:bot-ok', source: 'pr_comment', login: 'CI-Bot[bot]', authorType: 'Bot', at: '2026-01-02T00:00:00.000Z', url: 'https://github.com/example/project/pull/7#issuecomment-1', body: 'ok' },
+      { id: 'pr_comment:owner-ok', source: 'pr_comment', login: 'Owner-Example', authorType: 'User', at: '2026-01-02T00:01:00.000Z', url: 'https://github.com/example/project/pull/7#issuecomment-2', body: 'ok' },
+      { id: 'pr_comment:ack', source: 'pr_comment', login: 'outside-ack', authorType: 'User', at: '2026-01-02T00:02:00.000Z', url: 'https://github.com/example/project/pull/7#issuecomment-3', body: 'acked' },
+      { id: 'pr_comment:b-tie', source: 'pr_comment', login: 'ext-human', authorType: 'User', at: '2026-01-02T00:10:00.000Z', url: 'https://github.com/example/project/pull/7#issuecomment-4', body: 'h' },
+      { id: 'pr_comment:a-tie', source: 'pr_comment', login: null, authorType: 'Unknown', at: '2026-01-02T00:10:00.000Z', url: 'https://github.com/example/project/pull/7#issuecomment-5', body: 'deleted' },
+      { id: 'pr_comment:mannequin', source: 'pr_comment', login: 'former-dev', authorType: 'Mannequin', at: '2026-01-02T00:11:00.000Z', url: 'https://github.com/example/project/pull/7#issuecomment-6', body: 'm' },
+      { id: 'pr_comment:org', source: 'pr_comment', login: 'some-org', authorType: 'Organization', at: '2026-01-02T00:12:00.000Z', url: 'https://github.com/example/project/pull/7#issuecomment-7', body: 'o' },
+      { id: 'pr_comment:spoof-bot', source: 'pr_comment', login: 'ci-bot[bot]', authorType: 'User', at: '2026-01-02T00:13:00.000Z', url: 'https://github.com/example/project/pull/7#issuecomment-8', body: 'spoof' },
+      { id: 'pr_comment:other-bot', source: 'pr_comment', login: 'other-bot[bot]', authorType: 'Bot', at: '2026-01-02T00:14:00.000Z', url: 'https://github.com/example/project/pull/7#issuecomment-9', body: 'other' },
+      { id: 'pr_comment:trusted-bot', source: 'pr_comment', login: 'owner-example', authorType: 'Bot', at: '2026-01-02T00:15:00.000Z', url: 'https://github.com/example/project/pull/7#issuecomment-10', body: 'mismatch' },
+      { id: 'pr_comment:kelvin', source: 'pr_comment', login: '\u212aelvin', authorType: 'User', at: '2026-01-02T00:16:00.000Z', url: 'https://github.com/example/project/pull/7#issuecomment-11', body: 'k' },
+      { id: 'linked_issue_comment:example/project#12:1', source: 'linked_issue_comment', login: 'issue-author', authorType: 'User', at: '2026-01-02T00:05:00.000Z', url: 'https://github.com/example/project/issues/12#issuecomment-1', body: 'bug', issueNumber: 12 },
+    ],
+  };
+
+  const result = inspectExternalComments(evidence, ecPolicy);
+  expect(result.blockers.map((b) => ({ id: b.id, reason: b.reason }))).toEqual([
+    { id: 'linked_issue_comment:example/project#12:1', reason: 'external_human' },
+    { id: 'pr_comment:a-tie', reason: 'ambiguous_author' },
+    { id: 'pr_comment:b-tie', reason: 'external_human' },
+    { id: 'pr_comment:mannequin', reason: 'ambiguous_author' },
+    { id: 'pr_comment:org', reason: 'ambiguous_author' },
+    { id: 'pr_comment:spoof-bot', reason: 'ambiguous_author' },
+    { id: 'pr_comment:other-bot', reason: 'ambiguous_author' },
+    { id: 'pr_comment:trusted-bot', reason: 'ambiguous_author' },
+    { id: 'pr_comment:kelvin', reason: 'ambiguous_author' },
+  ]);
+  expect(result.reasons[0]).toEqual({
+    code: 'externalHumanComment',
+    detail: 'linked_issue_comment#12 @issue-author (2026-01-02T00:05:00.000Z) https://github.com/example/project/issues/12#issuecomment-1',
+  });
+  expect(result.reasons[1]?.detail).toContain('@unknown');
+
+  // 直接從 JS 呼叫時若傳入重複 ID 或非密集陣列，必須 fail closed。
+  const dupResult = inspectExternalComments(
+    { complete: true, linkedIssueNumbers: [], comments: [evidence.comments[3]!, evidence.comments[3]!] },
+    ecPolicy,
+  );
+  expect(dupResult).toEqual({ reasons: [{ code: 'externalCommentsIncomplete' }], blockers: [] });
+});
+
+test('extractLinkedIssueNumbers resists escaped backticks, short/unclosed HTML comments, comment tails, and parses links/bold/adjacent keywords', () => {
+  expect(extractLinkedIssueNumbers('Escaped backtick: \\`\nRefs #42\nAnother: `code`', 'example/project')).toEqual([42]);
+  expect(extractLinkedIssueNumbers('\\` Refs #43 `', 'example/project')).toEqual([43]);
+  expect(extractLinkedIssueNumbers('\\\\`Refs #210`', 'example/project')).toEqual([]);
+  expect(extractLinkedIssueNumbers('<!-->\nRefs #44', 'example/project')).toEqual([44]);
+  expect(extractLinkedIssueNumbers('<!--->\nRefs #45', 'example/project')).toEqual([45]);
+  expect(extractLinkedIssueNumbers('hello <!--> Refs #46', 'example/project')).toEqual([46]);
+  expect(extractLinkedIssueNumbers('hello <!-- unclosed\n\nRefs #47', 'example/project')).toEqual([47]);
+  expect(extractLinkedIssueNumbers('<!-- comment -->`\nRefs #48\n`', 'example/project')).toEqual([48]);
+  expect(extractLinkedIssueNumbers('<!-- comment -->\n```js\nRefs #211\n```\nRefs #49', 'example/project')).toEqual([49]);
+  expect(extractLinkedIssueNumbers('Refs [#51](https://github.com/example/project/issues/51)', 'example/project')).toEqual([51]);
+  expect(extractLinkedIssueNumbers('Refs [other](https://github.com/other/repo/issues/52)', 'example/project')).toEqual([]);
+  expect(extractLinkedIssueNumbers('**Fixes:** #53', 'example/project')).toEqual([53]);
+  expect(extractLinkedIssueNumbers('Fixes Fixes #54', 'example/project')).toEqual([54]);
+  expect(extractLinkedIssueNumbers('Fixes Closes #55', 'example/project')).toEqual([55]);
+  expect(() => extractLinkedIssueNumbers('Fixes #1', 'bad repo')).toThrow();
+});
+
+test('inspectExternalComments rejects invalid URLs, control chars, missing linkedIssueNumbers, [bot] in trustedLogins, and getter TOCTOU', () => {
+  const ecPolicy: ExternalCommentsPolicy = {
+    enabled: true,
+    trustedLogins: ['owner-example', 'misconfigured-bot[bot]'],
+    allowlistedBots: ['ci-bot[bot]'],
+    includeLinkedIssues: true,
+  };
+  const baseComment = {
+    id: 'pr_comment:1',
+    source: 'pr_comment' as const,
+    login: 'ext-human',
+    authorType: 'User' as const,
+    at: '2026-01-02T00:00:00.000Z',
+    url: 'https://github.com/example/project/pull/7#issuecomment-1',
+    body: 'hello',
+  };
+
+  // 非法網址、C0/C1 控制字元與缺少 linkedIssueNumbers 皆須 fail closed 為 externalCommentsIncomplete。
+  for (const bad of [
+    { ...baseComment, url: 'javascript:alert(1)' },
+    { ...baseComment, url: 'https://github.com/example/project/pull/7\u009b31m' },
+    { ...baseComment, url: 'https://github.com//' },
+    { ...baseComment, id: 'pr_comment:1\u001b[31m' },
+    { ...baseComment, login: 'ext\u001b[0m' },
+  ]) {
+    expect(inspectExternalComments({ complete: true, linkedIssueNumbers: [], comments: [bad] }, ecPolicy))
+      .toEqual({ reasons: [{ code: 'externalCommentsIncomplete' }], blockers: [] });
+  }
+  expect(inspectExternalComments({ complete: true, comments: [] } as unknown as ExternalCommentsEvidence, ecPolicy))
+    .toEqual({ reasons: [{ code: 'externalCommentsIncomplete' }], blockers: [] });
+
+  // 即使政策誤將 [bot] 帳號放入 trustedLogins，也不得以 User 身分免檢放行。
+  const spoofed = inspectExternalComments(
+    { complete: true, linkedIssueNumbers: [], comments: [{ ...baseComment, login: 'misconfigured-bot[bot]', authorType: 'User' }] },
+    ecPolicy,
+  );
+  expect(spoofed.blockers).toEqual([{
+    id: 'pr_comment:1',
+    source: 'pr_comment',
+    reason: 'ambiguous_author',
+    login: 'misconfigured-bot[bot]',
+    authorType: 'User',
+    at: '2026-01-02T00:00:00.000Z',
+    url: baseComment.url,
+  }]);
+
+  // Getter TOCTOU：evidence.comments 與 policy.acknowledgedIds 僅讀取一次，不可在驗證後變換結果。
+  let commentReads = 0;
+  const toctouEvidence = {
+    complete: true,
+    linkedIssueNumbers: [],
+    get comments() {
+      commentReads++;
+      return commentReads === 1 ? [baseComment] : [];
+    },
+  } as unknown as ExternalCommentsEvidence;
+  expect(inspectExternalComments(toctouEvidence, ecPolicy).blockers).toHaveLength(1);
+  expect(commentReads).toBe(1);
+
+  let ackReads = 0;
+  const toctouPolicy = {
+    ...ecPolicy,
+    get acknowledgedIds() {
+      ackReads++;
+      return ackReads <= 2 ? ['other'] : ['pr_comment:1'];
+    },
+  } as unknown as ExternalCommentsPolicy;
+  expect(inspectExternalComments({ complete: true, linkedIssueNumbers: [], comments: [baseComment] }, toctouPolicy).blockers).toHaveLength(1);
+  expect(ackReads).toBe(1);
+});
+
+

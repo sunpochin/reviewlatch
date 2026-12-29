@@ -183,3 +183,119 @@ test('threads --resolve --reply supports dry-run and execute modes via CLI', () 
   expect(res.resolved).toEqual(['PRRT_1']);
   expect(res.replied).toHaveLength(1);
 });
+
+test('CLI surfaces externalHumanComment and externalCommentsIncomplete across all 6 locales and JSON', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cli-ext-comments-'));
+  try {
+    const ecConfig = join(dir, 'config.json');
+    const blockedSnap = join(dir, 'blocked.json');
+    const incompleteSnap = join(dir, 'incomplete.json');
+    writeFileSync(ecConfig, JSON.stringify({
+      schemaVersion: 1,
+      baseBranches: ['main'],
+      releaseBranches: [],
+      requiredChecks: [{ name: 'test', appId: 15368 }],
+      review: { kind: 'approval', logins: ['reviewer-example'], minimum: 1 },
+      mergeMethod: 'squash',
+      externalComments: {
+        enabled: true,
+        trustedLogins: ['reviewer-example'],
+        allowlistedBots: ['ci-bot[bot]'],
+        includeLinkedIssues: true,
+      },
+    }));
+    const baseSnap = {
+      schemaVersion: 1,
+      repository: 'example/project',
+      number: 7,
+      author: 'author-example',
+      state: 'OPEN',
+      draft: false,
+      head: HEAD,
+      headBranch: 'feature/example',
+      base: BASE,
+      baseBranch: 'main',
+      mergeable: 'MERGEABLE',
+      mergeState: 'CLEAN',
+      lastBaseChange: null,
+      checks: [{ name: 'test', state: 'SUCCESS', appId: 15368 }],
+      reviews: [{ login: 'reviewer-example', state: 'APPROVED', commit: HEAD, body: '', at: '2026-01-02T00:00:00.000Z' }],
+      threads: [],
+      dependents: [],
+    };
+    writeFileSync(blockedSnap, JSON.stringify({
+      ...baseSnap,
+      externalComments: {
+        complete: true,
+        linkedIssueNumbers: [12],
+        comments: [{
+          id: 'linked_issue_comment:example/project#12:5',
+          source: 'linked_issue_comment',
+          login: 'outside-person',
+          authorType: 'User',
+          at: '2026-01-02T01:00:00.000Z',
+          url: 'https://github.com/example/project/issues/12#issuecomment-5',
+          body: 'Found an edge case.',
+          issueNumber: 12,
+        }],
+      },
+    }));
+    writeFileSync(incompleteSnap, JSON.stringify(baseSnap));
+
+    for (const locale of SUPPORTED_LOCALES) {
+      const blockedOut: string[] = [];
+      expect(main(['check', '--config', ecConfig, '--snapshot', blockedSnap, '--locale', locale], undefined, (s) => blockedOut.push(s))).toBe(1);
+      expect(blockedOut.join('\n')).toContain(text('externalHumanComment', locale));
+      expect(blockedOut.join('\n')).toContain('linked_issue_comment#12');
+      expect(blockedOut.join('\n')).not.toContain('undefined');
+
+      const incOut: string[] = [];
+      expect(main(['check', '--config', ecConfig, '--snapshot', incompleteSnap, '--locale', locale], undefined, (s) => incOut.push(s))).toBe(1);
+      expect(incOut.join('\n')).toContain(text('externalCommentsIncomplete', locale));
+      expect(incOut.join('\n')).not.toContain('undefined');
+    }
+
+    const jsonOut: string[] = [];
+    expect(main(['check', '--config', ecConfig, '--snapshot', blockedSnap, '--json'], undefined, (s) => jsonOut.push(s))).toBe(1);
+    const parsed = JSON.parse(jsonOut[0]!);
+    expect(parsed.decision.ready).toBe(false);
+    expect(parsed.decision.reasons[0].code).toBe('externalHumanComment');
+    expect(parsed.decision.externalCommentBlockers).toHaveLength(1);
+
+    // merge 與 status 同樣回報 blocked 與 externalHumanComment。
+    const liveRun = (args: string[]) => {
+      const endpoint = args[0]!;
+      if (endpoint === 'graphql') {
+        const query = args.find((a) => a.startsWith('query='))!;
+        if (query.includes('pullRequest(number:$number){ number body }')) {
+          return { data: { repository: { nameWithOwner: 'example/project', pullRequest: { number: 7, body: '' } } } };
+        }
+        if (query.includes('closingIssuesReferences(')) {
+          return { data: { repository: { nameWithOwner: 'example/project', pullRequest: { number: 7, closingIssuesReferences: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } } } };
+        }
+      }
+      if (endpoint.includes('/pulls/7/comments?')) return [[]];
+      if (endpoint.includes('/issues/7/comments?')) {
+        return [[{
+          id: 77,
+          user: { login: 'outside-person', type: 'User' },
+          body: 'Please wait.',
+          created_at: '2026-01-02T01:00:00Z',
+          html_url: 'https://github.com/example/project/pull/7#issuecomment-77',
+        }]];
+      }
+      return fakeGitHub().run(args);
+    };
+    const statusOut: string[] = [];
+    expect(main(['status', '7', '--repo', 'example/project', '--config', ecConfig, '--json'], liveRun, (s) => statusOut.push(s))).toBe(1);
+    expect(JSON.parse(statusOut[0]!).decision.reasons[0].code).toBe('externalHumanComment');
+
+    const mergeOut: string[] = [];
+    expect(main(['merge', '7', '--repo', 'example/project', '--config', ecConfig, '--execute', '--expect-head', HEAD, '--json'], liveRun, (s) => mergeOut.push(s))).toBe(1);
+    expect(JSON.parse(mergeOut[0]!).merged).toBe(false);
+    expect(JSON.parse(mergeOut[0]!).decision.reasons[0].code).toBe('externalHumanComment');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+

@@ -1,7 +1,7 @@
 /* 檔案用途：驗證分頁、來源與競態；所在層：adapter 測試；主要關聯：github.ts。 */
 import { expect, test } from 'bun:test';
 import { evaluate } from '../../src/gate.ts';
-import { collectSnapshot, isInvalidLineRejection, publishStatus, type Runner } from '../../src/github.ts';
+import { collectMergedHistory, collectSnapshot, isInvalidLineRejection, publishStatus, type Runner } from '../../src/github.ts';
 import { auditHistory } from '../../src/history.ts';
 import { parsePolicy } from '../../src/policy.ts';
 import { object, UNKNOWN_COMMIT_SHA } from '../../src/model.ts';
@@ -340,3 +340,367 @@ test('deleted GitHub accounts (review.user: null and comment.user: null) fail cl
   };
   expect(evaluate(collectSnapshot(runCodex, 'example/project', 7, codexPolicy), codexPolicy).ready).toBe(true);
 });
+
+test('externalComments disabled makes zero extra API calls', () => {
+  const baseline = fakeGitHub();
+  collectSnapshot(baseline.run, 'example/project', 7, policy());
+
+  const disabledPolicy = parsePolicy({
+    ...policy(),
+    externalComments: {
+      enabled: false,
+      trustedLogins: [],
+      allowlistedBots: [],
+      includeLinkedIssues: true,
+    },
+  });
+  const withDisabled = fakeGitHub();
+  const snap = collectSnapshot(withDisabled.run, 'example/project', 7, disabledPolicy);
+  expect('externalComments' in snap).toBe(false);
+  expect(withDisabled.calls).toEqual(baseline.calls);
+});
+
+test('collects PR comments, non-empty review bodies, inline comments, and paginated/cross-repo linked issues', () => {
+  const s = snapshot();
+  s.reviews = [
+    { login: 'reviewer-example', state: 'APPROVED', commit: HEAD, body: '   ', at: '2026-01-02T00:00:00.000Z' },
+    { login: 'outside-reviewer', state: 'COMMENTED', commit: HEAD, body: 'Consider race condition.', at: '2026-01-02T00:30:00.000Z' },
+  ];
+  const ecPolicy = parsePolicy({
+    ...policy(),
+    externalComments: {
+      enabled: true,
+      trustedLogins: ['reviewer-example'],
+      allowlistedBots: ['ci-bot[bot]'],
+      includeLinkedIssues: true,
+    },
+  });
+
+  let closingPage = 0;
+  let prBodyCalls = 0;
+  const run: Runner = (args) => {
+    const endpoint = args[0]!;
+    if (endpoint === 'graphql') {
+      const query = args.find((a) => a.startsWith('query='))!;
+      if (query.includes('pullRequest(number:$number){ number body }')) {
+        prBodyCalls++;
+        return {
+          data: {
+            repository: {
+              nameWithOwner: 'example/project',
+              pullRequest: {
+                number: 7,
+                body: 'Fixes #12\nRefs #7\n```\nCloses #999\n```\nCloses https://github.com/other/repo/issues/888',
+              },
+            },
+          },
+        };
+      }
+      if (query.includes('closingIssuesReferences(')) {
+        closingPage++;
+        return {
+          data: {
+            repository: {
+              nameWithOwner: 'example/project',
+              pullRequest: {
+                number: 7,
+                closingIssuesReferences: closingPage === 1
+                  ? {
+                      nodes: [{ id: 'I_12', number: 12, repository: { nameWithOwner: 'example/project' } }],
+                      pageInfo: { hasNextPage: true, endCursor: 'cursor-1' },
+                    }
+                  : {
+                      nodes: [{ id: 'I_34', number: 34, repository: { nameWithOwner: 'other/lib' } }],
+                      pageInfo: { hasNextPage: false, endCursor: null },
+                    },
+              },
+            },
+          },
+        };
+      }
+      if (query.includes('reviewThreads(')) {
+        return { data: { repository: { pullRequest: { reviewThreads: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } } } };
+      }
+      if (query.includes('timelineItems(')) {
+        return { data: { repository: { pullRequest: { timelineItems: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } } } };
+      }
+      return {
+        data: {
+          repository: {
+            nameWithOwner: s.repository,
+            pullRequest: {
+              number: 7,
+              author: { login: s.author },
+              state: s.state,
+              isDraft: s.draft,
+              isCrossRepository: false,
+              headRefOid: s.head,
+              headRefName: s.headBranch,
+              baseRefOid: s.base,
+              baseRefName: s.baseBranch,
+              mergeable: s.mergeable,
+              mergeStateStatus: s.mergeState,
+            },
+          },
+        },
+      };
+    }
+    if (endpoint.includes('/pulls/7/reviews?')) {
+      return [[
+        { id: 10, user: { login: 'reviewer-example', type: 'User' }, state: 'APPROVED', commit_id: HEAD, body: '   ', submitted_at: '2026-01-02T00:00:00Z', html_url: 'https://github.com/example/project/pull/7#pullrequestreview-10' },
+        { id: 11, user: { login: 'outside-reviewer', type: 'User' }, state: 'COMMENTED', commit_id: HEAD, body: 'Consider race condition.', submitted_at: '2026-01-02T00:30:00Z', html_url: 'https://github.com/example/project/pull/7#pullrequestreview-11' },
+      ]];
+    }
+    if (endpoint.includes('/pulls/7/comments?')) {
+      return [[
+        { id: 20, user: { login: 'ci-bot[bot]', type: 'Bot' }, body: 'Looks clean.', created_at: '2026-01-02T00:40:00Z', html_url: 'https://github.com/example/project/pull/7#discussion_r20' },
+        { id: 21, user: null, body: 'Deleted user note.', created_at: '2026-01-02T00:45:00Z', html_url: 'https://github.com/example/project/pull/7#discussion_r21' },
+      ]];
+    }
+    if (endpoint.includes('repos/example/project/issues/7/comments?')) {
+      return [[
+        { id: 30, user: { login: 'mystery-actor' }, body: 'Missing user type.', created_at: '2026-01-02T00:50:00Z', html_url: 'https://github.com/example/project/pull/7#issuecomment-30' },
+      ]];
+    }
+    if (endpoint.includes('repos/example/project/issues/12/comments?')) {
+      return [[
+        { id: 40, user: { login: 'issue-reporter', type: 'User' }, body: 'Edge case reproduced.', created_at: '2026-01-02T01:00:00Z', html_url: 'https://github.com/example/project/issues/12#issuecomment-40' },
+      ]];
+    }
+    if (endpoint.includes('repos/other/lib/issues/34/comments?')) {
+      return [[
+        { id: 40, user: { login: 'upstream-user', type: 'User' }, body: 'Cross-repo report.', created_at: '2026-01-02T01:10:00Z', html_url: 'https://github.com/other/lib/issues/34#issuecomment-40' },
+      ]];
+    }
+    if (endpoint.includes('/check-runs?')) {
+      return [{ check_runs: [{ name: 'test', status: 'completed', conclusion: 'success', app: { id: 15368 } }] }];
+    }
+    if (endpoint.includes('/statuses?')) return [[]];
+    if (endpoint.includes('/pulls?')) return [[]];
+    throw new Error(`Unexpected endpoint: ${endpoint}`);
+  };
+
+  const collected = collectSnapshot(run, 'example/project', 7, ecPolicy);
+  expect(prBodyCalls).toBe(1);
+  expect(closingPage).toBe(2);
+  expect(collected.externalComments?.complete).toBe(true);
+  expect(collected.externalComments?.linkedIssueNumbers).toEqual([12, 34]);
+  expect(collected.externalComments?.comments.map((c) => c.id)).toEqual([
+    'pr_comment:30',
+    'pr_review:11',
+    'pr_inline_comment:20',
+    'pr_inline_comment:21',
+    'linked_issue_comment:example/project#12:40',
+    'linked_issue_comment:other/lib#34:40',
+  ]);
+  const decision = evaluate(collected, ecPolicy);
+  expect(decision.ready).toBe(false);
+  expect(decision.externalCommentBlockers?.map((b) => ({ id: b.id, reason: b.reason }))).toEqual([
+    { id: 'pr_review:11', reason: 'external_human' },
+    { id: 'pr_inline_comment:21', reason: 'ambiguous_author' },
+    { id: 'pr_comment:30', reason: 'ambiguous_author' },
+    { id: 'linked_issue_comment:example/project#12:40', reason: 'external_human' },
+    { id: 'linked_issue_comment:other/lib#34:40', reason: 'external_human' },
+  ]);
+});
+
+test('collectSnapshot fails closed on malformed external comment payloads or repeating closingIssuesReferences cursor', () => {
+  const ecPolicy = parsePolicy({
+    ...policy(),
+    externalComments: {
+      enabled: true,
+      trustedLogins: [],
+      allowlistedBots: [],
+      includeLinkedIssues: true,
+    },
+  });
+
+  const makeBase = (overrides: Runner): Runner => (args) => {
+    const endpoint = args[0]!;
+    if (endpoint === 'graphql') {
+      const query = args.find((a) => a.startsWith('query='))!;
+      if (query.includes('pullRequest(number:$number){ number body }')) {
+        return { data: { repository: { nameWithOwner: 'example/project', pullRequest: { number: 7, body: '' } } } };
+      }
+      if (query.includes('closingIssuesReferences(')) {
+        return overrides(args);
+      }
+    }
+    if (endpoint.includes('/pulls/7/comments?') || endpoint.includes('/issues/7/comments?')) {
+      return overrides(args);
+    }
+    return fakeGitHub().run(args);
+  };
+
+  // 重複 cursor
+  const repeatCursor = makeBase((args) => {
+    if (args[0] === 'graphql') {
+      return {
+        data: {
+          repository: {
+            nameWithOwner: 'example/project',
+            pullRequest: {
+              number: 7,
+              closingIssuesReferences: { nodes: [], pageInfo: { hasNextPage: true, endCursor: 'stuck' } },
+            },
+          },
+        },
+      };
+    }
+    return [[]];
+  });
+  expect(() => collectSnapshot(repeatCursor, 'example/project', 7, ecPolicy)).toThrow();
+
+  // 缺少 id / timestamp / html_url
+  for (const badComment of [
+    { user: { login: 'a', type: 'User' }, body: 'x', created_at: '2026-01-02T00:00:00Z', html_url: 'https://github.com/example/project/pull/7#issuecomment-1' },
+    { id: 1, user: { login: 'a', type: 'User' }, body: 'x', html_url: 'https://github.com/example/project/pull/7#issuecomment-1' },
+    { id: 1, user: { login: 'a', type: 'User' }, body: 'x', created_at: '2026-01-02T00:00:00Z' },
+    { id: 1, user: { login: 'a', type: 'User' }, body: 'x', created_at: '2026-01-02T00:00:00Z', html_url: 'http://github.com/example/project/pull/7#issuecomment-1' },
+  ]) {
+    const badRun = makeBase((args) => {
+      if (args[0]!.includes('/issues/7/comments?')) return [[badComment]];
+      if (args[0]!.includes('/pulls/7/comments?')) return [[]];
+      return { data: { repository: { nameWithOwner: 'example/project', pullRequest: { number: 7, closingIssuesReferences: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } } } };
+    });
+    expect(() => collectSnapshot(badRun, 'example/project', 7, ecPolicy)).toThrow();
+  }
+
+  // pr.body 非字串（如數字）與畸形 closingIssuesReferences 節點皆必須拒絕。
+  const badPrBody: Runner = (args) => {
+    const endpoint = args[0]!;
+    if (endpoint === 'graphql' && args.some((a) => a.includes('pullRequest(number:$number){ number body }'))) {
+      return { data: { repository: { nameWithOwner: 'example/project', pullRequest: { number: 7, body: 123 } } } };
+    }
+    return makeBase(() => [[]])(args);
+  };
+  expect(() => collectSnapshot(badPrBody, 'example/project', 7, ecPolicy)).toThrow();
+
+  const badClosingNode = makeBase((args) => {
+    if (args[0] === 'graphql') {
+      return {
+        data: {
+          repository: {
+            nameWithOwner: 'example/project',
+            pullRequest: { number: 7, closingIssuesReferences: { nodes: [{ id: 'I_bad', number: 0, repository: { nameWithOwner: 'example/project' } }], pageInfo: { hasNextPage: false, endCursor: null } } },
+          },
+        },
+      };
+    }
+    return [[]];
+  });
+  expect(() => collectSnapshot(badClosingNode, 'example/project', 7, ecPolicy)).toThrow();
+
+  // 分頁重複 comment ID 必須 fail closed。
+  const dupCommentPage = makeBase((args) => {
+    if (args[0]!.includes('/issues/7/comments?')) {
+      const c = { id: 55, user: { login: 'a', type: 'User' }, body: 'dup', created_at: '2026-01-02T00:00:00Z', html_url: 'https://github.com/example/project/pull/7#issuecomment-55' };
+      return [[c], [c]];
+    }
+    if (args[0]!.includes('/pulls/7/comments?')) return [[]];
+    return { data: { repository: { nameWithOwner: 'example/project', pullRequest: { number: 7, closingIssuesReferences: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } } } };
+  });
+  expect(() => collectSnapshot(dupCommentPage, 'example/project', 7, ecPolicy)).toThrow();
+});
+
+test('externalComments supports includeLinkedIssues:false, invisible-only review bodies, pr.body:null, single-fetch reuse, and skips audit-history', () => {
+  const noLinkedPolicy = parsePolicy({
+    ...policy(),
+    externalComments: {
+      enabled: true,
+      trustedLogins: ['reviewer-example'],
+      allowlistedBots: [],
+      includeLinkedIssues: false,
+    },
+  });
+  const baseCalls: string[][] = [];
+  const runNoLinked: Runner = (args) => {
+    baseCalls.push(args);
+    const endpoint = args[0]!;
+    if (endpoint.includes('/pulls/7/reviews?')) {
+      return [[
+        { id: 1, user: { login: 'reviewer-example', type: 'User' }, state: 'APPROVED', commit_id: HEAD, body: null, submitted_at: '2026-01-02T00:00:00Z', html_url: 'https://github.com/example/project/pull/7#pullrequestreview-1' },
+        { id: 2, user: { login: 'outside-user', type: 'User' }, state: 'COMMENTED', commit_id: HEAD, body: '\ufeff', submitted_at: '2026-01-02T00:01:00Z', html_url: 'https://github.com/example/project/pull/7#pullrequestreview-2' },
+        { id: 3, user: { login: 'outside-user', type: 'User' }, state: 'COMMENTED', commit_id: HEAD, body: '\u200b', submitted_at: '2026-01-02T00:02:00Z', html_url: 'https://github.com/example/project/pull/7#pullrequestreview-3' },
+      ]];
+    }
+    return fakeGitHub().run(args);
+  };
+  const snapNoLinked = collectSnapshot(runNoLinked, 'example/project', 7, noLinkedPolicy);
+  expect(baseCalls.some((a) => a.some((x) => x.includes('closingIssuesReferences') || x.includes('number body')))).toBe(false);
+  expect(snapNoLinked.externalComments?.linkedIssueNumbers).toEqual([]);
+  // body: null 被略過，BOM（\ufeff）與 ZWSP（\u200b）皆必須保留並阻擋。
+  expect(snapNoLinked.externalComments?.comments.map((c) => c.id)).toEqual(['pr_review:2', 'pr_review:3']);
+
+  // codex / gemini 啟用 externalComments 時，issue/inline comments 各只讀取一次且支援 pr.body: null。
+  for (const kind of ['codex', 'gemini'] as const) {
+    const botLogin = kind === 'gemini' ? 'gemini-code-assist[bot]' : 'codex-bot[bot]';
+    const pol = parsePolicy({
+      ...policy(),
+      review: { kind, logins: [botLogin], minimum: 1 },
+      externalComments: { enabled: true, trustedLogins: [], allowlistedBots: [botLogin], includeLinkedIssues: true },
+    });
+    const calls: string[][] = [];
+    const runReuse: Runner = (args) => {
+      calls.push(args);
+      const endpoint = args[0]!;
+      if (endpoint === 'graphql') {
+        const query = args.find((a) => a.startsWith('query='))!;
+        if (query.includes('pullRequest(number:$number){ number body }')) {
+          return { data: { repository: { nameWithOwner: 'example/project', pullRequest: { number: 7, body: null } } } };
+        }
+        if (query.includes('closingIssuesReferences(')) {
+          return { data: { repository: { nameWithOwner: 'example/project', pullRequest: { number: 7, closingIssuesReferences: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } } } };
+        }
+      }
+      return fakeGitHub().run(args);
+    };
+    collectSnapshot(runReuse, 'example/project', 7, pol);
+    expect(calls.filter((a) => a[0]!.includes('/issues/7/comments?'))).toHaveLength(1);
+    expect(calls.filter((a) => a[0]!.includes('/pulls/7/comments?'))).toHaveLength(1);
+  }
+
+  // collectMergedHistory（asOfInstant !== undefined）必須略過外部留言與關聯 issue 查詢。
+  const histPolicy = parsePolicy({
+    ...policy(),
+    externalComments: { enabled: true, trustedLogins: [], allowlistedBots: [], includeLinkedIssues: true },
+  });
+  const histCalls: string[][] = [];
+  const merged = snapshot();
+  merged.state = 'MERGED';
+  const histRun: Runner = (args) => {
+    histCalls.push(args);
+    const endpoint = args[0]!;
+    if (endpoint === 'graphql') {
+      const query = args.find((a) => a.startsWith('query='))!;
+      if (query.includes('pullRequests(states:[MERGED]')) {
+        return {
+          data: {
+            repository: {
+              nameWithOwner: 'example/project',
+              pullRequests: {
+                nodes: [{ id: 'PR_7', number: 7, mergedAt: '2026-01-03T00:00:00Z', updatedAt: '2026-01-03T00:00:00Z' }],
+                pageInfo: { hasNextPage: false, endCursor: null },
+              },
+            },
+          },
+        };
+      }
+      if (query.includes('number body') || query.includes('closingIssuesReferences(')) {
+        throw new Error('collectMergedHistory must skip external comment GraphQL queries');
+      }
+    }
+    if (endpoint.includes('/issues/7/comments?') || endpoint.includes('/pulls/7/comments?')) {
+      throw new Error('collectMergedHistory must skip external comment REST queries');
+    }
+    if (endpoint.includes('/check-runs?')) {
+      return [{ check_runs: [{ id: 1, name: 'test', status: 'completed', conclusion: 'success', started_at: '2026-01-02T00:00:00Z', completed_at: '2026-01-02T00:05:00Z', app: { id: 15368 } }] }];
+    }
+    return fakeGitHub(merged).run(args);
+  };
+  const [histSnap] = collectMergedHistory(histRun, 'example/project', { limit: 1, policy: histPolicy });
+  expect('externalComments' in histSnap!).toBe(false);
+  expect(histCalls.some((a) => a[0]!.includes('/issues/7/comments?') || a[0]!.includes('/pulls/7/comments?'))).toBe(false);
+});
+
+

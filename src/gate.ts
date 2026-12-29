@@ -5,12 +5,13 @@
 import { ASCII_LOGIN_RE, hasInvisibleChars, isPlainObject, parseIsoInstant, parseStrictJson, UNKNOWN_COMMIT_SHA } from './model.ts';
 import type { Review, Snapshot } from './model.ts';
 import type { Policy, ReviewKind } from './policy.ts';
-import { inspectPrState, inspectThreads } from './readiness.ts';
+import { inspectExternalComments, inspectPrState, inspectThreads, type ExternalCommentBlocker } from './readiness.ts';
 
 export type ReasonCode = 'closed' | 'draft' | 'base' | 'release' | 'mergeable' | 'mergeState' |
-  'checkMissing' | 'checkFailed' | 'reviewMissing' | 'changesRequested' | 'threads' | 'threadsIncomplete' | 'dependents';
+  'checkMissing' | 'checkFailed' | 'reviewMissing' | 'changesRequested' | 'threads' | 'threadsIncomplete' |
+  'externalHumanComment' | 'externalCommentsIncomplete' | 'dependents';
 export type Reason = { code: ReasonCode; detail?: string };
-export type Decision = { ready: boolean; reasons: Reason[]; reviewers: string[] };
+export type Decision = { ready: boolean; reasons: Reason[]; reviewers: string[]; externalCommentBlockers?: ExternalCommentBlocker[] };
 
 const INVISIBLE_RE = /[\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g;
 const BIDI_CONTROL_RE = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/;
@@ -1294,7 +1295,33 @@ export function evaluate(snapshot: Snapshot, policy: Policy, options: { releaseA
   reasons.push(...inspectThreads(unresolved.length, true));
   // 第一版不自動改別張 PR 的 base，避免合併刪分支時關閉下游 PR。
   if (merging && snapshot.dependents.length) add('dependents', snapshot.dependents.join(', '));
-  return { ready: reasons.length === 0, reasons, reviewers };
+  let externalCommentBlockers: ExternalCommentBlocker[] | undefined;
+  // externalComments 門閂同時套用於 purpose: 'merge' 與 'review'；僅在啟用（或未經型別檢查傳入無效設定）時介入，
+  // 確保既有未啟用政策維持完全相同的 Decision 結構。單次讀取避免 getter TOCTOU。
+  const externalCommentsPolicy = policy.externalComments;
+  if (externalCommentsPolicy !== undefined) {
+    if (!isPlainObject(externalCommentsPolicy)) {
+      add('externalCommentsIncomplete');
+    } else {
+      const enabled = externalCommentsPolicy.enabled;
+      if (enabled === true) {
+        const externalResult = inspectExternalComments(snapshot.externalComments, {
+          enabled: true,
+          trustedLogins: externalCommentsPolicy.trustedLogins,
+          allowlistedBots: externalCommentsPolicy.allowlistedBots,
+          includeLinkedIssues: externalCommentsPolicy.includeLinkedIssues,
+          acknowledgedIds: externalCommentsPolicy.acknowledgedIds,
+        });
+        reasons.push(...externalResult.reasons);
+        if (externalResult.blockers.length > 0) externalCommentBlockers = externalResult.blockers;
+      } else if (enabled !== false) {
+        add('externalCommentsIncomplete');
+      }
+    }
+  }
+  const decision: Decision = { ready: reasons.length === 0, reasons, reviewers };
+  if (externalCommentBlockers) decision.externalCommentBlockers = externalCommentBlockers;
+  return decision;
 }
 
 export function sameRevision(a: Snapshot, b: Snapshot): boolean {

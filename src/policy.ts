@@ -2,7 +2,7 @@
 檔案用途：把專案政策與通用判斷分離；所在層：設定邊界。
 主要關聯：gate.ts、reviewlatch.json、docs/configuration.md。
 */
-import { array, ASCII_LOGIN_RE, assertOwnKeys, InputError, integer, isReviewLatchCheckName, nonBlankString, object } from './model.ts';
+import { array, ASCII_LOGIN_RE, assertOwnKeys, boolean, hasInvisibleChars, InputError, integer, isReviewLatchCheckName, nonBlankString, object } from './model.ts';
 
 export type ReviewKind = 'approval' | 'codex' | 'gemini' | 'coderabbit' | 'claude' | 'copilot';
 // 透過 switch 縮窄聯合型別，避免對 r.kind 使用非 const 的 `as` 型別斷言。
@@ -20,6 +20,14 @@ function parseReviewKind(value: unknown): ReviewKind | null {
   }
 }
 
+export type ExternalCommentsPolicy = {
+  enabled: boolean;
+  trustedLogins: string[];
+  allowlistedBots: string[];
+  includeLinkedIssues: boolean;
+  acknowledgedIds?: string[];
+};
+
 export type Policy = {
   schemaVersion: 1;
   baseBranches: string[];
@@ -27,6 +35,7 @@ export type Policy = {
   requiredChecks: { name: string; appId: number | null }[];
   review: { kind: ReviewKind; logins: string[]; minimum: number };
   mergeMethod: 'merge' | 'squash' | 'rebase';
+  externalComments?: ExternalCommentsPolicy;
 };
 function parseMergeMethod(value: unknown): Policy['mergeMethod'] | null {
   switch (value) {
@@ -43,13 +52,21 @@ function strings(value: unknown, field: string): string[] {
   if (new Set(result).size !== result.length) throw new InputError(field);
   return result;
 }
+function asciiLogins(value: unknown, field: string): string[] {
+  const rawLogins = strings(value, field);
+  // 必須先驗證純 ASCII 字元再轉小寫（同時容許大小寫 [BOT] 後綴），防止 U+212A (Kelvin 符號) 折疊成 'k' 繞過檢查。
+  if (rawLogins.some((login) => !ASCII_LOGIN_RE.test(login))) throw new InputError(field);
+  const logins = rawLogins.map((login) => login.toLowerCase());
+  if (new Set(logins).size !== logins.length) throw new InputError(field);
+  return logins;
+}
 function keys(value: Record<string, unknown>, allowed: string[], field: string): void {
   // 設定打錯字、多餘欄位或 own __proto__ 都應停止，不能把拼錯的安全條件默默忽略。
   assertOwnKeys(value, allowed, field);
 }
 export function parsePolicy(value: unknown): Policy {
   const v = object(value, 'policy');
-  keys(v, ['schemaVersion', 'baseBranches', 'releaseBranches', 'requiredChecks', 'review', 'mergeMethod'], 'policy.keys');
+  keys(v, ['schemaVersion', 'baseBranches', 'releaseBranches', 'requiredChecks', 'review', 'mergeMethod', 'externalComments'], 'policy.keys');
   if (v.schemaVersion !== 1) throw new InputError('policy.schemaVersion');
   const baseBranches = strings(v.baseBranches, 'baseBranches');
   const releaseBranches = strings(v.releaseBranches, 'releaseBranches');
@@ -71,16 +88,41 @@ export function parsePolicy(value: unknown): Policy {
   keys(r, ['kind', 'logins', 'minimum'], 'review.keys');
   const kind = parseReviewKind(r.kind);
   if (kind === null) throw new InputError('review.kind');
-  const rawLogins = strings(r.logins, 'review.logins');
-  // 必須先驗證純 ASCII 字元再轉小寫（同時容許大小寫 [BOT] 後綴），防止 U+212A (Kelvin 符號) 折疊成 'k' 繞過檢查。
-  if (rawLogins.some((login) => !ASCII_LOGIN_RE.test(login))) throw new InputError('review.logins');
-  const logins = rawLogins.map((login) => login.toLowerCase());
-  if (new Set(logins).size !== logins.length) throw new InputError('review.logins');
+  const logins = asciiLogins(r.logins, 'review.logins');
   const minimum = integer(r.minimum, 'review.minimum');
   if (minimum > logins.length) throw new InputError('review.minimum');
   // 不可用 String(v.mergeMethod)，否則陣列 ["squash"] 或具 toString() 的物件會被隱式轉型通過。
   const mergeMethod = parseMergeMethod(v.mergeMethod);
   if (mergeMethod === null) throw new InputError('mergeMethod');
-  return { schemaVersion: 1, baseBranches, releaseBranches, requiredChecks,
-    review: { kind, logins, minimum }, mergeMethod };
+  const parsed: Policy = {
+    schemaVersion: 1,
+    baseBranches,
+    releaseBranches,
+    requiredChecks,
+    review: { kind, logins, minimum },
+    mergeMethod,
+  };
+  // 僅在明確設定 externalComments 時保留欄位，維持既有政策物件與測試完全相等的相容性。
+  // 絕不隱式併入 review.logins 或 PR 作者：信任名單與 bot 白名單必須各自明確授權。
+  if (v.externalComments !== undefined) {
+    const ec = object(v.externalComments, 'externalComments');
+    keys(ec, ['enabled', 'trustedLogins', 'allowlistedBots', 'includeLinkedIssues', 'acknowledgedIds'], 'externalComments.keys');
+    const enabled = boolean(ec.enabled, 'externalComments.enabled');
+    const includeLinkedIssues = boolean(ec.includeLinkedIssues, 'externalComments.includeLinkedIssues');
+    const trustedLogins = asciiLogins(ec.trustedLogins, 'externalComments.trustedLogins');
+    const allowlistedBots = asciiLogins(ec.allowlistedBots, 'externalComments.allowlistedBots');
+    const externalComments: ExternalCommentsPolicy = {
+      enabled,
+      trustedLogins,
+      allowlistedBots,
+      includeLinkedIssues,
+    };
+    if (ec.acknowledgedIds !== undefined) {
+      const acknowledgedIds = strings(ec.acknowledgedIds, 'externalComments.acknowledgedIds');
+      if (acknowledgedIds.some((id) => hasInvisibleChars(id))) throw new InputError('externalComments.acknowledgedIds');
+      externalComments.acknowledgedIds = acknowledgedIds;
+    }
+    parsed.externalComments = externalComments;
+  }
+  return parsed;
 }

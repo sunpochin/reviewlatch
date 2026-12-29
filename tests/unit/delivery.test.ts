@@ -42,3 +42,95 @@ test('an ambiguous write is never retried', () => {
   expect(() => mergePullRequest(() => { writes++; throw new Error('timeout'); }, 'example/project', 7, policy(), options, () => snapshot())).toThrow('publicationUnknown');
   expect(writes).toBe(1);
 });
+
+test('external human comment blocks merge execution on first or second snapshot and succeeds when clean', () => {
+  const ecPolicy = {
+    ...policy(),
+    externalComments: {
+      enabled: true,
+      trustedLogins: ['reviewer-example'],
+      allowlistedBots: ['ci-bot[bot]'],
+      includeLinkedIssues: true,
+    },
+  };
+  const externalEvidence = {
+    complete: true,
+    linkedIssueNumbers: [],
+    comments: [{
+      id: 'pr_comment:99',
+      source: 'pr_comment' as const,
+      login: 'outside-contributor',
+      authorType: 'User' as const,
+      at: '2026-01-02T01:00:00.000Z',
+      url: 'https://github.com/example/project/pull/7#issuecomment-99',
+      body: 'Wait on this.',
+    }],
+  };
+
+  let writes = 0;
+  const blockedFirst = mergePullRequest(
+    () => { writes++; return {}; },
+    'example/project',
+    7,
+    ecPolicy,
+    options,
+    () => ({ ...snapshot(), externalComments: externalEvidence }),
+  );
+  expect(blockedFirst.merged).toBe(false);
+  expect(blockedFirst.decision.ready).toBe(false);
+  expect(blockedFirst.decision.reasons.map((r) => r.code)).toEqual(['externalHumanComment']);
+  expect(writes).toBe(0);
+
+  let reads = 0;
+  const blockedSecond = mergePullRequest(
+    () => { writes++; return {}; },
+    'example/project',
+    7,
+    ecPolicy,
+    options,
+    () => {
+      reads++;
+      return {
+        ...snapshot(),
+        externalComments: reads === 1 ? { complete: true, linkedIssueNumbers: [], comments: [] } : externalEvidence,
+      };
+    },
+  );
+  expect(blockedSecond.merged).toBe(false);
+  expect(blockedSecond.decision.ready).toBe(false);
+  expect(blockedSecond.decision.reasons.map((r) => r.code)).toEqual(['externalHumanComment']);
+  expect(writes).toBe(0);
+
+  const merged = snapshot(); merged.state = 'MERGED';
+  const fake = fakeGitHub(merged);
+  const run: Runner = (args) => {
+    if (args.includes('PUT')) { writes++; return { merged: true, sha: 'c'.repeat(40) }; }
+    return fake.run(args);
+  };
+  const cleanResult = mergePullRequest(
+    run,
+    'example/project',
+    7,
+    ecPolicy,
+    options,
+    () => ({
+      ...snapshot(),
+      externalComments: {
+        complete: true,
+        linkedIssueNumbers: [],
+        comments: [{
+          id: 'pr_comment:100',
+          source: 'pr_comment',
+          login: 'ci-bot[bot]',
+          authorType: 'Bot',
+          at: '2026-01-02T01:00:00.000Z',
+          url: 'https://github.com/example/project/pull/7#issuecomment-100',
+          body: 'Automated note.',
+        }],
+      },
+    }),
+  );
+  expect(cleanResult.merged).toBe(true);
+  expect(writes).toBe(1);
+});
+

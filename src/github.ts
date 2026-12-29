@@ -3,10 +3,31 @@
 主要關聯：model.ts、gate.ts、delivery.ts；固定 github.com 並以 argv 呼叫，避免 shell 注入。
 */
 import { spawnSync } from 'node:child_process';
-import { array, ASCII_LOGIN_RE, boolean, InputError, integer, isPlainObject, nonBlankString, object, parseIsoInstant, parseSnapshot, repository, sha, UNKNOWN_COMMIT_SHA, type Snapshot } from './model.ts';
+import {
+  array,
+  ASCII_LOGIN_RE,
+  boolean,
+  githubHttpsUrl,
+  hasInvisibleChars,
+  InputError,
+  integer,
+  isPlainObject,
+  nonBlankString,
+  object,
+  parseIsoInstant,
+  parseSnapshot,
+  repository,
+  sha,
+  UNKNOWN_COMMIT_SHA,
+  type ExternalComment,
+  type ExternalCommentAuthorType,
+  type ExternalCommentsEvidence,
+  type Snapshot,
+} from './model.ts';
 import { completedCodexSummary, isBotFailureForKind, isCodexSummary, isInlineCountReviewKind, reviewedCommit, sameRevision } from './gate.ts';
 import { DEFAULT_HISTORY_LIMIT, MAX_HISTORY_LIMIT } from './history.ts';
-import { parsePolicy, type Policy } from './policy.ts';
+import { parsePolicy, type ExternalCommentsPolicy, type Policy } from './policy.ts';
+import { extractLinkedIssueNumbers } from './readiness.ts';
 import { parseReviewIssueComments, type ReviewIssueComment } from './review-loop.ts';
 
 export type Runner = (args: string[]) => unknown;
@@ -325,6 +346,183 @@ function trustedBotIssueCommentLogin(user: unknown, trustedLogins: readonly stri
   return login;
 }
 
+const PR_BODY_QUERY = 'query($owner:String!,$name:String!,$number:Int!){ repository(owner:$owner,name:$name){ nameWithOwner pullRequest(number:$number){ number body } } }';
+
+function mapExternalAuthor(user: unknown): { login: string | null; authorType: ExternalCommentAuthorType } {
+  if (user === null) return { login: null, authorType: 'Unknown' };
+  if (!isPlainObject(user)) throw new OperationError('github');
+  const rawLogin = user.login;
+  if (typeof rawLogin !== 'string' || !rawLogin.trim().length || hasInvisibleChars(rawLogin)) {
+    throw new OperationError('github');
+  }
+  let authorType: ExternalCommentAuthorType = 'Unknown';
+  switch (user.type) {
+    case 'User':
+    case 'Bot':
+    case 'Organization':
+    case 'Mannequin':
+      authorType = user.type;
+      break;
+    default:
+      authorType = 'Unknown';
+      break;
+  }
+  return { login: rawLogin, authorType };
+}
+
+function requireExternalId(raw: unknown): string {
+  if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 1) return String(raw);
+  if (typeof raw === 'string' && raw.trim().length > 0 && !hasInvisibleChars(raw)) return raw;
+  throw new OperationError('github');
+}
+
+function requireExternalTimestamp(raw: unknown): string {
+  const instant = typeof raw === 'string' ? parseIsoInstant(raw, { allowSubMsNonZero: true }) : null;
+  if (instant === null) throw new OperationError('github');
+  return new Date(instant).toISOString();
+}
+
+function requireExternalUrl(raw: unknown): string {
+  try {
+    return githubHttpsUrl(raw, 'externalComment.url');
+  } catch {
+    throw new OperationError('github');
+  }
+}
+
+function readPrBody(run: Runner, repo: string, number: number): string {
+  const data = gql(run, PR_BODY_QUERY, variables(repo, number));
+  const repoObj = object(data.repository, 'repository');
+  if (!matchesRepoAscii(repoObj.nameWithOwner, repo)) throw new OperationError('github');
+  const pr = object(repoObj.pullRequest, 'pullRequest');
+  if (pr.number !== number) throw new OperationError('github');
+  if (pr.body === null) return '';
+  if (typeof pr.body !== 'string') throw new OperationError('github');
+  return pr.body;
+}
+
+function collectExternalCommentsEvidence(
+  run: Runner,
+  repo: string,
+  number: number,
+  externalPolicy: ExternalCommentsPolicy,
+  rawIssueComments: Record<string, unknown>[],
+  rawReviews: Record<string, unknown>[],
+  rawInlineComments: Record<string, unknown>[],
+): ExternalCommentsEvidence {
+  const seenIds = new Set<string>();
+  const comments: ExternalComment[] = [];
+  const pushUnique = (comment: ExternalComment): void => {
+    if (seenIds.has(comment.id)) throw new OperationError('github');
+    seenIds.add(comment.id);
+    comments.push(comment);
+  };
+
+  for (const c of rawIssueComments) {
+    if (typeof c.body !== 'string') throw new OperationError('github');
+    const author = mapExternalAuthor(c.user);
+    pushUnique({
+      id: `pr_comment:${requireExternalId(c.id)}`,
+      source: 'pr_comment',
+      login: author.login,
+      authorType: author.authorType,
+      at: requireExternalTimestamp(c.created_at),
+      url: requireExternalUrl(c.html_url),
+      body: c.body,
+    });
+  }
+
+  for (const r of rawReviews) {
+    if (r.body !== null && r.body !== undefined && typeof r.body !== 'string') {
+      throw new OperationError('github');
+    }
+    const body = typeof r.body === 'string' ? r.body : '';
+    // 僅跳過純 ASCII 空白的單純 APPROVED 或行內留言容器；保留 BOM（\ufeff）、\u2028、\u2029、NBSP 或 ZWSP 等隱形字元內文。
+    if (/^[ \t\r\n\f\v]*$/.test(body)) continue;
+    const author = mapExternalAuthor(r.user);
+    pushUnique({
+      id: `pr_review:${requireExternalId(r.id)}`,
+      source: 'pr_review',
+      login: author.login,
+      authorType: author.authorType,
+      at: requireExternalTimestamp(r.submitted_at),
+      url: requireExternalUrl(r.html_url),
+      body,
+    });
+  }
+
+  for (const c of rawInlineComments) {
+    if (typeof c.body !== 'string') throw new OperationError('github');
+    const author = mapExternalAuthor(c.user);
+    pushUnique({
+      id: `pr_inline_comment:${requireExternalId(c.id)}`,
+      source: 'pr_inline_comment',
+      login: author.login,
+      authorType: author.authorType,
+      at: requireExternalTimestamp(c.created_at),
+      url: requireExternalUrl(c.html_url),
+      body: c.body,
+    });
+  }
+
+  const linkedIssueNumbersSet = new Set<number>();
+  if (externalPolicy.includeLinkedIssues) {
+    const prBody = readPrBody(run, repo, number);
+    const bodyIssues = extractLinkedIssueNumbers(prBody, repo);
+    const closingNodes = connection(run, repo, number, 'closingIssuesReferences', 'id number repository { nameWithOwner }');
+
+    const linkedTargets = new Map<string, { repo: string; number: number }>();
+    const addTarget = (issueRepo: string, issueNum: number): void => {
+      if (issueRepo.toLowerCase() === repo.toLowerCase() && issueNum === number) return;
+      const key = `${issueRepo.toLowerCase()}#${issueNum}`;
+      if (!linkedTargets.has(key)) linkedTargets.set(key, { repo: issueRepo, number: issueNum });
+    };
+
+    for (const num of bodyIssues) addTarget(repo, num);
+    for (const node of closingNodes) {
+      let issueRepo: string;
+      let issueNum: number;
+      try {
+        issueRepo = repository(object(node.repository, 'closingIssue.repository').nameWithOwner);
+        issueNum = integer(node.number, 'closingIssue.number');
+      } catch {
+        throw new OperationError('github');
+      }
+      addTarget(issueRepo, issueNum);
+    }
+
+    const sortedTargets = [...linkedTargets.values()].sort((a, b) => {
+      const aRepo = a.repo.toLowerCase();
+      const bRepo = b.repo.toLowerCase();
+      return (aRepo < bRepo ? -1 : aRepo > bRepo ? 1 : 0) || a.number - b.number;
+    });
+    for (const target of sortedTargets) {
+      linkedIssueNumbersSet.add(target.number);
+      const issueComments = restPages(run, `repos/${target.repo}/issues/${target.number}/comments?per_page=100`);
+      for (const c of issueComments) {
+        if (typeof c.body !== 'string') throw new OperationError('github');
+        const author = mapExternalAuthor(c.user);
+        pushUnique({
+          id: `linked_issue_comment:${target.repo.toLowerCase()}#${target.number}:${requireExternalId(c.id)}`,
+          source: 'linked_issue_comment',
+          login: author.login,
+          authorType: author.authorType,
+          at: requireExternalTimestamp(c.created_at),
+          url: requireExternalUrl(c.html_url),
+          body: c.body,
+          issueNumber: target.number,
+        });
+      }
+    }
+  }
+
+  return {
+    complete: true,
+    linkedIssueNumbers: [...linkedIssueNumbersSet].sort((a, b) => a - b),
+    comments,
+  };
+}
+
 function collectSnapshotInternal(
   run: Runner,
   repo: string,
@@ -338,6 +536,12 @@ function collectSnapshotInternal(
   const firstCrossRepo = boolean(first.isCrossRepository, 'isCrossRepository');
   const endpoint = `repos/${repository(repo)}`;
   const asOfInstant = options.asOfInstant;
+  // 歷史審計（asOfInstant !== undefined）不抓取即時外部留言與關聯 issue，
+  // 避免合併後留言/編輯污染歷史快照或讓 50 筆審計暴增 API 呼叫。單次讀取避免 getter TOCTOU。
+  const rawExternalPolicy = policy === null ? undefined : policy.externalComments;
+  const externalPolicy = rawExternalPolicy?.enabled === true && asOfInstant === undefined
+    ? rawExternalPolicy
+    : null;
   const rawReviews = restPages(run, `${endpoint}/pulls/${number}/reviews?per_page=100`)
     .filter((r) => {
       if (r.state === 'PENDING') return false;
@@ -348,10 +552,14 @@ function collectSnapshotInternal(
     });
   let commentCounts: Map<number, number> | null = null;
   const inlineBotMode = policy !== null && isInlineCountReviewKind(policy.review.kind);
+  let rawInlineComments: Record<string, unknown>[] | null = null;
+  if (inlineBotMode || externalPolicy !== null) {
+    rawInlineComments = restPages(run, `${endpoint}/pulls/${number}/comments?per_page=100`);
+  }
   if (inlineBotMode) {
     // 僅在行內意見型 AI 審查模式抓行內審查留言並依 pull_request_review_id 計數，確保必須 0 則行內意見才算通過。
     commentCounts = new Map<number, number>();
-    for (const c of restPages(run, `${endpoint}/pulls/${number}/comments?per_page=100`)) {
+    for (const c of rawInlineComments!) {
       if (asOfInstant !== undefined) {
         const commentCreated = parseOptionalGitHubInstant(c.created_at);
         if (commentCreated === null) throw new OperationError('github');
@@ -404,9 +612,13 @@ function collectSnapshotInternal(
     }
     return baseReview;
   });
+  let rawIssueComments: Record<string, unknown>[] | null = null;
+  if ((policy !== null && policy.review.kind === 'codex') || inlineBotMode || externalPolicy !== null) {
+    rawIssueComments = restPages(run, `${endpoint}/issues/${number}/comments?per_page=100`);
+  }
   if (policy !== null && policy.review.kind === 'codex') {
     const resolved = new Map<string, string>();
-    for (const comment of restPages(run, `${endpoint}/issues/${number}/comments?per_page=100`)) {
+    for (const comment of rawIssueComments!) {
       const login = trustedBotIssueCommentLogin(comment.user, policy.review.logins);
       if (login === null || typeof comment.body !== 'string') continue;
       const updatedInstant = parseOptionalGitHubInstant(comment.updated_at);
@@ -460,7 +672,7 @@ function collectSnapshotInternal(
     }
   } else if (inlineBotMode) {
     // Gemini / CodeRabbit / Claude / Copilot 的配額耗盡、略過審查或失敗通知可能發在 PR issue comments；須採計成最新失效紀錄以覆寫先前乾淨審查（fail closed）。
-    for (const comment of restPages(run, `${endpoint}/issues/${number}/comments?per_page=100`)) {
+    for (const comment of rawIssueComments!) {
       const login = trustedBotIssueCommentLogin(comment.user, policy.review.logins);
       if (login === null || typeof comment.body !== 'string') continue;
       const updatedInstant = parseOptionalGitHubInstant(comment.updated_at);
@@ -495,6 +707,17 @@ function collectSnapshotInternal(
       });
     }
   }
+  const externalComments = externalPolicy !== null
+    ? collectExternalCommentsEvidence(
+        run,
+        repo,
+        number,
+        externalPolicy,
+        rawIssueComments!,
+        rawReviews,
+        rawInlineComments!,
+      )
+    : undefined;
   const threadSelection = asOfInstant !== undefined ? 'id isResolved path comments(first:1){ nodes{ createdAt } }' : 'id isResolved path';
   const rawThreads = connection(run, repo, number, 'reviewThreads', threadSelection);
   const threads = asOfInstant === undefined
@@ -533,7 +756,7 @@ function collectSnapshotInternal(
       throw new OperationError('github');
     }
   }
-  const snapshot = parseSnapshot({
+  const rawSnapshot: Record<string, unknown> = {
     schemaVersion: 1, repository: repo, number, author: object(first.author, 'author').login,
     state: first.state, draft: first.isDraft, head, headBranch: first.headRefName,
     base: first.baseRefOid, baseBranch: first.baseRefName, mergeable: first.mergeable, mergeState: first.mergeStateStatus,
@@ -553,7 +776,11 @@ function collectSnapshotInternal(
       ...dedupClassicStatuses(statuses, asOfInstant),
     ],
     dependents: children.map((c) => c.number),
-  });
+  };
+  if (externalComments !== undefined) {
+    rawSnapshot.externalComments = externalComments;
+  }
+  const snapshot = parseSnapshot(rawSnapshot);
   const last = readRevision(run, repo, number);
   if (
     last.headRefOid !== snapshot.head

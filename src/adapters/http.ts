@@ -285,11 +285,24 @@ export class StrictHttpClient {
 
     return await new Promise<HttpResponse>((resolvePromise, rejectPromise) => {
       let settled = false;
+      let req: http.ClientRequest | null = null;
+      const clearDeadline = () => {
+        if (deadlineTimer !== null) {
+          clearTimeout(deadlineTimer);
+          deadlineTimer = null;
+        }
+      };
       const fail = (err: Error) => {
         if (settled) return;
         settled = true;
+        clearDeadline();
         rejectPromise(err);
       };
+      // Node 的 socket timeout 僅偵測閒置，另設總執行時間牆上時鐘上限以防慢滴回應長期霸佔連線與租約。
+      let deadlineTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+        if (req) req.destroy();
+        fail(new HttpTransportError('timeout', `Request deadline exceeded after ${this.timeoutMs}ms`));
+      }, this.timeoutMs);
 
       const onResponse = (res: http.IncomingMessage) => {
         const status = res.statusCode ?? 0;
@@ -304,7 +317,7 @@ export class StrictHttpClient {
         res.on('data', (chunk: Buffer) => {
           total += chunk.length;
           if (total > this.maxBytes) {
-            req.destroy();
+            if (req) req.destroy();
             fail(new HttpTransportError('responseTooLarge', `Response exceeded ${this.maxBytes} bytes`));
             return;
           }
@@ -313,6 +326,7 @@ export class StrictHttpClient {
         res.on('end', () => {
           if (settled) return;
           settled = true;
+          clearDeadline();
           resolvePromise({
             status,
             headers: normalizeHeaders(res.headers),
@@ -323,7 +337,7 @@ export class StrictHttpClient {
       };
 
       // 直接連接已驗證的 IP（socket IP pinning），並為 TLS 綁定白名單主機名稱作為 SNI 與憑證驗證目標。
-      const req = useHttp
+      req = useHttp
         ? http.request({ host: connectIp, port, path: input.path, method, headers: reqHeaders, timeout: this.timeoutMs }, onResponse)
         : https.request(
             {

@@ -13,6 +13,7 @@ import { dirname } from 'node:path';
 import { validateRepositoryPath } from '../adapters/contract.ts';
 import {
   classifyGitHubWebhook,
+  DEFAULT_MAX_WEBHOOK_BODY_BYTES,
   DEFAULT_SEEN_DELIVERY_CAPACITY,
   makeMergeGroupMappingKey,
   verifyGitHubWebhookSignature,
@@ -32,7 +33,8 @@ import {
   UNKNOWN_COMMIT_SHA,
 } from '../model.ts';
 
-export const MAX_WEBHOOK_BYTES = 1_048_576;
+// 與純核心 DEFAULT_MAX_WEBHOOK_BODY_BYTES（5 MiB）對齊，避免合法的大型 push/check_run Webhook 遭提前 413 拒收。
+export const MAX_WEBHOOK_BYTES = DEFAULT_MAX_WEBHOOK_BODY_BYTES;
 export const DEFAULT_DELIVERY_RETENTION_MS = 24 * 60 * 60 * 1000;
 export const DEFAULT_LEASE_TTL_MS = 60_000;
 export const COMPLETION_WRITE_WINDOW_MS = 30_000;
@@ -63,6 +65,8 @@ export type DirtyTarget = {
   readonly expectedBaseSha?: string | null;
   readonly expectedBaseShaPrefix?: string | null;
   readonly pinnedPrShas?: Readonly<Record<number, string>>;
+  readonly supersededHeadSha?: string | null;
+  readonly triggerRepoFanout?: boolean;
   readonly taskKind?: OutboxTaskKind;
   readonly targetKind?: DirtyTargetKind;
   readonly event: string;
@@ -151,6 +155,12 @@ export interface OutboxStore {
     headSha: string,
     prNumber: number,
     prHeadSha: string,
+    nowMs?: number,
+  ): Promise<boolean>;
+  setPendingMergeGroupCheckRun?(
+    repository: string,
+    headSha: string,
+    checkRunId: number | null,
     nowMs?: number,
   ): Promise<boolean>;
   destroyMergeGroup?(
@@ -342,6 +352,8 @@ function buildUpdatedMergeGroupRecord(
   const baseBranch = input.baseBranch !== undefined ? input.baseBranch : (existing?.baseBranch ?? null);
   const basePair = mergeExpectedBasePair(existing, input);
   const pinnedPrShas = mergePinnedPrShas(existing?.pinnedPrShas, input.pinnedPrShas);
+  const pendingCheckRunId =
+    existing?.pendingCheckRunId !== undefined ? existing.pendingCheckRunId : null;
   return {
     repository,
     installationId,
@@ -351,6 +363,7 @@ function buildUpdatedMergeGroupRecord(
     expectedBaseSha: basePair.expectedBaseSha,
     expectedBaseShaPrefix: basePair.expectedBaseShaPrefix,
     ...(pinnedPrShas ? { pinnedPrShas } : {}),
+    ...(pendingCheckRunId !== null ? { pendingCheckRunId } : {}),
     updatedAtMs: nowMs,
   };
 }
@@ -579,6 +592,63 @@ export class InMemoryOutboxStore implements OutboxStore {
     for (const mgItem of crossUpdatedItems) {
       this.items.set(mgItem.key, mgItem);
     }
+    // pull_request.synchronize 推進 head 時，同步將 supersededHeadSha（payload.before）標記為髒並遞增 dirtySeq，
+    // 防止 force-push 退回舊 commit 時暫時沿用先前的 completed/success Check Run。
+    if (
+      taskKind === 'evaluate_head'
+      && typeof target.supersededHeadSha === 'string'
+      && FULL_SHA40_RE.test(target.supersededHeadSha)
+    ) {
+      const supersededSha = target.supersededHeadSha.toLowerCase();
+      if (supersededSha !== UNKNOWN_COMMIT_SHA && supersededSha !== item.headSha.toLowerCase()) {
+        const oldKey = makeTargetKey(item.repository, supersededSha, 'evaluate_head');
+        const oldMg = this.mergeGroups.get(makeMergeGroupKey(item.repository, supersededSha)) ?? null;
+        this.items.set(
+          oldKey,
+          buildNextEnqueuedItem(
+            oldKey,
+            {
+              taskKind: 'evaluate_head',
+              targetKind: oldMg ? 'merge_group' : 'pull_request_head',
+              installationId: item.installationId,
+              repository: item.repository,
+              headSha: supersededSha,
+              prNumber: item.prNumber,
+              prNumbers: item.prNumbers,
+              baseBranch: oldMg?.baseBranch ?? target.baseBranch,
+              expectedBaseSha: oldMg?.expectedBaseSha,
+              expectedBaseShaPrefix: oldMg?.expectedBaseShaPrefix,
+              pinnedPrShas: oldMg?.pinnedPrShas,
+              event: target.event,
+            },
+            this.items.get(oldKey),
+            oldMg,
+            nowMs,
+          ),
+        );
+      }
+    }
+    // 堆疊 PR 開啟、重開或改動目標分支時，於同一原子交易內補入 repo_fanout 使父 PR 與活躍 merge_group 一併重評。
+    if (target.triggerRepoFanout === true) {
+      const fanoutKey = makeTargetKey(item.repository, UNKNOWN_COMMIT_SHA, 'repo_fanout');
+      this.items.set(
+        fanoutKey,
+        buildNextEnqueuedItem(
+          fanoutKey,
+          {
+            taskKind: 'repo_fanout',
+            targetKind: 'pull_request_head',
+            installationId: item.installationId,
+            repository: item.repository,
+            headSha: UNKNOWN_COMMIT_SHA,
+            event: target.event,
+          },
+          this.items.get(fanoutKey),
+          null,
+          nowMs,
+        ),
+      );
+    }
     if (shouldRecordDelivery) {
       this.deliveries.set(normDeliveryId, nowMs);
     }
@@ -625,6 +695,29 @@ export class InMemoryOutboxStore implements OutboxStore {
         ...existingItem,
         pinnedPrShas: mergePinnedPrShas(existingItem.pinnedPrShas, nextPinned),
       });
+    }
+    return true;
+  }
+
+  public async setPendingMergeGroupCheckRun(
+    repository: string,
+    headSha: string,
+    checkRunId: number | null,
+    nowMs = Date.now(),
+  ): Promise<boolean> {
+    this.pruneDeliveries(nowMs);
+    const repo = validateRepositoryPath('github', repository, 'repository');
+    const mgSha = sha(headSha, 'headSha');
+    const mgKey = makeMergeGroupKey(repo, mgSha);
+    const existingMg = this.mergeGroups.get(mgKey);
+    // 僅更新仍處於活躍狀態的 merge_group，避免併發 destroyed 後復活映射。
+    if (!existingMg) return false;
+    if (checkRunId === null) {
+      const { pendingCheckRunId: _removed, ...rest } = existingMg;
+      this.mergeGroups.set(mgKey, rest);
+    } else {
+      const validId = integer(checkRunId, 'checkRunId', 1);
+      this.mergeGroups.set(mgKey, { ...existingMg, pendingCheckRunId: validId });
     }
     return true;
   }
@@ -852,87 +945,112 @@ export class FileOutboxStore implements OutboxStore {
     try {
       const raw = readFileSync(this.filePath, 'utf8');
       const parsed = object(parseStrictJson(raw, 'outbox'), 'outbox');
-      const itemsObj = isPlainObject(parsed.items) ? parsed.items : {};
-      const delivObj = isPlainObject(parsed.deliveries) ? parsed.deliveries : {};
-      const mgObj = isPlainObject(parsed.mergeGroups) ? parsed.mergeGroups : {};
+      // 嚴格驗證頂層區塊與每筆持久化紀錄結構；發現毀損時拋錯讓上游回 503，絕不靜默歸零覆寫 outbox.json 遺失待失效目標。
+      if (!isPlainObject(parsed.items) || !isPlainObject(parsed.deliveries)) {
+        throw new InputError('outbox');
+      }
+      if (parsed.mergeGroups !== undefined && !isPlainObject(parsed.mergeGroups)) {
+        throw new InputError('outbox');
+      }
+      const itemsObj = parsed.items;
+      const delivObj = parsed.deliveries;
+      const mgObj = parsed.mergeGroups ?? {};
       const items: Record<string, OutboxItem> = {};
       for (const [k, v] of Object.entries(itemsObj)) {
-        if (isPlainObject(v) && typeof v.key === 'string' && typeof v.dirtySeq === 'number') {
-          const rawPrNumbers = Array.isArray(v.prNumbers)
-            ? v.prNumbers.filter((n): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 1)
-            : [];
-          const singlePr = typeof v.prNumber === 'number' && Number.isSafeInteger(v.prNumber) && v.prNumber >= 1
-            ? v.prNumber
-            : undefined;
-          const mergedPrs = mergePrNumbers([], rawPrNumbers, singlePr);
-          // 刻意忽略舊版磁碟檔案中的 expectedPrShas（先前誤存 merge_group.head_ref 的 base_sha），僅還原新欄位。
-          const expectedBaseSha = sanitizeExpectedBaseSha(v.expectedBaseSha);
-          const expectedBaseShaPrefix = expectedBaseSha ?? sanitizeExpectedBaseShaPrefix(v.expectedBaseShaPrefix);
-          const pinnedPrShas = sanitizePinnedPrShas(v.pinnedPrShas);
-          const invAttempts = typeof v.invalidationAttempts === 'number' ? Number(v.invalidationAttempts) : 0;
-          const snapAttempts = typeof v.snapshotAttempts === 'number' ? Number(v.snapshotAttempts) : 0;
-          const baseAttempts = typeof v.attempts === 'number' ? Number(v.attempts) : 0;
-          const targetKind = parseTargetKind(v.targetKind);
-          const includeBaseFields =
-            targetKind === 'merge_group' || expectedBaseSha !== null || expectedBaseShaPrefix !== null;
-
-          items[k] = {
-            key: v.key,
-            taskKind: parseTaskKind(v.taskKind),
-            targetKind,
-            installationId: Number(v.installationId),
-            repository: String(v.repository),
-            headSha: String(v.headSha),
-            prNumber: mergedPrs[0] ?? singlePr,
-            prNumbers: mergedPrs,
-            ...(includeBaseFields ? { expectedBaseSha, expectedBaseShaPrefix } : {}),
-            ...(pinnedPrShas ? { pinnedPrShas } : {}),
-            dirtySeq: Number(v.dirtySeq),
-            attempts: Math.max(baseAttempts, invAttempts + snapAttempts),
-            invalidationAttempts: invAttempts,
-            snapshotAttempts: snapAttempts,
-            needsInvalidation: typeof v.needsInvalidation === 'boolean' ? v.needsInvalidation : true,
-            checkRunId: typeof v.checkRunId === 'number' ? v.checkRunId : null,
-            snapshotSeq: typeof v.snapshotSeq === 'number' ? v.snapshotSeq : null,
-            updatedAtMs: Number(v.updatedAtMs ?? 0),
-            processingUntilMs: Number(v.processingUntilMs ?? 0),
-            leaseEpoch: typeof v.leaseEpoch === 'number' ? Number(v.leaseEpoch) : 0,
-            leaseToken: typeof v.leaseToken === 'string' ? v.leaseToken : null,
-          };
+        if (
+          !isPlainObject(v)
+          || typeof v.key !== 'string'
+          || typeof v.dirtySeq !== 'number'
+          || !Number.isSafeInteger(v.dirtySeq)
+          || typeof v.repository !== 'string'
+          || typeof v.headSha !== 'string'
+          || typeof v.installationId !== 'number'
+          || !Number.isSafeInteger(v.installationId)
+        ) {
+          throw new InputError('outbox');
         }
+        const rawPrNumbers = Array.isArray(v.prNumbers)
+          ? v.prNumbers.filter((n): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 1)
+          : [];
+        const singlePr = typeof v.prNumber === 'number' && Number.isSafeInteger(v.prNumber) && v.prNumber >= 1
+          ? v.prNumber
+          : undefined;
+        const mergedPrs = mergePrNumbers([], rawPrNumbers, singlePr);
+        // 刻意忽略舊版磁碟檔案中的 expectedPrShas（先前誤存 merge_group.head_ref 的 base_sha），僅還原新欄位。
+        const expectedBaseSha = sanitizeExpectedBaseSha(v.expectedBaseSha);
+        const expectedBaseShaPrefix = expectedBaseSha ?? sanitizeExpectedBaseShaPrefix(v.expectedBaseShaPrefix);
+        const pinnedPrShas = sanitizePinnedPrShas(v.pinnedPrShas);
+        const invAttempts = typeof v.invalidationAttempts === 'number' && Number.isSafeInteger(v.invalidationAttempts) ? v.invalidationAttempts : 0;
+        const snapAttempts = typeof v.snapshotAttempts === 'number' && Number.isSafeInteger(v.snapshotAttempts) ? v.snapshotAttempts : 0;
+        const baseAttempts = typeof v.attempts === 'number' && Number.isSafeInteger(v.attempts) ? v.attempts : 0;
+        const targetKind = parseTargetKind(v.targetKind);
+        const includeBaseFields =
+          targetKind === 'merge_group' || expectedBaseSha !== null || expectedBaseShaPrefix !== null;
+
+        items[k] = {
+          key: v.key,
+          taskKind: parseTaskKind(v.taskKind),
+          targetKind,
+          installationId: v.installationId,
+          repository: v.repository,
+          headSha: v.headSha,
+          prNumber: mergedPrs[0] ?? singlePr,
+          prNumbers: mergedPrs,
+          ...(includeBaseFields ? { expectedBaseSha, expectedBaseShaPrefix } : {}),
+          ...(pinnedPrShas ? { pinnedPrShas } : {}),
+          dirtySeq: v.dirtySeq,
+          attempts: Math.max(baseAttempts, invAttempts + snapAttempts),
+          invalidationAttempts: invAttempts,
+          snapshotAttempts: snapAttempts,
+          needsInvalidation: typeof v.needsInvalidation === 'boolean' ? v.needsInvalidation : true,
+          checkRunId: typeof v.checkRunId === 'number' ? v.checkRunId : null,
+          snapshotSeq: typeof v.snapshotSeq === 'number' ? v.snapshotSeq : null,
+          updatedAtMs: typeof v.updatedAtMs === 'number' && Number.isFinite(v.updatedAtMs) ? v.updatedAtMs : 0,
+          processingUntilMs: typeof v.processingUntilMs === 'number' && Number.isFinite(v.processingUntilMs) ? v.processingUntilMs : 0,
+          leaseEpoch: typeof v.leaseEpoch === 'number' && Number.isSafeInteger(v.leaseEpoch) ? v.leaseEpoch : 0,
+          leaseToken: typeof v.leaseToken === 'string' ? v.leaseToken : null,
+        };
       }
       const deliveries: Record<string, number> = {};
       for (const [k, v] of Object.entries(delivObj)) {
-        if (typeof v === 'number' && Number.isFinite(v)) {
-          deliveries[k] = v;
+        if (typeof v !== 'number' || !Number.isFinite(v)) {
+          throw new InputError('outbox');
         }
+        deliveries[k] = v;
       }
       const mergeGroups: Record<string, ActiveMergeGroupRecord> = {};
       for (const [k, v] of Object.entries(mgObj)) {
         if (
-          isPlainObject(v)
-          && typeof v.repository === 'string'
-          && typeof v.headSha === 'string'
-          && typeof v.installationId === 'number'
+          !isPlainObject(v)
+          || typeof v.repository !== 'string'
+          || typeof v.headSha !== 'string'
+          || typeof v.installationId !== 'number'
+          || !Number.isSafeInteger(v.installationId)
         ) {
-          const rawPrNumbers = Array.isArray(v.prNumbers)
-            ? v.prNumbers.filter((n): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 1)
-            : [];
-          const expectedBaseSha = sanitizeExpectedBaseSha(v.expectedBaseSha);
-          const expectedBaseShaPrefix = expectedBaseSha ?? sanitizeExpectedBaseShaPrefix(v.expectedBaseShaPrefix);
-          const pinnedPrShas = sanitizePinnedPrShas(v.pinnedPrShas);
-          mergeGroups[k] = {
-            repository: v.repository,
-            installationId: Number(v.installationId),
-            headSha: v.headSha.toLowerCase(),
-            prNumbers: mergePrNumbers([], rawPrNumbers, undefined),
-            baseBranch: typeof v.baseBranch === 'string' ? v.baseBranch : null,
-            expectedBaseSha,
-            expectedBaseShaPrefix,
-            ...(pinnedPrShas ? { pinnedPrShas } : {}),
-            updatedAtMs: typeof v.updatedAtMs === 'number' && Number.isFinite(v.updatedAtMs) ? v.updatedAtMs : 0,
-          };
+          throw new InputError('outbox');
         }
+        const rawPrNumbers = Array.isArray(v.prNumbers)
+          ? v.prNumbers.filter((n): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 1)
+          : [];
+        const expectedBaseSha = sanitizeExpectedBaseSha(v.expectedBaseSha);
+        const expectedBaseShaPrefix = expectedBaseSha ?? sanitizeExpectedBaseShaPrefix(v.expectedBaseShaPrefix);
+        const pinnedPrShas = sanitizePinnedPrShas(v.pinnedPrShas);
+        const pendingCheckRunId =
+          typeof v.pendingCheckRunId === 'number' && Number.isSafeInteger(v.pendingCheckRunId) && v.pendingCheckRunId >= 1
+            ? v.pendingCheckRunId
+            : null;
+        mergeGroups[k] = {
+          repository: v.repository,
+          installationId: v.installationId,
+          headSha: v.headSha.toLowerCase(),
+          prNumbers: mergePrNumbers([], rawPrNumbers, undefined),
+          baseBranch: typeof v.baseBranch === 'string' ? v.baseBranch : null,
+          expectedBaseSha,
+          expectedBaseShaPrefix,
+          ...(pinnedPrShas ? { pinnedPrShas } : {}),
+          ...(pendingCheckRunId !== null ? { pendingCheckRunId } : {}),
+          updatedAtMs: typeof v.updatedAtMs === 'number' && Number.isFinite(v.updatedAtMs) ? v.updatedAtMs : 0,
+        };
       }
       return { items, deliveries, mergeGroups };
     } catch (err) {
@@ -1095,6 +1213,54 @@ export class FileOutboxStore implements OutboxStore {
       for (const mgItem of crossUpdatedItems) {
         state.items[mgItem.key] = mgItem;
       }
+      if (
+        taskKind === 'evaluate_head'
+        && typeof target.supersededHeadSha === 'string'
+        && FULL_SHA40_RE.test(target.supersededHeadSha)
+      ) {
+        const supersededSha = target.supersededHeadSha.toLowerCase();
+        if (supersededSha !== UNKNOWN_COMMIT_SHA && supersededSha !== nextItem.headSha.toLowerCase()) {
+          const oldKey = makeTargetKey(nextItem.repository, supersededSha, 'evaluate_head');
+          const oldMg = state.mergeGroups[makeMergeGroupKey(nextItem.repository, supersededSha)] ?? null;
+          state.items[oldKey] = buildNextEnqueuedItem(
+            oldKey,
+            {
+              taskKind: 'evaluate_head',
+              targetKind: oldMg ? 'merge_group' : 'pull_request_head',
+              installationId: nextItem.installationId,
+              repository: nextItem.repository,
+              headSha: supersededSha,
+              prNumber: nextItem.prNumber,
+              prNumbers: nextItem.prNumbers,
+              baseBranch: oldMg?.baseBranch ?? target.baseBranch,
+              expectedBaseSha: oldMg?.expectedBaseSha,
+              expectedBaseShaPrefix: oldMg?.expectedBaseShaPrefix,
+              pinnedPrShas: oldMg?.pinnedPrShas,
+              event: target.event,
+            },
+            state.items[oldKey],
+            oldMg,
+            nowMs,
+          );
+        }
+      }
+      if (target.triggerRepoFanout === true) {
+        const fanoutKey = makeTargetKey(nextItem.repository, UNKNOWN_COMMIT_SHA, 'repo_fanout');
+        state.items[fanoutKey] = buildNextEnqueuedItem(
+          fanoutKey,
+          {
+            taskKind: 'repo_fanout',
+            targetKind: 'pull_request_head',
+            installationId: nextItem.installationId,
+            repository: nextItem.repository,
+            headSha: UNKNOWN_COMMIT_SHA,
+            event: target.event,
+          },
+          state.items[fanoutKey],
+          null,
+          nowMs,
+        );
+      }
       if (shouldRecordDelivery) {
         state.deliveries[normDeliveryId] = nowMs;
       }
@@ -1147,6 +1313,32 @@ export class FileOutboxStore implements OutboxStore {
           ...existingItem,
           pinnedPrShas: mergePinnedPrShas(existingItem.pinnedPrShas, nextPinned),
         };
+      }
+      this.saveState(state);
+      return true;
+    });
+  }
+
+  public setPendingMergeGroupCheckRun(
+    repository: string,
+    headSha: string,
+    checkRunId: number | null,
+    nowMs = Date.now(),
+  ): Promise<boolean> {
+    return this.runSerialized(() => {
+      const state = this.loadState();
+      this.pruneExpiredState(state, nowMs);
+      const repo = validateRepositoryPath('github', repository, 'repository');
+      const mgSha = sha(headSha, 'headSha');
+      const mgKey = makeMergeGroupKey(repo, mgSha);
+      const existingMg = state.mergeGroups[mgKey];
+      if (!existingMg) return false;
+      if (checkRunId === null) {
+        const { pendingCheckRunId: _removed, ...rest } = existingMg;
+        state.mergeGroups[mgKey] = rest;
+      } else {
+        const validId = integer(checkRunId, 'checkRunId', 1);
+        state.mergeGroups[mgKey] = { ...existingMg, pendingCheckRunId: validId };
       }
       this.saveState(state);
       return true;
@@ -1489,6 +1681,8 @@ export async function handleWebhookRequest(input: {
       expectedBaseSha: classified.target.expectedBaseSha,
       expectedBaseShaPrefix: classified.target.expectedBaseShaPrefix,
       pinnedPrShas: classified.target.pinnedPrShas,
+      supersededHeadSha: classified.target.supersededHeadSha,
+      triggerRepoFanout: classified.target.triggerRepoFanout,
       event: classified.eventName,
     };
     if (

@@ -143,6 +143,9 @@ describe('GitLab ForgeReader & ForgeAdapter', () => {
         if (method === 'GET' && path.includes('/notes')) {
           return { status: 200, headers: { 'x-next-page': '' }, body: '[]' };
         }
+        if (method === 'GET' && path.includes('/reviewers')) {
+          return { status: 200, headers: { 'x-next-page': '' }, body: '[]' };
+        }
         if (method === 'PUT' && path.endsWith('/merge_requests/5/merge')) {
           putPayload = object(parseStrictJson(body ?? '{}'));
           mrState = 'merged';
@@ -264,8 +267,8 @@ describe('GitLab ForgeReader & ForgeAdapter', () => {
         }
         if (method === 'GET' && path === '/api/v4/projects/acme-corp%2Fbilling-api/merge_requests/5') {
           mrReadCount += 1;
-          // collectSnapshot 會先呼叫 fetchProjectAndMr (1) + readRevision rev1 (2)，結尾再呼叫 readRevision rev2 (3)
-          const flippedToDraft = mrReadCount >= 3;
+          // collectSnapshot 由同一份 MR 回應建立 rev1 (1)，結尾再呼叫 readRevision rev2 (2)
+          const flippedToDraft = mrReadCount >= 2;
           return {
             status: 200,
             headers: {},
@@ -865,5 +868,204 @@ describe('Gitea ForgeReader & ForgeAdapter', () => {
       });
       expect(() => ghesReader.readRevision('acme-corp/billing', 5)).toThrow(InputError);
     }
+  });
+
+  test('deduplicates Gitea commit statuses by context (pending/failure -> success) and fails closed on unorderable conflicts', async () => {
+    const makeReader = (rows: unknown[]) =>
+      new GiteaForgeReader({
+        host: 'gitea.corp.example',
+        allowedHosts: ['gitea.corp.example'],
+        transport: async ({ path }) => {
+          if (path.endsWith('/pulls/12')) {
+            return {
+              status: 200,
+              headers: {},
+              body: JSON.stringify({
+                number: 12,
+                state: 'open',
+                draft: false,
+                merged: false,
+                mergeable: true,
+                html_url: 'https://gitea.corp.example/acme-corp/edge-proxy/pulls/12',
+                user: { login: 'bob-author' },
+                head: { sha: HEAD_SHA, ref: 'feat/status', repo: { full_name: 'acme-corp/edge-proxy', html_url: 'https://gitea.corp.example/acme-corp/edge-proxy' } },
+                base: { sha: BASE_SHA, ref: 'main', repo: { full_name: 'acme-corp/edge-proxy', html_url: 'https://gitea.corp.example/acme-corp/edge-proxy' } },
+              }),
+            };
+          }
+          if (path.includes('/statuses')) {
+            return {
+              status: 200,
+              headers: { 'x-total-count': String(rows.length) },
+              body: JSON.stringify(rows),
+            };
+          }
+          return { status: 200, headers: { 'x-total-count': '0' }, body: '[]' };
+        },
+      });
+
+    const policy = parsePolicy({
+      schemaVersion: 1,
+      baseBranches: ['main'],
+      releaseBranches: [],
+      requiredChecks: [{ name: 'ci/gitea', appId: null }],
+      review: { kind: 'approval', logins: ['alice-reviewer'], minimum: 1 },
+      mergeMethod: 'squash',
+    });
+
+    // 同秒 pending -> success 轉換透過遞增 id 去重後應得到 SUCCESS。
+    const readerRerun = makeReader([
+      { id: 1, context: 'ci/gitea', status: 'pending', created_at: '2026-12-28T10:00:00Z' },
+      { id: 2, context: 'ci/gitea', status: 'failure', created_at: '2026-12-28T10:00:00Z' },
+      { id: 3, context: 'ci/gitea', status: 'success', created_at: '2026-12-28T10:00:00Z' },
+    ]);
+    const snapOk = await readerRerun.collectSnapshot('acme-corp/edge-proxy', 12, policy, { includeDependents: false });
+    expect(snapOk.checks).toEqual([{ name: 'ci/gitea', state: 'SUCCESS', appId: null }]);
+
+    // 缺少時間戳與 id 且狀態互相矛盾時必須 fail closed 為 FAILURE。
+    const readerConflict = makeReader([
+      { context: 'ci/gitea', status: 'success' },
+      { context: 'ci/gitea', status: 'failure' },
+    ]);
+    const snapConflict = await readerConflict.collectSnapshot('acme-corp/edge-proxy', 12, policy, { includeDependents: false });
+    expect(snapConflict.checks).toEqual([{ name: 'ci/gitea', state: 'FAILURE', appId: null }]);
+  });
+
+  test('reads GitLab requested_changes from /reviewers, rejects split-read approval conflict, and retains unpinned bot failure notes', async () => {
+    const makeGitLabReader = (opts: {
+      reviewers: unknown[];
+      approvals: unknown[];
+      notes?: unknown[];
+      mrReviewers?: unknown;
+    }) =>
+      new GitLabForgeReader({
+        host: 'gitlab.corp.example',
+        allowedHosts: ['gitlab.corp.example'],
+        transport: async ({ path }) => {
+          if (path.endsWith('/projects/acme-corp%2Fbilling-api')) {
+            return {
+              status: 200,
+              headers: {},
+              body: JSON.stringify({
+                path_with_namespace: 'acme-corp/billing-api',
+                web_url: 'https://gitlab.corp.example/acme-corp/billing-api',
+              }),
+            };
+          }
+          if (path.endsWith('/merge_requests/9')) {
+            return {
+              status: 200,
+              headers: {},
+              body: JSON.stringify({
+                iid: 9,
+                state: 'opened',
+                draft: false,
+                sha: HEAD_SHA,
+                diff_refs: { head_sha: HEAD_SHA, base_sha: BASE_SHA },
+                source_branch: 'feat/gl',
+                target_branch: 'main',
+                source_project_id: 1,
+                target_project_id: 1,
+                has_conflicts: false,
+                detailed_merge_status: 'mergeable',
+                web_url: 'https://gitlab.corp.example/acme-corp/billing-api/-/merge_requests/9',
+                author: { username: 'bob-author' },
+                updated_at: '2026-12-28T10:00:00Z',
+                reviewers: opts.mrReviewers ?? [{ username: 'alice-reviewer', state: 'active' }],
+              }),
+            };
+          }
+          if (path.includes('/reviewers')) {
+            return { status: 200, headers: { 'x-next-page': '' }, body: JSON.stringify(opts.reviewers) };
+          }
+          if (path.includes('/approvals')) {
+            return { status: 200, headers: {}, body: JSON.stringify({ approved_by: opts.approvals }) };
+          }
+          if (path.includes('/notes')) {
+            return { status: 200, headers: { 'x-next-page': '' }, body: JSON.stringify(opts.notes ?? []) };
+          }
+          return { status: 200, headers: { 'x-next-page': '' }, body: '[]' };
+        },
+      });
+
+    const geminiPolicy = parsePolicy({
+      schemaVersion: 1,
+      baseBranches: ['main'],
+      releaseBranches: [],
+      requiredChecks: [{ name: 'gitlab/pipeline', appId: null }],
+      review: { kind: 'gemini', logins: ['gemini-bot'], minimum: 1 },
+      mergeMethod: 'squash',
+    });
+
+    // 1) /reviewers 回傳 requested_changes（username 在 user.username）應正確產生 CHANGES_REQUESTED
+    const rChanges = makeGitLabReader({
+      reviewers: [{ user: { username: 'alice-reviewer' }, state: 'requested_changes', created_at: '2026-12-28T10:05:00Z' }],
+      approvals: [],
+    });
+    const snapChanges = await rChanges.collectSnapshot('acme-corp/billing-api', 9, null, { includeDependents: false });
+    expect(snapChanges.reviews).toEqual([
+      { login: 'alice-reviewer', state: 'CHANGES_REQUESTED', commit: HEAD_SHA, body: '', at: '2026-12-28T10:05:00Z' },
+    ]);
+
+    // 2) 同一審查者同時出現在 requested_changes 與 approved_by 應拋出 OperationError('changed')
+    const rConflict = makeGitLabReader({
+      reviewers: [{ user: { username: 'alice-reviewer' }, state: 'requested_changes', created_at: '2026-12-28T10:05:00Z' }],
+      approvals: [{ user: { username: 'alice-reviewer' }, commit_id: HEAD_SHA, created_at: '2026-12-28T10:06:00Z' }],
+    });
+    await expect(
+      rConflict.collectSnapshot('acme-corp/billing-api', 9, null, { includeDependents: false }),
+    ).rejects.toMatchObject({ name: 'OperationError' });
+
+    // 3) 缺乏 40 碼 SHA 的受信任 bot 失敗留言仍須以 UNKNOWN_COMMIT_SHA 保留並採用 updated_at
+    const rBotNote = makeGitLabReader({
+      reviewers: [],
+      approvals: [],
+      notes: [
+        {
+          id: 77,
+          system: false,
+          author: { username: 'gemini-bot' },
+          body: 'Unable to review this pull request due to quota limit.',
+          created_at: '2026-12-28T09:00:00Z',
+          updated_at: '2026-12-28T11:00:00Z',
+        },
+      ],
+    });
+    const snapBot = await rBotNote.collectSnapshot('acme-corp/billing-api', 9, geminiPolicy, { includeDependents: false });
+    expect(snapBot.reviews).toEqual([
+      {
+        login: 'gemini-bot',
+        state: 'COMMENTED',
+        commit: UNKNOWN_COMMIT_SHA,
+        body: 'Unable to review this pull request due to quota limit.',
+        at: '2026-12-28T11:00:00Z',
+      },
+    ]);
+
+    // 4) 非法 requested_changes 時間戳與畸形 mr.reviewers 均應 fail closed
+    const rBadTime = makeGitLabReader({
+      reviewers: [{ user: { username: 'alice-reviewer' }, state: 'requested_changes', created_at: 'not-a-date' }],
+      approvals: [],
+    });
+    await expect(
+      rBadTime.collectSnapshot('acme-corp/billing-api', 9, null, { includeDependents: false }),
+    ).rejects.toMatchObject({ name: 'OperationError' });
+    const rBadMrReviewers = makeGitLabReader({ reviewers: [], approvals: [], mrReviewers: 'invalid' });
+    await expect(
+      rBadMrReviewers.collectSnapshot('acme-corp/billing-api', 9, null, { includeDependents: false }),
+    ).rejects.toMatchObject({ name: 'ForgeContractError', field: 'mr.reviewers' });
+  });
+
+  test('GhesForgeReader fails closed on unsupported asOfInstant instead of ignoring opts', () => {
+    const reader = new GhesForgeReader({
+      host: 'ghes.corp.example',
+      allowedHosts: ['ghes.corp.example'],
+      runner: () => {
+        throw new Error('should not execute');
+      },
+    });
+    expect(() =>
+      reader.collectSnapshot('acme-corp/billing', 5, null, { includeDependents: true, asOfInstant: 1_000 }),
+    ).toThrow(InputError);
   });
 });

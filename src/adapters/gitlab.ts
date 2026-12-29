@@ -12,6 +12,13 @@ import {
 
 export { ForgeContractError };
 import { StrictHttpClient, type HttpResponse } from './http.ts';
+import {
+  completedCodexSummary,
+  isBotFailureForKind,
+  isCodexSummary,
+  isInlineCountReviewKind,
+  reviewedCommit,
+} from '../gate.ts';
 import { OperationError } from '../github.ts';
 import {
   array,
@@ -102,8 +109,28 @@ function assertAsciiLogin(raw: unknown, field: string): string {
 }
 
 function extractCommitShaFromNoteBody(body: string): string | null {
-  const match = /\*\*Reviewed commit:\*\*\s*`?([a-f0-9]{40})`?/i.exec(body);
-  return match ? match[1]!.toLowerCase() : null;
+  // 直接交由純核心 reviewedCommit / completedCodexSummary 解析，避免原始正則誤信引用、程式碼區塊或 HTML 註解內的偽造標記。
+  if (isCodexSummary(body)) {
+    return completedCodexSummary(body)?.sha ?? null;
+  }
+  return reviewedCommit(body);
+}
+
+function parseNoteTimestamp(note: Record<string, unknown>, field: string): string {
+  const raw = note.updated_at ?? note.created_at;
+  const ts = nonBlankString(raw, field);
+  if (parseIsoInstant(ts, { allowSubMsNonZero: true }) === null) {
+    throw new OperationError('github');
+  }
+  return ts;
+}
+
+function isInvalidatingBotNote(body: string, policy: Policy | null): boolean {
+  if (isCodexSummary(body)) return true;
+  if (policy && isInlineCountReviewKind(policy.review.kind) && isBotFailureForKind(policy.review.kind, body)) {
+    return true;
+  }
+  return false;
 }
 
 export class GitLabForgeReader implements AsyncForgeReader {
@@ -246,8 +273,7 @@ export class GitLabForgeReader implements AsyncForgeReader {
     return { project, mr, encodedProject };
   }
 
-  public async readRevision(target: string, number: number): Promise<RevisionIdentity> {
-    const { mr } = await this.fetchProjectAndMr(target, number);
+  private revisionFromMr(mr: Record<string, unknown>): RevisionIdentity {
     const diffRefs = object(mr.diff_refs, 'diff_refs');
     const mrSha = sha(mr.sha, 'mr.sha');
     const headSha = sha(diffRefs.head_sha, 'diff_refs.head_sha');
@@ -284,26 +310,34 @@ export class GitLabForgeReader implements AsyncForgeReader {
     };
   }
 
+  public async readRevision(target: string, number: number): Promise<RevisionIdentity> {
+    const { mr } = await this.fetchProjectAndMr(target, number);
+    return this.revisionFromMr(mr);
+  }
+
   public async collectSnapshot(
     target: string,
     number: number,
-    _policy: Policy | null,
+    policy: Policy | null,
     opts: SnapshotCollectOptions,
   ): Promise<Snapshot> {
     const validPath = validateRepositoryPath('gitlab', target);
     const iid = integer(number, 'number');
+    // 由同一份 MR 回應建立 rev1，避免 rev1 前額外讀取 mr 導致 [rev1, rev2] 保護視窗外漏讀狀態變更。
     const { mr, encodedProject } = await this.fetchProjectAndMr(validPath, iid);
-    const rev1 = await this.readRevision(validPath, iid);
+    const rev1 = this.revisionFromMr(mr);
 
     const authorObj = object(mr.author, 'author');
     const author = assertAsciiLogin(authorObj.username, 'author.username');
 
-    // 平行抓取 statuses、discussions、approvals 與 notes；皆須完整分頁，缺頁或格式錯一律 fail closed。
-    const [statusRows, discussionRows, approvalRes, noteRows] = await Promise.all([
+    // GitLab MR 審查狀態（含 requested_changes）位於 /merge_requests/:iid/reviewers 而非 MR 本體的 UserBasic mr.reviewers；
+    // 平行抓取 statuses、discussions、approvals、notes 與 reviewers，皆須完整分頁，缺頁或格式錯一律 fail closed。
+    const [statusRows, discussionRows, approvalRes, noteRows, reviewerRows] = await Promise.all([
       this.fetchPaginated(`/api/v4/projects/${encodedProject}/repository/commits/${rev1.head}/statuses`),
       this.fetchPaginated(`/api/v4/projects/${encodedProject}/merge_requests/${iid}/discussions`),
       this.requestJson('GET', `/api/v4/projects/${encodedProject}/merge_requests/${iid}/approvals`),
       this.fetchPaginated(`/api/v4/projects/${encodedProject}/merge_requests/${iid}/notes`),
+      this.fetchPaginated(`/api/v4/projects/${encodedProject}/merge_requests/${iid}/reviewers`),
     ]);
 
     const checks: Check[] = [];
@@ -326,6 +360,32 @@ export class GitLabForgeReader implements AsyncForgeReader {
 
     const threads: Thread[] = [];
     const reviews: Review[] = [];
+    const seenNoteIds = new Set<number>();
+
+    const recordCandidateNote = (n: Record<string, unknown>) => {
+      if (n.system === true || typeof n.body !== 'string') return;
+      if (typeof n.id === 'number' && Number.isSafeInteger(n.id) && n.id >= 1) {
+        if (seenNoteIds.has(n.id)) return;
+        seenNoteIds.add(n.id);
+      }
+      const markerSha = extractCommitShaFromNoteBody(n.body);
+      const invalidatingBot = isInvalidatingBotNote(n.body, policy);
+      if (!markerSha && !invalidatingBot) return;
+      if (!isPlainObject(n.author)) {
+        // 具備審查標記或受信任 bot 失敗訊號但缺少作者資訊時，必須 fail closed 防止靜默漏檢。
+        throw new OperationError('github');
+      }
+      const login = assertAsciiLogin(n.author.username, 'note.author.username');
+      const noteAt = parseNoteTimestamp(n, n.updated_at !== undefined && n.updated_at !== null ? 'note.updated_at' : 'note.created_at');
+      // 保留無 40 碼 SHA 之受信任 bot 失敗或未完成摘要留言（commit 設為 UNKNOWN_COMMIT_SHA），以覆寫先前乾淨審查。
+      reviews.push({
+        login,
+        state: 'COMMENTED',
+        commit: markerSha ?? UNKNOWN_COMMIT_SHA,
+        body: n.body,
+        at: noteAt,
+      });
+    };
 
     for (const disc of discussionRows) {
       const notes = array(disc.notes, 'discussion.notes').map((n) => object(n, 'note'));
@@ -349,31 +409,37 @@ export class GitLabForgeReader implements AsyncForgeReader {
         });
       }
       for (const n of notes) {
-        if (n.system === true || typeof n.body !== 'string') continue;
-        const markerSha = extractCommitShaFromNoteBody(n.body);
-        if (markerSha && isPlainObject(n.author)) {
-          const login = assertAsciiLogin(n.author.username, 'note.author.username');
-          const createdAt = nonBlankString(n.created_at, 'note.created_at');
-          if (parseIsoInstant(createdAt, { allowSubMsNonZero: true }) === null) throw new OperationError('github');
-          reviews.push({ login, state: 'COMMENTED', commit: markerSha, body: n.body, at: createdAt });
-        }
+        recordCandidateNote(n);
       }
     }
+    for (const n of noteRows) {
+      recordCandidateNote(n);
+    }
 
-    // 檢查變更要求（reviewers[].state === 'requested_changes'）與有 commit SHA 綁定之核准。
-    if (Array.isArray(mr.reviewers)) {
-      for (const rawRev of mr.reviewers) {
-        const r = object(rawRev, 'mr.reviewer');
-        if (r.state === 'requested_changes') {
-          const login = assertAsciiLogin(r.username, 'reviewer.username');
-          reviews.push({
-            login,
-            state: 'CHANGES_REQUESTED',
-            commit: rev1.head,
-            body: '',
-            at: nonBlankString(mr.updated_at ?? mr.created_at, 'mr.updated_at'),
-          });
+    // 驗證 MR 本體 reviewers 欄位未遭竄改或畸形，並從專屬 /reviewers 端點讀取即時 requested_changes 狀態。
+    if (mr.reviewers !== undefined && !Array.isArray(mr.reviewers)) {
+      throw new ForgeContractError('gitlab', 'mr.reviewers');
+    }
+    const requestedChangeLogins = new Set<string>();
+    const mrFallbackAt = mr.updated_at ?? mr.created_at;
+    for (const rawRev of reviewerRows) {
+      const r = object(rawRev, 'reviewer');
+      if (r.state === 'requested_changes') {
+        const rawLogin = isPlainObject(r.user) ? r.user.username : r.username;
+        const login = assertAsciiLogin(rawLogin, 'reviewer.username');
+        const rawAt = r.created_at ?? mrFallbackAt;
+        const at = nonBlankString(rawAt, 'reviewer.created_at');
+        if (parseIsoInstant(at, { allowSubMsNonZero: true }) === null) {
+          throw new OperationError('github');
         }
+        requestedChangeLogins.add(login);
+        reviews.push({
+          login,
+          state: 'CHANGES_REQUESTED',
+          commit: rev1.head,
+          body: '',
+          at,
+        });
       }
     }
 
@@ -386,6 +452,10 @@ export class GitLabForgeReader implements AsyncForgeReader {
       const entry = object(rawEntry, 'approved_by');
       const user = object(entry.user, 'approved_by.user');
       const login = assertAsciiLogin(user.username, 'approved_by.username');
+      if (requestedChangeLogins.has(login)) {
+        // 同一審查者於切分讀取期間同時出現 requested_changes 與 approved_by，絕不允許核准時間戳覆寫變更要求。
+        throw new OperationError('changed');
+      }
       // 若 GitLab 版本未回傳 commit_id（或無該欄位），必須標記 UNKNOWN_COMMIT_SHA 使其 fail closed，不可假設覆蓋目前 head。
       const commit = typeof entry.commit_id === 'string' && /^[a-f0-9]{40}$/.test(entry.commit_id)
         ? entry.commit_id

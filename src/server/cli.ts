@@ -2,7 +2,7 @@
 import { readFileSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { GitHubAppClient } from './check-run.ts';
-import { createWebhookHttpServer, ServerGateApp } from './app.ts';
+import { createWebhookHttpServer, DEFAULT_RECOVERY_WINDOW_MS, ServerGateApp } from './app.ts';
 import { FileOutboxStore, type OutboxStore } from './webhook.ts';
 
 export type IntervalCancelFn = () => void;
@@ -70,6 +70,14 @@ const defaultScheduleInterval: IntervalScheduleFn = (callback, intervalMs) => {
   };
 };
 
+const MAX_WORKER_DRAIN_PER_TICK = 10;
+const MAX_RECOVERY_WINDOW_MS = 72 * 60 * 60 * 1_000;
+
+function parseRecoveryWindowMs(raw: string | undefined): number {
+  const value = parsePositiveIntervalMs(raw, DEFAULT_RECOVERY_WINDOW_MS, 'REVIEWLATCH_RECOVERY_WINDOW_MS');
+  return Math.min(value, MAX_RECOVERY_WINDOW_MS);
+}
+
 export function startServerFromEnv(overrides: StartServerDependencies = {}): { close: () => void } {
   const env = overrides.env ?? process.env;
   const host = (env.REVIEWLATCH_GITHUB_HOST ?? 'github.com').trim();
@@ -80,11 +88,13 @@ export function startServerFromEnv(overrides: StartServerDependencies = {}): { c
     60_000,
     'REVIEWLATCH_RECOVERY_INTERVAL_MS',
   );
+  const recoveryWindowMs = parseRecoveryWindowMs(env.REVIEWLATCH_RECOVERY_WINDOW_MS);
   const reconcileIntervalMs = parsePositiveIntervalMs(
     env.REVIEWLATCH_RECONCILE_INTERVAL_MS,
     300_000,
     'REVIEWLATCH_RECONCILE_INTERVAL_MS',
   );
+  const log = overrides.log ?? ((line: string) => console.log(line));
 
   let clientRef = overrides.client;
   let appRef = overrides.app;
@@ -123,6 +133,18 @@ export function startServerFromEnv(overrides: StartServerDependencies = {}): { c
         client: concreteClient,
         webhookSecret,
         checkName,
+        onRecoveryAlert: ({ permanentFailureAlerts, exhaustedGuids }) => {
+          // 僅輸出非機密的交付識別碼與 HTTP 狀態碼，協助維運人員立即察覺 401/403/413 或重送耗盡告警。
+          log(JSON.stringify({
+            event: 'reviewlatch_webhook_recovery_alert',
+            permanentFailureCount: permanentFailureAlerts.length,
+            permanentFailures: permanentFailureAlerts.map((a) => ({
+              guid: a.guid,
+              statusCode: a.statusCode,
+            })),
+            exhaustedGuids,
+          }));
+        },
       });
     clientRef = clientRef ?? concreteClient;
     appRef = builtApp;
@@ -130,7 +152,6 @@ export function startServerFromEnv(overrides: StartServerDependencies = {}): { c
 
   const client = clientRef;
   const app = appRef;
-  const log = overrides.log ?? ((line: string) => console.log(line));
   const server = overrides.server ?? createWebhookHttpServer(app);
 
   server.listen(port, '0.0.0.0', () => {
@@ -141,11 +162,15 @@ export function startServerFromEnv(overrides: StartServerDependencies = {}): { c
 
   let workerInFlight = false;
   const stopWorkerTimer = schedule(() => {
-    // 單飛防護避免慢速 API 呼叫期間每秒重入堆疊多個併發 Worker。
+    // 單飛防護避免慢速 API 呼叫期間每秒重入堆疊多個併發 Worker；每次 tick 有上限地排空佇列以降低 fanout 積壓。
     if (workerInFlight) return;
     workerInFlight = true;
-    void app
-      .processNextOutboxItem()
+    void (async () => {
+      for (let i = 0; i < MAX_WORKER_DRAIN_PER_TICK; i++) {
+        const res = await app.processNextOutboxItem();
+        if (!res.processed) break;
+      }
+    })()
       .catch(() => {
         // Worker 失敗已由 Outbox 租約與重試接手，此處不印出敏感環境資訊。
       })
@@ -159,7 +184,7 @@ export function startServerFromEnv(overrides: StartServerDependencies = {}): { c
     if (recoveryInFlight) return;
     recoveryInFlight = true;
     void app
-      .pollAndRedeliverFailedWebhooks()
+      .pollAndRedeliverFailedWebhooks(recoveryWindowMs)
       .catch(() => {
         // 補發輪詢遇網路波動時靜默等待下一週期重試，避免洩漏憑證或中斷程序。
       })
@@ -214,5 +239,14 @@ function isDirectEntrypoint(): boolean {
 }
 
 if (isDirectEntrypoint()) {
-  startServerFromEnv();
+  const running = startServerFromEnv();
+  // 容器 PID 1 不會自動回應 SIGTERM；註冊單次關機監聽以停止計時器並優雅關閉 HTTP 伺服器。
+  let shuttingDown = false;
+  const shutdown = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    running.close();
+  };
+  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', shutdown);
 }

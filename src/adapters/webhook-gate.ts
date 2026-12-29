@@ -20,7 +20,7 @@ const GIT_SHA40_RE = /^[0-9a-fA-F]{40}$/;
 const SIGNATURE_256_HEADER_RE = /^sha256=([0-9a-f]{64})$/;
 const MERGE_GROUP_HEAD_REF_PR_RE = /^(?:refs\/heads\/)?gh-readonly-queue\/.+\/pr-([1-9]\d*)-([0-9a-fA-F]{7,64})$/;
 const POLICY_PATHS = new Set(['reviewlatch.json', '.github/reviewlatch.json']);
-const PERMANENT_DELIVERY_HTTP_CODES = new Set([400, 401, 403, 404, 410, 422]);
+const PERMANENT_DELIVERY_HTTP_CODES = new Set([400, 401, 403, 404, 410, 413, 422]);
 
 const SHA256_K = new Uint32Array([
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -80,6 +80,7 @@ export type ActiveMergeGroupMapping = {
   readonly expectedBaseSha?: string | null;
   readonly expectedBaseShaPrefix?: string | null;
   readonly pinnedPrShas?: Readonly<Record<number, string>>;
+  readonly pendingCheckRunId?: number | null;
   readonly updatedAtMs: number;
 };
 
@@ -100,6 +101,7 @@ export type DirtyTargetDescriptor = {
   readonly baseBranch: string | null;
   readonly actorLogin: string | null;
   readonly isFork: boolean;
+  readonly triggerRepoFanout?: boolean;
 };
 
 export type WebhookClassification =
@@ -692,22 +694,32 @@ function extractPrNumbersArray(rawList: unknown, field: string): number[] {
   return [...seen].sort((a, b) => a - b);
 }
 
-function pushTouchesPolicyFile(commits: unknown): boolean {
-  if (!Array.isArray(commits) || commits.length === 0) {
-    // 若 GitHub 因單次 push 提交數過多而省略或清空 commits 清單，採 fail-closed 觸發全開立 PR 重驗。
+function commitRecordTouchesPolicyFile(commit: unknown): boolean {
+  if (!isPlainObject(commit)) return true;
+  for (const key of ['added', 'modified', 'removed'] as const) {
+    const files = commit[key];
+    if (!Array.isArray(files)) continue;
+    for (const file of files) {
+      if (typeof file === 'string' && POLICY_PATHS.has(file)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function pushTouchesPolicyFile(commits: unknown, headCommit?: unknown): boolean {
+  if (!Array.isArray(commits) || commits.length === 0 || commits.length >= 20) {
+    // GitHub push webhook 最多只會帶回 20 筆 commits（超過時截斷且可能遺漏第 21 筆政策檔變更），採 fail-closed 觸發全開立 PR 重驗。
     return true;
   }
   for (const commit of commits) {
-    if (!isPlainObject(commit)) return true;
-    for (const key of ['added', 'modified', 'removed'] as const) {
-      const files = commit[key];
-      if (!Array.isArray(files)) continue;
-      for (const file of files) {
-        if (typeof file === 'string' && POLICY_PATHS.has(file)) {
-          return true;
-        }
-      }
+    if (commitRecordTouchesPolicyFile(commit)) {
+      return true;
     }
+  }
+  if (headCommit !== undefined && headCommit !== null) {
+    return commitRecordTouchesPolicyFile(headCommit);
   }
   return false;
 }
@@ -777,6 +789,16 @@ export function classifyGitHubWebhook(options: {
         ? payload.before.toLowerCase()
         : null;
 
+    const defaultBranch =
+      typeof payload.repository.default_branch === 'string' && payload.repository.default_branch.length > 0
+        ? payload.repository.default_branch
+        : null;
+    const hasBaseChange = isPlainObject(payload.changes) && Object.hasOwn(payload.changes, 'base');
+    // 堆疊 PR 開啟、重開或改動目標分支時，可能阻擋父 PR 與其活躍 merge_group，必須同步觸發 repo_fanout 重驗。
+    const triggersDependentFanout =
+      (action === 'opened' || action === 'reopened' || action === 'edited')
+      && (hasBaseChange || (defaultBranch !== null && baseBranch !== null && baseBranch !== defaultBranch));
+
     return {
       kind: 'enqueue_dirty',
       deliveryId,
@@ -791,6 +813,7 @@ export function classifyGitHubWebhook(options: {
         baseBranch,
         actorLogin,
         isFork,
+        ...(triggersDependentFanout ? { triggerRepoFanout: true } : {}),
       },
     };
   }
@@ -985,7 +1008,7 @@ export function classifyGitHubWebhook(options: {
       return { kind: 'ignore', deliveryId, eventName, reason: 'non_default_branch_push' };
     }
     const forced = payload.forced === true;
-    if (!forced && !pushTouchesPolicyFile(payload.commits)) {
+    if (!forced && !pushTouchesPolicyFile(payload.commits, payload.head_commit)) {
       return { kind: 'ignore', deliveryId, eventName, reason: 'non_policy_default_branch_push' };
     }
     const afterSha = assertGitSha40(payload.after, 'webhookBody.after');

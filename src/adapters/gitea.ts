@@ -71,6 +71,76 @@ function mapGiteaReviewState(raw: unknown): string {
   }
 }
 
+function dedupGiteaStatuses(statusRows: readonly Record<string, unknown>[]): Check[] {
+  // Gitea /commits/{sha}/statuses（複數）回傳該提交的所有歷史狀態紀錄而非僅保留各 context 最新值；
+  // 必須依時間戳（created_at / updated_at）與遞增 id 去重，避免正常的 pending -> success 永久卡在 checkFailed，
+  // 若同 context 同時存在不同狀態且無法明確判定先後順序，則 fail closed 標記為 FAILURE。
+  const byContext = new Map<
+    string,
+    { state: string; instant: number | null; id: number | null; conflicted: boolean }
+  >();
+  for (const s of statusRows) {
+    const context = nonBlankString(s.context, 'status.context');
+    const state = mapGiteaCommitStatus(s.status);
+    const id = s.id === undefined || s.id === null ? null : integer(s.id, 'status.id', 1);
+    const rawTime = s.created_at ?? s.updated_at;
+    const hasTime = rawTime !== undefined && rawTime !== null;
+    const instant = hasTime
+      ? (typeof rawTime === 'string' ? parseIsoInstant(rawTime, { allowSubMsNonZero: true }) : null)
+      : null;
+    if (hasTime && instant === null) {
+      throw new OperationError('github');
+    }
+
+    const prev = byContext.get(context);
+    if (!prev) {
+      byContext.set(context, { state, instant, id, conflicted: false });
+      continue;
+    }
+
+    if (prev.instant !== null && instant !== null) {
+      if (instant > prev.instant) {
+        byContext.set(context, { state, instant, id, conflicted: false });
+      } else if (instant === prev.instant) {
+        if (id !== null && prev.id !== null) {
+          if (id > prev.id) {
+            byContext.set(context, { state, instant, id, conflicted: false });
+          } else if (id === prev.id && state !== prev.state) {
+            byContext.set(context, { state: 'FAILURE', instant, id, conflicted: true });
+          }
+        } else if (state !== prev.state) {
+          byContext.set(context, { state: 'FAILURE', instant, id: prev.id ?? id, conflicted: true });
+        }
+      }
+      continue;
+    }
+
+    if (prev.instant === null && instant === null) {
+      if (id !== null && prev.id !== null) {
+        if (id > prev.id) {
+          byContext.set(context, { state, instant: null, id, conflicted: false });
+        } else if (id === prev.id && state !== prev.state) {
+          byContext.set(context, { state: 'FAILURE', instant: null, id, conflicted: true });
+        }
+      } else if (state !== prev.state) {
+        // 缺少時間戳與可比較 id 且狀態互相矛盾時一律 fail closed。
+        byContext.set(context, { state: 'FAILURE', instant: null, id: prev.id ?? id, conflicted: true });
+      }
+      continue;
+    }
+
+    // 一筆有時間戳、另一筆缺少時間戳且無法確認先後順序時，採 fail closed 視為衝突 FAILURE。
+    if (state !== prev.state || prev.conflicted) {
+      byContext.set(context, { state: 'FAILURE', instant: prev.instant ?? instant, id: prev.id ?? id, conflicted: true });
+    }
+  }
+  return [...byContext.entries()].map(([name, info]) => ({
+    name,
+    state: info.conflicted ? 'FAILURE' : info.state,
+    appId: null,
+  }));
+}
+
 function mapGiteaCommitStatus(raw: unknown): string {
   if (typeof raw !== 'string' || !/^[A-Za-z_]+$/.test(raw)) {
     throw new OperationError('github');
@@ -344,11 +414,7 @@ export class GiteaForgeReader implements AsyncForgeReader {
       });
     }
 
-    const checks: Check[] = statusRows.map((s) => ({
-      name: nonBlankString(s.context, 'status.context'),
-      state: mapGiteaCommitStatus(s.status),
-      appId: null,
-    }));
+    const checks: Check[] = dedupGiteaStatuses(statusRows);
 
     const threads: Thread[] = [];
     for (const c of commentRows) {

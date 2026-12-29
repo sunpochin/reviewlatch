@@ -1,11 +1,11 @@
 // 檔案用途：驗證 Server-Side GitHub App Gate 之 HMAC-SHA256 驗簽、自我迴圈防護、雙階段租約圍欄、GraphQL 討論串、頂層與行內評論、SSRF 硬化與補發規劃；所在層：整合測試；主要關聯：src/server/webhook.ts、src/server/check-run.ts、src/server/app.ts、src/adapters/http.ts。
 import { createHmac, generateKeyPairSync } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, test } from 'bun:test';
-import { InputError, isPlainObject, object, parseStrictJson } from '../../src/model.ts';
+import { InputError, isPlainObject, object, parseStrictJson, UNKNOWN_COMMIT_SHA } from '../../src/model.ts';
 import { OperationError } from '../../src/github.ts';
 import { parsePolicy } from '../../src/policy.ts';
 import { isGlobalPublicUnicastIp, StrictHttpClient } from '../../src/adapters/http.ts';
@@ -907,9 +907,9 @@ describe('Server-Gate Webhook, Outbox, Two-Phase Fencing, GraphQL Threads & Poli
       expect(String(mgPatchOut.summary ?? '')).toContain('merge_group_unresolvable');
       expect(String(mgPatchOut.summary ?? '')).not.toContain('Blocked reasons: closed');
 
-      // 3) reconcileOpenPulls：PR #7 (已通過審查) 與 PR #8 (未審查) 共用同一 HEAD_SHA，合成 UUID 含 pr.number 不碰撞，故整體必須 fail closed
+      // 3) reconcileOpenPulls：PR #7 (已通過審查) 與 PR #8 (未審查) 共用同一 HEAD_SHA，加上 2 筆仍處於活躍狀態之 merge_group，共 4 筆不碰撞入列
       const enqueuedCount = await app.reconcileOpenPulls(9001, 'acme-corp/checkout-svc');
-      expect(enqueuedCount).toBe(2);
+      expect(enqueuedCount).toBe(4);
       expect((await app.processNextOutboxItem()).conclusion).toBe('failure');
 
       // 4) pollAndRedeliverFailedWebhooks：僅重送暫時性 503 (id: 30)，跳過永久性 401 (id: 10) 與已 202 成功之 GUID (id: 20/21)
@@ -1199,8 +1199,8 @@ describe('Server-Gate Webhook, Outbox, Two-Phase Fencing, GraphQL Threads & Poli
     const mgOut = isPlainObject(patchPayloads[0]?.body.output) ? patchPayloads[0]!.body.output : {};
     expect(String(mgOut.summary ?? '')).toContain('checkFailed');
 
-    // (d) 跨儲存庫同時間、同 PR 編號、同 HEAD_SHA 的 reconcileOpenPulls 合成 UUID 必須包含 repo，兩邊皆可順利入列而不互相去重吃掉
-    expect(await app.reconcileOpenPulls(9001, 'acme-corp/checkout-svc')).toBe(1);
+    // (d) 跨儲存庫同時間、同 PR 編號、同 HEAD_SHA 的 reconcileOpenPulls 合成 UUID 必須包含 repo；checkout-svc 含 1 筆活躍 merge_group 故共 2 筆
+    expect(await app.reconcileOpenPulls(9001, 'acme-corp/checkout-svc')).toBe(2);
     expect(await app.reconcileOpenPulls(9001, 'acme-corp/billing-svc')).toBe(1);
 
     // (e) upsertDirtyTarget 收到新進 Webhook 時必須保留累積的 snapshotFailures，防止故障期間計數被洗回 0
@@ -1696,7 +1696,7 @@ describe('Server-Gate Webhook, Outbox, Two-Phase Fencing, GraphQL Threads & Poli
         }
       };
 
-      // 1) merge_group checks_requested 抵達時 CI 仍在執行 -> 暫時 failure 並 ackComplete 清空 items，但持久化保留 mergeGroups 映射
+      // 1) merge_group checks_requested 抵達時 CI 仍在執行且非檢查閘門已通過 -> 保留 in_progress（deferred）避免誤踢出 Merge Queue，並持久化保留 mergeGroups 映射與 pendingCheckRunId
       const mgReqBody = Buffer.from(
         JSON.stringify({
           action: 'checks_requested',
@@ -1715,13 +1715,16 @@ describe('Server-Gate Webhook, Outbox, Two-Phase Fencing, GraphQL Threads & Poli
         'x-github-delivery': '93333333-1111-4111-8111-111111111111',
         'x-hub-signature-256': signBody(mgReqBody),
       });
-      expect((await app.processNextOutboxItem()).conclusion).toBe('failure');
+      const deferredRes = await app.processNextOutboxItem();
+      expect(deferredRes.conclusion).toBe('deferred');
+      expect(checkPatches.length).toBe(0);
       expect(await store.getActiveMergeGroup('acme-corp/checkout-svc', MERGE_GROUP_SHA, nowClock)).toMatchObject({
         headSha: MERGE_GROUP_SHA,
         prNumbers: [7],
         expectedBaseSha: null,
         expectedBaseShaPrefix: BASE_SHA.slice(0, 12),
         pinnedPrShas: { 7: HEAD_SHA },
+        pendingCheckRunId: deferredRes.checkRunId,
       });
 
       // 2) ackComplete 之後，MERGE_GROUP_SHA 上的外部 CI check_run 完成（pull_requests 為空陣列）：必須透過持久化映射還原為 merge_group 並通過
@@ -3606,6 +3609,221 @@ describe('Server-Gate Webhook, Outbox, Two-Phase Fencing, GraphQL Threads & Poli
         },
       });
       await expect(dupRepoClient.listInstallationRepositories()).rejects.toMatchObject({ name: 'OperationError' });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('atomically dirties supersededHeadSha and stacked PR repo_fanout, fails closed on corrupt outbox.json, validates startup config, supports recovery alerts, Link pagination, and batched merge-commit fallback', async () => {
+    // 1) supersededHeadSha 與堆疊 PR repo_fanout 原子入列，並忽略 UNKNOWN_COMMIT_SHA
+    const memStore = new InMemoryOutboxStore();
+    const syncRes = await memStore.enqueueDirty(
+      {
+        taskKind: 'evaluate_head',
+        targetKind: 'pull_request_head',
+        installationId: 9001,
+        repository: 'acme-corp/checkout-svc',
+        headSha: HEAD_SHA_2,
+        supersededHeadSha: HEAD_SHA,
+        prNumber: 7,
+        prNumbers: [7],
+        baseBranch: 'feat/parent',
+        triggerRepoFanout: true,
+        event: 'pull_request',
+      },
+      'f1111111-1111-4111-8111-111111111111',
+      1_000,
+    );
+    expect(syncRes.deduplicated).toBe(false);
+    expect(await memStore.getDirtySeq(`acme-corp/checkout-svc#${HEAD_SHA}`)).toBe(1);
+    expect(await memStore.getDirtySeq(`acme-corp/checkout-svc#fanout:open_prs`)).toBe(1);
+    await memStore.enqueueDirty(
+      {
+        taskKind: 'evaluate_head',
+        targetKind: 'pull_request_head',
+        installationId: 9001,
+        repository: 'acme-corp/checkout-svc',
+        headSha: HEAD_SHA_2,
+        supersededHeadSha: UNKNOWN_COMMIT_SHA,
+        prNumber: 7,
+        prNumbers: [7],
+        event: 'pull_request',
+      },
+      'f1111111-1111-4111-8111-222222222222',
+      2_000,
+    );
+    expect(await memStore.getDirtySeq(`acme-corp/checkout-svc#${UNKNOWN_COMMIT_SHA}`)).toBeNull();
+
+    // 2) FileOutboxStore 遇到毀損的 outbox.json 必須拋錯 fail closed，禁止靜默歸零覆寫
+    const dir = mkdtempSync(join(tmpdir(), 'rl-corrupt-outbox-'));
+    try {
+      const outboxFile = join(dir, 'outbox.json');
+      writeFileSync(outboxFile, JSON.stringify({ items: [], deliveries: {} }), 'utf8');
+      const corruptStore = new FileOutboxStore(outboxFile);
+      await expect(
+        corruptStore.enqueueDirty(
+          { installationId: 9001, repository: 'acme-corp/checkout-svc', headSha: HEAD_SHA, event: 'pull_request' },
+          'f2222222-1111-4111-8111-111111111111',
+          1_000,
+        ),
+      ).rejects.toThrow(InputError);
+
+      // 3) ServerGateApp 啟動時即驗證 webhookSecret 長度與 checkName 非空白，並於恢復輪詢回報告警
+      const alerts: Array<{ permanent: number; exhausted: string[] }> = [];
+      const recoveryClient = new GitHubAppClient({
+        appId: OWN_APP_ID,
+        privateKeyPem: TEST_PEM,
+        transport: async ({ method, path }) => {
+          if (method === 'GET' && path.startsWith('/app/hook/deliveries')) {
+            return {
+              status: 200,
+              headers: {},
+              body: JSON.stringify([
+                {
+                  id: 1,
+                  guid: 'f3333333-1111-4111-8111-111111111111',
+                  status_code: 413,
+                  delivered_at: new Date(1_000).toISOString(),
+                  redelivery: false,
+                },
+                {
+                  id: 2,
+                  guid: 'f3333333-1111-4111-8111-222222222222',
+                  status_code: 503,
+                  delivered_at: new Date(1_000).toISOString(),
+                  redelivery: false,
+                },
+              ]),
+            };
+          }
+          if (method === 'POST' && path.endsWith('/attempts')) {
+            return { status: 202, headers: {}, body: '' };
+          }
+          if (method === 'GET' && path.includes(`/commits/${MERGE_GROUP_SHA}`)) {
+            // 批次 merge-commit 佇列第 2 筆：parent[0] 為前序佇列提交而非 expectedBase，應改走 GraphQL mergeQueueEntry 驗證成功
+            return {
+              status: 200,
+              headers: {},
+              body: JSON.stringify({
+                sha: MERGE_GROUP_SHA,
+                parents: [{ sha: 'dddddddddddddddddddddddddddddddddddddddd' }, { sha: HEAD_SHA }],
+              }),
+            };
+          }
+          if (method === 'POST' && path === '/graphql') {
+            return {
+              status: 200,
+              headers: {},
+              body: JSON.stringify({
+                data: {
+                  repository: {
+                    nameWithOwner: 'acme-corp/checkout-svc',
+                    pullRequest: {
+                      number: 7,
+                      headRefOid: HEAD_SHA,
+                      mergeQueueEntry: {
+                        headCommit: { oid: MERGE_GROUP_SHA },
+                        baseCommit: { oid: BASE_SHA },
+                      },
+                    },
+                  },
+                },
+              }),
+            };
+          }
+          if (method === 'GET' && path.startsWith('/repos/acme-corp/checkout-svc/pulls?state=open')) {
+            if (/[?&]page=1(?:&|$)/.test(path)) {
+              return {
+                status: 200,
+                headers: {
+                  link: '<https://api.github.com/repos/acme-corp/checkout-svc/pulls?state=open&sort=updated&direction=desc&per_page=1&page=2>; rel="next"',
+                },
+                body: JSON.stringify([{ number: 7, head: { sha: HEAD_SHA } }]),
+              };
+            }
+            if (/[?&]page=2(?:&|$)/.test(path)) {
+              return {
+                status: 200,
+                headers: {},
+                body: JSON.stringify([{ number: 8, head: { sha: HEAD_SHA_2 } }]),
+              };
+            }
+            return { status: 200, headers: {}, body: '[]' };
+          }
+          return { status: 404, headers: {}, body: '{}' };
+        },
+      });
+
+      expect(
+        () => new ServerGateApp({ store: memStore, client: recoveryClient, webhookSecret: 'short', checkName: DEFAULT_CHECK_NAME }),
+      ).toThrow(InputError);
+      expect(
+        () => new ServerGateApp({ store: memStore, client: recoveryClient, webhookSecret: SECRET, checkName: '   ' }),
+      ).toThrow(InputError);
+
+      const appWithAlert = new ServerGateApp({
+        store: memStore,
+        client: recoveryClient,
+        webhookSecret: SECRET,
+        nowMs: () => 2 * 60 * 60 * 1_000,
+        onRecoveryAlert: ({ permanentFailureAlerts, exhaustedGuids }) => {
+          alerts.push({ permanent: permanentFailureAlerts.length, exhausted: [...exhaustedGuids] });
+        },
+      });
+      // 預設 72h 視窗應撈回 2 小時前的 503 並針對 413 發出永久失敗告警。
+      const retried = await appWithAlert.pollAndRedeliverFailedWebhooks();
+      expect(retried).toBe(1);
+      expect(alerts).toEqual([{ permanent: 1, exhausted: [] }]);
+
+      // 批次 merge-commit 佇列應透過 GraphQL 回退通過驗證。
+      const binding = await recoveryClient.verifyMergeGroupCommitBinding(
+        'acme-corp/checkout-svc',
+        7,
+        MERGE_GROUP_SHA,
+        BASE_SHA,
+        HEAD_SHA,
+        'ghs_tok',
+      );
+      expect(binding).toBe('verified');
+
+      // listRecentOpenPulls 拒絕 >100 且支援同來源 Link rel="next"。
+      await expect(recoveryClient.listRecentOpenPulls('acme-corp/checkout-svc', 'ghs_tok', 101)).rejects.toThrow(InputError);
+      const pulls = await recoveryClient.listRecentOpenPulls('acme-corp/checkout-svc', 'ghs_tok', 1);
+      expect(pulls.map((p) => p.number)).toEqual([7, 8]);
+
+      // createWebhookHttpServer 拒絕重複的安全標頭（400）。
+      const httpServer = createWebhookHttpServer(appWithAlert);
+      await new Promise<void>((resolveListen) => httpServer.listen(0, '127.0.0.1', () => resolveListen()));
+      const addr = httpServer.address();
+      const port = typeof addr === 'object' && addr !== null ? addr.port : 0;
+      try {
+        const rawStatus = await new Promise<number>((resolveStatus, rejectStatus) => {
+          const req = http.request(
+            {
+              host: '127.0.0.1',
+              port,
+              path: '/webhook',
+              method: 'POST',
+              headers: [
+                'Content-Type', 'application/json',
+                'X-Hub-Signature-256', `sha256=${'0'.repeat(64)}`,
+                'X-Hub-Signature-256', `sha256=${'1'.repeat(64)}`,
+                'X-GitHub-Event', 'ping',
+                'X-GitHub-Delivery', 'f4444444-1111-4111-8111-111111111111',
+              ],
+            },
+            (res) => {
+              res.resume();
+              res.on('end', () => resolveStatus(res.statusCode ?? 0));
+            },
+          );
+          req.on('error', rejectStatus);
+          req.end('{}');
+        });
+        expect(rawStatus).toBe(400);
+      } finally {
+        await new Promise<void>((resolveClose) => httpServer.close(() => resolveClose()));
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

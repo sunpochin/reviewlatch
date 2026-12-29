@@ -6,9 +6,10 @@ WORKDIR /app
 COPY package.json ./
 COPY src ./src
 
+# 僅將可寫狀態目錄授權給執行期非 root 使用者，/app 保持 root 擁有且唯讀，降低獨立 docker run 時程式碼遭竄改風險。
 RUN addgroup -S reviewlatch && adduser -S -G reviewlatch reviewlatch \
   && mkdir -p /var/lib/reviewlatch \
-  && chown -R reviewlatch:reviewlatch /var/lib/reviewlatch /app
+  && chown -R reviewlatch:reviewlatch /var/lib/reviewlatch
 
 USER reviewlatch
 

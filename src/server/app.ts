@@ -2,9 +2,13 @@
 import { createHash } from 'node:crypto';
 import http from 'node:http';
 import type { AsyncForgeReader } from '../adapters/contract.ts';
-import { planWebhookDeliveryRecovery } from '../adapters/webhook-gate.ts';
+import {
+  MIN_WEBHOOK_SECRET_BYTES,
+  planWebhookDeliveryRecovery,
+  type AppHookDeliveryAttemptRecord,
+} from '../adapters/webhook-gate.ts';
 import { evaluate, type Decision, type Reason } from '../gate.ts';
-import { InputError, isReviewLatchCheckName, type Snapshot } from '../model.ts';
+import { InputError, isReviewLatchCheckName, nonBlankString, type Check, type Snapshot } from '../model.ts';
 import type { Policy } from '../policy.ts';
 import { DEFAULT_CHECK_NAME, GitHubApiError, GitHubAppClient } from './check-run.ts';
 import {
@@ -16,8 +20,20 @@ import {
 } from './webhook.ts';
 
 export const MAX_OUTBOX_ATTEMPTS = 3;
+export const DEFAULT_RECOVERY_WINDOW_MS = 72 * 60 * 60 * 1_000;
 const MAX_BACKOFF_MS = 60_000;
 const RECONCILE_BUCKET_MS = 5 * 60 * 1_000;
+const SECURITY_HEADER_NAMES = new Set([
+  'x-github-event',
+  'x-github-delivery',
+  'x-hub-signature-256',
+  'x-hub-signature',
+]);
+
+export type WebhookRecoveryAlert = {
+  readonly permanentFailureAlerts: readonly AppHookDeliveryAttemptRecord[];
+  readonly exhaustedGuids: readonly string[];
+};
 
 export type ServerGateOptions = {
   readonly store: OutboxStore;
@@ -27,12 +43,13 @@ export type ServerGateOptions = {
   readonly maxAttempts?: number;
   readonly retryBackoffMs?: number;
   readonly nowMs?: () => number;
+  readonly onRecoveryAlert?: (alert: WebhookRecoveryAlert) => void;
 };
 
 export type ProcessOutboxResult = {
   readonly processed: boolean;
   readonly key?: string;
-  readonly conclusion?: 'success' | 'failure' | 'requeued';
+  readonly conclusion?: 'success' | 'failure' | 'requeued' | 'deferred';
   readonly checkRunId?: number;
 };
 
@@ -47,6 +64,32 @@ function buildReconcileDeliveryUuid(repo: string, prNumber: number, headSha: str
   return deriveSyntheticDeliveryUuid(`reconcile:${repo.toLowerCase()}:${prNumber}:${headSha.toLowerCase()}:${bucket}`);
 }
 
+function isOnlyPendingOrMissingChecks(
+  decision: Decision,
+  checks: readonly Check[],
+  policy: Policy,
+): boolean {
+  if (decision.ready || decision.reasons.length === 0) return false;
+  for (const reason of decision.reasons) {
+    if (reason.code === 'checkMissing') continue;
+    if (reason.code === 'checkFailed' && reason.detail !== undefined) {
+      const required = policy.requiredChecks.find((r) => r.name === reason.detail);
+      if (!required) return false;
+      const matching = checks.filter(
+        (c) => c.name === required.name && (required.appId === null || required.appId === c.appId),
+      );
+      if (matching.length === 0) continue;
+      // 僅在所有同名必要檢查均仍處於 PENDING（無 FAILURE/CANCELLED/TIMED_OUT/ERROR 等終態失敗）時，才保留 in_progress 避免誤踢出 Merge Queue。
+      if (matching.every((c) => c.state === 'PENDING' || c.state === 'SUCCESS')) {
+        continue;
+      }
+      return false;
+    }
+    return false;
+  }
+  return true;
+}
+
 export class ServerGateApp {
   private readonly store: OutboxStore;
   private readonly client: GitHubAppClient;
@@ -55,15 +98,21 @@ export class ServerGateApp {
   private readonly maxAttempts: number;
   private readonly retryBackoffMs: number;
   private readonly nowMs: () => number;
+  private readonly onRecoveryAlert?: (alert: WebhookRecoveryAlert) => void;
 
   constructor(options: ServerGateOptions) {
     this.store = options.store;
     this.client = options.client;
+    // 啟動時即驗證密鑰長度與檢查名稱非空白，避免設定錯誤時仍通過 /healthz 而在執行期靜默拒收全部事件。
+    if (typeof options.webhookSecret !== 'string' || Buffer.byteLength(options.webhookSecret, 'utf8') < MIN_WEBHOOK_SECRET_BYTES) {
+      throw new InputError('webhookSecret');
+    }
     this.webhookSecret = options.webhookSecret;
-    this.checkName = options.checkName ?? DEFAULT_CHECK_NAME;
+    this.checkName = nonBlankString(options.checkName ?? DEFAULT_CHECK_NAME, 'checkName');
     this.maxAttempts = options.maxAttempts ?? MAX_OUTBOX_ATTEMPTS;
     this.retryBackoffMs = options.retryBackoffMs ?? 5_000;
     this.nowMs = options.nowMs ?? (() => Date.now());
+    this.onRecoveryAlert = options.onRecoveryAlert;
   }
 
   public async handleHttpWebhook(rawBody: Buffer, headers: Readonly<Record<string, string | undefined>>) {
@@ -90,19 +139,19 @@ export class ServerGateApp {
     return Math.min(MAX_BACKOFF_MS, this.retryBackoffMs * (2 ** exp));
   }
 
-  private prepareSnapshotForGateEvaluation(rawSnapshot: Snapshot): Snapshot {
-    // 剔除自身 App 剛掛上的 in_progress Check Run，並在 PR 無合併衝突（MERGEABLE）且非草稿時解除因自身待審核造成的 BLOCKED 死結，
-    // 但嚴格保留 CONFLICTING / DIRTY 衝突、BEHIND 落後、UNKNOWN 與 draft 狀態以維持 fail closed。
+  private prepareSnapshotForGateEvaluation(rawSnapshot: Snapshot, isVerifiedMergeGroup = false): Snapshot {
+    // 剔除自身 App 剛掛上的 in_progress Check Run，並在 PR 無合併衝突（MERGEABLE）且非草稿時解除因自身待審核造成的 BLOCKED 死結；
+    // 若為已通過父節點／GraphQL 綁定驗證的 merge_group 提交，其合成 head 已整合最新 base，亦允許解除因主幹推進造成的 BEHIND 狀態；
+    // 嚴格保留 CONFLICTING / DIRTY 衝突、一般 PR 之 BEHIND、UNKNOWN 與 draft 狀態以維持 fail closed。
     const filteredChecks = rawSnapshot.checks.filter(
       (c) => !(c.appId === this.client.appId && (c.name === this.checkName || isReviewLatchCheckName(c.name))),
     );
-    const normalizedMergeState =
+    const shouldNormalizeMergeState =
       !rawSnapshot.draft
       && rawSnapshot.state === 'OPEN'
       && rawSnapshot.mergeable === 'MERGEABLE'
-      && rawSnapshot.mergeState === 'BLOCKED'
-        ? 'CLEAN'
-        : rawSnapshot.mergeState;
+      && (rawSnapshot.mergeState === 'BLOCKED' || (isVerifiedMergeGroup && rawSnapshot.mergeState === 'BEHIND'));
+    const normalizedMergeState = shouldNormalizeMergeState ? 'CLEAN' : rawSnapshot.mergeState;
 
     return {
       ...rawSnapshot,
@@ -359,8 +408,20 @@ export class ServerGateApp {
     let checkRunId: number | null = item.needsInvalidation ? null : item.checkRunId;
 
     // 階段 1：取得最小權限安裝權杖並確保預讀 POST in_progress Check Run 已落地；若失敗絕不可刪除 Outbox 項目。
+    // 若活躍 merge_group 先前因外部 CI 尚在 PENDING 而延後保留 in_progress Check Run，沿用原 checkRunId 以免製造孤兒 Check Run。
     try {
       token = await this.client.createScopedInstallationToken(item.installationId, item.repository);
+      if (checkRunId === null && item.targetKind === 'merge_group' && this.store.getActiveMergeGroup) {
+        const activeMg = await this.store.getActiveMergeGroup(item.repository, item.headSha, this.nowMs());
+        if (
+          activeMg?.pendingCheckRunId !== undefined
+          && activeMg.pendingCheckRunId !== null
+          && Number.isSafeInteger(activeMg.pendingCheckRunId)
+          && activeMg.pendingCheckRunId >= 1
+        ) {
+          checkRunId = activeMg.pendingCheckRunId;
+        }
+      }
       if (checkRunId === null) {
         checkRunId = await this.client.createCheckRunInProgress({
           repo: item.repository,
@@ -457,7 +518,7 @@ export class ServerGateApp {
           finalDecision = { ready: false, reasons: [{ code: 'closed' }], reviewers: [] };
         }
       } else {
-        const decisions: Decision[] = [];
+        const decisions: Array<{ decision: Decision; checks: readonly Check[] }> = [];
         let supersededInMergeGroup = false;
         let unverifiedInMergeGroup = false;
         // merge_group 合成合併提交的 requiredChecks 跑在 item.headSha 上而非原 PR head；必須以 item.headSha 的檢查狀態做放行裁決。
@@ -470,6 +531,15 @@ export class ServerGateApp {
           const rawSnapshot = await reader.collectSnapshot(item.repository, prNum, policy, {
             includeDependents: true,
           });
+          // GitHub 在背景尚未完成 mergeable 計算時會暫時回傳 mergeable: null（UNKNOWN）；允許有限度退避重試，耗盡後仍 fail closed。
+          if (
+            rawSnapshot.state === 'OPEN'
+            && !rawSnapshot.draft
+            && rawSnapshot.mergeable === 'UNKNOWN'
+            && item.snapshotAttempts + 1 < this.maxAttempts
+          ) {
+            throw new Error('snapshot_mergeable_unknown');
+          }
           if (item.targetKind !== 'merge_group') {
             if (rawSnapshot.head.toLowerCase() !== normalizedTargetSha) {
               if (prNumbers.length > 0) {
@@ -479,8 +549,11 @@ export class ServerGateApp {
               // fallbackPrs 中的 PR 已推進至新 HEAD（例如 BBBB），絕不可拿新 HEAD 的通過快照去認證舊歷史祖先 commit（AAAA）。
               continue;
             }
-            const evalSnapshot = this.prepareSnapshotForGateEvaluation(rawSnapshot);
-            decisions.push(evaluate(evalSnapshot, policy, { purpose: 'merge', releaseAuthorized: false }));
+            const evalSnapshot = this.prepareSnapshotForGateEvaluation(rawSnapshot, false);
+            decisions.push({
+              decision: evaluate(evalSnapshot, policy, { purpose: 'merge', releaseAuthorized: false }),
+              checks: evalSnapshot.checks,
+            });
           } else {
             const snapshotPrHeadSha = rawSnapshot.head.toLowerCase();
             const pinnedPrSha = item.pinnedPrShas?.[prNum]?.toLowerCase();
@@ -523,8 +596,11 @@ export class ServerGateApp {
               mergeGroupChecks !== null && snapshotPrHeadSha !== normalizedTargetSha
                 ? { ...rawSnapshot, checks: mergeGroupChecks }
                 : rawSnapshot;
-            const evalSnapshot = this.prepareSnapshotForGateEvaluation(snapshotForMergeGroup);
-            decisions.push(evaluate(evalSnapshot, policy, { purpose: 'merge', releaseAuthorized: false }));
+            const evalSnapshot = this.prepareSnapshotForGateEvaluation(snapshotForMergeGroup, true);
+            decisions.push({
+              decision: evaluate(evalSnapshot, policy, { purpose: 'merge', releaseAuthorized: false }),
+              checks: evalSnapshot.checks,
+            });
           }
         }
 
@@ -537,14 +613,34 @@ export class ServerGateApp {
           gateFailureSummary =
             'not_ready: head_superseded (pull request head moved past evaluated commit).';
         } else {
-          const mergedReviewers = [...new Set(decisions.flatMap((d) => d.reviewers))].sort();
+          const mergedReviewers = [...new Set(decisions.flatMap((entry) => entry.decision.reviewers))].sort();
           // 多個開放 PR 共用同一 headSha 時，任何一個被阻擋即整體 fail closed。
-          const blocked = decisions.filter((d) => !d.ready);
+          const blocked = decisions.filter((entry) => !entry.decision.ready);
           if (blocked.length === 0) {
             finalDecision = { ready: true, reasons: [], reviewers: mergedReviewers };
+          } else if (
+            item.targetKind === 'merge_group'
+            && blocked.every((entry) => isOnlyPendingOrMissingChecks(entry.decision, entry.checks, policy))
+          ) {
+            // 在 GitHub Merge Queue 上若於外部 CI 仍在 PENDING / 尚未啟動時 PATCH conclusion: failure，會立即將 PR 踢出佇列；
+            // 所有非檢查閘門皆已通過時改為維持 in_progress 並紀錄 checkRunId，等待 check_run.completed / status 或對帳重評。
+            const fence = await this.verifyFence(item, leaseToken, checkRunId);
+            if (fence !== 'ok') {
+              return { processed: true, key: item.key, conclusion: 'requeued', checkRunId };
+            }
+            if (this.store.setPendingMergeGroupCheckRun) {
+              await this.store.setPendingMergeGroupCheckRun(item.repository, item.headSha, checkRunId, this.nowMs());
+            }
+            const completed = await this.ackOrEnqueueLateWriteRepair(item, leaseToken);
+            return {
+              processed: true,
+              key: item.key,
+              conclusion: completed ? 'deferred' : 'requeued',
+              checkRunId,
+            };
           } else {
             const combinedReasons: Reason[] = [];
-            for (const b of blocked) combinedReasons.push(...b.reasons);
+            for (const b of blocked) combinedReasons.push(...b.decision.reasons);
             finalDecision = { ready: false, reasons: combinedReasons, reviewers: mergedReviewers };
           }
         }
@@ -579,7 +675,14 @@ export class ServerGateApp {
       return await this.handleTransientSnapshotFailure(item, leaseToken, token, checkRunId);
     }
 
-    // 在 completeCheckRun 成功落地並離開快照讀取 try/catch 後才執行 ack / 遲到寫入修復，避免 Outbox 確認異常被誤吞入快照重試。
+    // 在 completeCheckRun 成功落地並離開快照讀取 try/catch 後才清除暫掛 Check Run ID 並執行 ack / 遲到寫入修復。
+    if (item.targetKind === 'merge_group' && this.store.setPendingMergeGroupCheckRun) {
+      try {
+        await this.store.setPendingMergeGroupCheckRun(item.repository, item.headSha, null, this.nowMs());
+      } catch {
+        // 次要清理錯誤不得將已完成的 Check Run 誤判為快照失敗重試。
+      }
+    }
     const completed = await this.ackOrEnqueueLateWriteRepair(item, leaseToken);
     if (!completed) {
       // ackOrEnqueueLateWriteRepair 已確保 store 內保留或補入 needsInvalidation = true 的重評項目，交由下一位持有租約者發送 in_progress。
@@ -659,22 +762,60 @@ export class ServerGateApp {
         enqueued += 1;
       }
     }
+    if (this.store.listActiveMergeGroups) {
+      // 定期對帳同時補排活躍 merge_group，以修復遺漏的 Webhook 或新開啟的堆疊依賴 PR，且絕不復活已銷毀的紀錄。
+      const activeMergeGroups = await this.store.listActiveMergeGroups(repo, now);
+      for (const mg of activeMergeGroups) {
+        const mgSyntheticDelivery = buildReconcileDeliveryUuid(repo, mg.prNumbers[0] ?? 0, mg.headSha, now);
+        const res = await this.store.enqueueDirty(
+          {
+            taskKind: 'evaluate_head',
+            targetKind: 'merge_group',
+            installationId: mg.installationId,
+            repository: mg.repository,
+            headSha: mg.headSha,
+            prNumber: mg.prNumbers[0],
+            prNumbers: mg.prNumbers,
+            baseBranch: mg.baseBranch,
+            expectedBaseSha: mg.expectedBaseSha,
+            expectedBaseShaPrefix: mg.expectedBaseShaPrefix,
+            pinnedPrShas: mg.pinnedPrShas,
+            event: 'reconcile',
+          },
+          mgSyntheticDelivery,
+          now,
+          { ephemeralDelivery: true, onlyIfActiveMergeGroup: true },
+        );
+        if (!res.deduplicated) {
+          enqueued += 1;
+        }
+      }
+    }
     return enqueued;
   }
 
-  public async pollAndRedeliverFailedWebhooks(maxAgeMs = 60 * 60 * 1000): Promise<number> {
+  public async pollAndRedeliverFailedWebhooks(maxAgeMs = DEFAULT_RECOVERY_WINDOW_MS): Promise<number> {
     const deliveries = await this.client.listRecentDeliveries();
     const now = this.nowMs();
     const knownOutboxGuids = this.store.getKnownDeliveryIds
       ? await this.store.getKnownDeliveryIds(now)
       : new Set<string>();
-    // 透過純規劃器過濾永久性 4xx（400/401/403/404/410/422）、已成功或已入列之 GUID，以及達重送上限之 GUID。
+    // 透過純規劃器過濾永久性 4xx（400/401/403/404/410/413/422）、已成功或已入列之 GUID，以及達重送上限之 GUID。
     const plan = planWebhookDeliveryRecovery({
       deliveries,
       knownOutboxGuids,
       nowMs: now,
       retentionWindowMs: maxAgeMs,
     });
+    if (
+      this.onRecoveryAlert
+      && (plan.permanentFailureAlerts.length > 0 || plan.exhaustedGuids.length > 0)
+    ) {
+      this.onRecoveryAlert({
+        permanentFailureAlerts: plan.permanentFailureAlerts,
+        exhaustedGuids: plan.exhaustedGuids,
+      });
+    }
     let retried = 0;
     for (const deliveryId of plan.redeliverDeliveryIds) {
       await this.client.redeliverAppDelivery(deliveryId);
@@ -684,8 +825,19 @@ export class ServerGateApp {
   }
 }
 
+function hasDuplicateSecurityHeader(rawHeaders: readonly string[]): boolean {
+  const seen = new Set<string>();
+  for (let i = 0; i < rawHeaders.length; i += 2) {
+    const name = rawHeaders[i]?.toLowerCase();
+    if (!name || !SECURITY_HEADER_NAMES.has(name)) continue;
+    if (seen.has(name)) return true;
+    seen.add(name);
+  }
+  return false;
+}
+
 export function createWebhookHttpServer(app: Pick<ServerGateApp, 'handleHttpWebhook'>): http.Server {
-  return http.createServer((req, res) => {
+  const server = http.createServer((req, res) => {
     const method = req.method ?? 'GET';
     const url = req.url ?? '/';
 
@@ -701,17 +853,33 @@ export function createWebhookHttpServer(app: Pick<ServerGateApp, 'handleHttpWebh
       return;
     }
 
+    if (Array.isArray(req.rawHeaders) && hasDuplicateSecurityHeader(req.rawHeaders)) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'duplicate_security_header' }));
+      return;
+    }
+
     const chunks: Buffer[] = [];
     let total = 0;
     let aborted = false;
+    req.on('error', () => {
+      aborted = true;
+      if (!res.headersSent) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'request_stream_error' }));
+      } else if (!res.writableEnded) {
+        res.destroy();
+      }
+    });
     req.on('data', (chunk: Buffer) => {
       if (aborted) return;
       total += chunk.length;
       if (total > MAX_WEBHOOK_BYTES) {
         aborted = true;
-        res.writeHead(413, { 'Content-Type': 'application/json' });
+        // 必須等待 413 回應完整送出後再銷毀底層連線，避免同步 req.destroy() 發送 TCP RST 截斷回應主體。
+        res.once('finish', () => req.destroy());
+        res.writeHead(413, { 'Content-Type': 'application/json', Connection: 'close' });
         res.end(JSON.stringify({ error: 'payload_too_large' }));
-        req.destroy();
         return;
       }
       chunks.push(chunk);
@@ -726,13 +894,18 @@ export function createWebhookHttpServer(app: Pick<ServerGateApp, 'handleHttpWebh
       void app
         .handleHttpWebhook(Buffer.concat(chunks), headers)
         .then((result) => {
+          if (res.destroyed || res.writableEnded) return;
           res.writeHead(result.status, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify(result.body));
         })
         .catch(() => {
+          if (res.destroyed || res.writableEnded) return;
           res.writeHead(500, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: 'internal_error' }));
         });
     });
   });
+  server.headersTimeout = 15_000;
+  server.requestTimeout = 30_000;
+  return server;
 }

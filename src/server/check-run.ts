@@ -184,7 +184,11 @@ function matchesRepoAscii(actual: unknown, expected: string): boolean {
   );
 }
 
-function extractNextDeliveriesRestPath(linkHeader: string | undefined, expectedApiOrigin: string): string | null {
+function extractNextSameOriginRestPath(
+  linkHeader: string | undefined,
+  expectedApiOrigin: string,
+  allowedPathRe: RegExp,
+): string | null {
   if (typeof linkHeader !== 'string' || !linkHeader.length) return null;
   for (const segment of linkHeader.split(',')) {
     const relNext = /<([^>]+)>;\s*rel="next"/i.exec(segment);
@@ -207,13 +211,21 @@ function extractNextDeliveriesRestPath(linkHeader: string | undefined, expectedA
     const stripped = pathnameAndSearch.startsWith('/api/v3/')
       ? pathnameAndSearch.slice('/api/v3'.length)
       : pathnameAndSearch;
-    // 嚴格鎖定 /app/hook/deliveries 與分隔邊界（僅允許結尾、'?' 或 '/'），阻擋前綴碰撞（如 /app/hook/deliveries_evil）與路徑穿越。
-    if (!/^\/app\/hook\/deliveries(?:$|[?/])/.test(stripped)) {
+    if (!allowedPathRe.test(stripped)) {
       throw new OperationError('github');
     }
     return stripped;
   }
   return null;
+}
+
+function extractNextDeliveriesRestPath(linkHeader: string | undefined, expectedApiOrigin: string): string | null {
+  // 嚴格鎖定 /app/hook/deliveries 與分隔邊界（僅允許結尾、'?' 或 '/'），阻擋前綴碰撞（如 /app/hook/deliveries_evil）與路徑穿越。
+  return extractNextSameOriginRestPath(linkHeader, expectedApiOrigin, /^\/app\/hook\/deliveries(?:$|[?/])/);
+}
+
+function escapeRegExp(literal: string): string {
+  return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 export class GitHubAppClient {
@@ -347,11 +359,14 @@ export class GitHubAppClient {
     const activeInstallationIds: number[] = [];
     const seenInstIds = new Set<number>();
 
-    for (let page = 1; page <= MAX_PAGINATION_PAGES; page++) {
-      const rows = array(
-        await this.requestJson('GET', `/app/installations?per_page=100&page=${page}`, jwt),
-        'app.installations',
-      );
+    const instAllowedRe = /^\/app\/installations(?:$|[?])/;
+    const seenInstPaths = new Set<string>();
+    let nextInstPath: string | null = '/app/installations?per_page=100&page=1';
+    for (let page = 1; page <= MAX_PAGINATION_PAGES && nextInstPath !== null; page++) {
+      if (seenInstPaths.has(nextInstPath)) throw new OperationError('github');
+      seenInstPaths.add(nextInstPath);
+      const { data, headers } = await this.requestRawJson('GET', this.apiPath(nextInstPath), jwt);
+      const rows = array(data, 'app.installations');
       for (const rawInst of rows) {
         const inst = object(rawInst, 'app.installation');
         // 已停權的安裝無法簽發權杖，直接略過以免阻斷其餘正常安裝之定期對帳。
@@ -362,9 +377,20 @@ export class GitHubAppClient {
           activeInstallationIds.push(instId);
         }
       }
-      if (rows.length < 100) break;
+      const linkNext = extractNextSameOriginRestPath(headers.link, this.apiOrigin, instAllowedRe);
+      if (linkNext !== null) {
+        if (rows.length === 0) throw new OperationError('github');
+        nextInstPath = linkNext;
+        continue;
+      }
+      if (rows.length < 100) {
+        nextInstPath = null;
+        break;
+      }
       if (page === MAX_PAGINATION_PAGES) throw new OperationError('github');
+      nextInstPath = `/app/installations?per_page=100&page=${page + 1}`;
     }
+    if (nextInstPath !== null) throw new OperationError('github');
 
     const result: Array<{ installationId: number; repository: string }> = [];
     const seenPairs = new Set<string>();
@@ -501,11 +527,15 @@ export class GitHubAppClient {
     const repo = validateRepositoryPath('github', repoFullName);
     const targetSha = sha(headSha, 'headSha');
     const seen = new Set<number>();
-    for (let page = 1; page <= MAX_PAGINATION_PAGES; page++) {
-      const rows = array(
-        await this.requestJson('GET', `/repos/${repo}/commits/${targetSha}/pulls?per_page=100&page=${page}`, token),
-        'commit.pulls',
-      );
+    const basePath = `/repos/${repo}/commits/${targetSha}/pulls`;
+    const allowedRe = new RegExp(`^${escapeRegExp(basePath)}(?:$|[?])`, 'i');
+    const seenPaths = new Set<string>();
+    let nextPath: string | null = `${basePath}?per_page=100&page=1`;
+    for (let page = 1; page <= MAX_PAGINATION_PAGES && nextPath !== null; page++) {
+      if (seenPaths.has(nextPath)) throw new OperationError('github');
+      seenPaths.add(nextPath);
+      const { data, headers } = await this.requestRawJson('GET', this.apiPath(nextPath), token);
+      const rows = array(data, 'commit.pulls');
       for (const rawPr of rows) {
         const pr = object(rawPr, 'pr');
         if (pr.state !== 'open') continue;
@@ -516,9 +546,17 @@ export class GitHubAppClient {
           seen.add(integer(pr.number, 'pr.number', 1));
         }
       }
+      const linkNext = extractNextSameOriginRestPath(headers.link, this.apiOrigin, allowedRe);
+      if (linkNext !== null) {
+        // 有 rel="next" 卻回傳空頁代表代理異常或循環截斷，必須 fail closed。
+        if (rows.length === 0) throw new OperationError('github');
+        nextPath = linkNext;
+        continue;
+      }
       if (rows.length < 100) {
         return [...seen].sort((a, b) => a - b);
       }
+      nextPath = `${basePath}?per_page=100&page=${page + 1}`;
     }
     throw new OperationError('github');
   }
@@ -530,18 +568,20 @@ export class GitHubAppClient {
   ): Promise<Array<{ number: number; headSha: string }>> {
     const repo = validateRepositoryPath('github', repoFullName);
     const limit = integer(perPage, 'perPage', 1);
+    // GitHub REST API 強制上限每頁 100 筆；提前阻擋 >100 避免誤以為 rows.length < limit 已讀完最後一頁。
+    if (limit > 100) throw new InputError('perPage');
     const result: Array<{ number: number; headSha: string }> = [];
     const seenNumbers = new Set<number>();
+    const basePath = `/repos/${repo}/pulls`;
+    const allowedRe = new RegExp(`^${escapeRegExp(basePath)}(?:$|[?])`, 'i');
+    const seenPaths = new Set<string>();
+    let nextPath: string | null = `${basePath}?state=open&sort=updated&direction=desc&per_page=${limit}&page=1`;
 
-    for (let page = 1; page <= MAX_PAGINATION_PAGES; page++) {
-      const rows = array(
-        await this.requestJson(
-          'GET',
-          `/repos/${repo}/pulls?state=open&sort=updated&direction=desc&per_page=${limit}&page=${page}`,
-          token,
-        ),
-        'pulls',
-      );
+    for (let page = 1; page <= MAX_PAGINATION_PAGES && nextPath !== null; page++) {
+      if (seenPaths.has(nextPath)) throw new OperationError('github');
+      seenPaths.add(nextPath);
+      const { data, headers } = await this.requestRawJson('GET', this.apiPath(nextPath), token);
+      const rows = array(data, 'pulls');
       for (const rawPr of rows) {
         const pr = object(rawPr, 'pr');
         const prNumber = integer(pr.number, 'pr.number', 1);
@@ -553,9 +593,16 @@ export class GitHubAppClient {
           headSha: sha(head.sha, 'pr.head.sha'),
         });
       }
+      const linkNext = extractNextSameOriginRestPath(headers.link, this.apiOrigin, allowedRe);
+      if (linkNext !== null) {
+        if (rows.length === 0) throw new OperationError('github');
+        nextPath = linkNext;
+        continue;
+      }
       if (rows.length < limit) {
         return result;
       }
+      nextPath = `${basePath}?state=open&sort=updated&direction=desc&per_page=${limit}&page=${page + 1}`;
     }
     throw new OperationError('github');
   }
@@ -629,6 +676,17 @@ export class GitHubAppClient {
     return await this.requestJson('GET', restPath, token);
   }
 
+  public async getRestJsonWithHeaders(
+    restPath: string,
+    token: string,
+  ): Promise<{ data: unknown; headers: Readonly<Record<string, string>> }> {
+    return await this.requestRawJson('GET', this.apiPath(restPath), token);
+  }
+
+  public extractNextRestPath(linkHeader: string | undefined, allowedPathRe: RegExp): string | null {
+    return extractNextSameOriginRestPath(linkHeader, this.apiOrigin, allowedPathRe);
+  }
+
   public async verifyMergeGroupCommitBinding(
     repoFullName: string,
     prNumber: number,
@@ -662,10 +720,10 @@ export class GitHubAppClient {
     const parentShas = rawParents.map((p) => sha(object(p, 'merge_group.commit.parent').sha, 'merge_group.commit.parent.sha'));
     if (parentShas.length >= 2) {
       const baseParentSha = parentShas[0]!;
-      if (expectedBase !== null && !baseParentSha.startsWith(expectedBase)) {
-        return 'superseded';
+      // 單筆合併佇列時 parent[0] 等於 expectedBase；批次 merge-commit 佇列中第 2 筆起 parent[0] 為前序佇列提交，改走下方權威 GraphQL mergeQueueEntry 核驗。
+      if ((expectedBase === null || baseParentSha.startsWith(expectedBase)) && parentShas.slice(1).includes(prHeadSha)) {
+        return 'verified';
       }
-      return parentShas.slice(1).includes(prHeadSha) ? 'verified' : 'superseded';
     }
 
     // 單親提交（squash 或多 commit rebase 合併佇列，後者頂端 c2' 之 parent 為前序 c1' 而非 base）統一交由權威 GraphQL mergeQueueEntry 一併核對 headCommit、PR headRefOid 與 baseCommit。
@@ -886,15 +944,29 @@ class GitHubAppForgeReader implements AsyncForgeReader {
   private async fetchPaginatedRestArray(restPath: string, token: string, field: string): Promise<Record<string, unknown>[]> {
     const out: Record<string, unknown>[] = [];
     const seenIds = new Set<string>();
+    const basePathname = restPath.split('?')[0] ?? restPath;
+    const allowedRe = new RegExp(`^${escapeRegExp(basePathname)}(?:$|[?])`, 'i');
     const joiner = restPath.includes('?') ? '&' : '?';
-    for (let page = 1; page <= MAX_PAGINATION_PAGES; page++) {
-      const rows = array(await this.client.getRestJson(`${restPath}${joiner}per_page=100&page=${page}`, token), field);
+    const seenPaths = new Set<string>();
+    let nextPath: string | null = `${restPath}${joiner}per_page=100&page=1`;
+    for (let page = 1; page <= MAX_PAGINATION_PAGES && nextPath !== null; page++) {
+      if (seenPaths.has(nextPath)) throw new OperationError('github');
+      seenPaths.add(nextPath);
+      const { data, headers } = await this.client.getRestJsonWithHeaders(nextPath, token);
+      const rows = array(data, field);
       for (const r of rows) {
         const item = object(r, `${field}.item`);
         recordUniquePageRowId(seenIds, item.id);
         out.push(item);
       }
+      const linkNext = this.client.extractNextRestPath(headers.link, allowedRe);
+      if (linkNext !== null) {
+        if (rows.length === 0) throw new OperationError('github');
+        nextPath = linkNext;
+        continue;
+      }
       if (rows.length < 100) return out;
+      nextPath = `${restPath}${joiner}per_page=100&page=${page + 1}`;
     }
     throw new OperationError('github');
   }

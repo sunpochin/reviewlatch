@@ -10,7 +10,7 @@ import {
   type SnapshotCollectOptions,
 } from './contract.ts';
 import { mergePullRequest } from '../delivery.ts';
-import { collectSnapshot, isInvalidLineRejection, OperationError, readRevision, type Runner } from '../github.ts';
+import { collectOptionalPolicySnapshot, isInvalidLineRejection, OperationError, readRevision, type Runner } from '../github.ts';
 import { boolean, InputError, integer, nonBlankString, object, sha, type Snapshot } from '../model.ts';
 import type { Policy } from '../policy.ts';
 
@@ -115,8 +115,12 @@ export class GhesForgeReader implements ForgeReader {
   ): Snapshot {
     const repo = validateRepositoryPath('github', target);
     const prNumber = integer(number, 'number');
-    if (!policy) throw new InputError('policy');
-    return collectSnapshot(this.run, repo, prNumber, policy, opts);
+    // src/github.ts 目前不支援歷史時點 asOfInstant；必須 fail closed 拒絕，嚴禁靜默忽略並回傳合併後即時狀態。
+    if (opts.asOfInstant !== undefined) {
+      throw new InputError('asOfInstant');
+    }
+    // 透過 collectOptionalPolicySnapshot 支援 policy === null，並避免傳入被忽略的第 5 參數。
+    return collectOptionalPolicySnapshot(this.run, repo, prNumber, policy);
   }
 }
 

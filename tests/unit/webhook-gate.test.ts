@@ -1038,4 +1038,107 @@ describe('zero-I/O & Node strip-types compatibility for src/adapters/webhook-gat
       deliveryId: '11111111-2222-4333-8444-555555555555',
     });
   });
+
+  test('triggers repo fan-out on stacked PR open/retarget, >=20-commit default-branch push, head_commit policy change, and alerts on HTTP 413', () => {
+    const ownAppId = 4242;
+    const headSha = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    const d1 = '11111111-1111-4111-8111-111111111111';
+    const d2 = '22222222-2222-4222-8222-222222222222';
+    const stackedOpen = classifyGitHubWebhook({
+      eventName: 'pull_request',
+      deliveryId: d1,
+      ownAppId,
+      rawBody: encodeUtf8Strict(
+        JSON.stringify({
+          action: 'opened',
+          installation: { id: 9001 },
+          repository: { full_name: 'acme-corp/billing-api', default_branch: 'main' },
+          pull_request: {
+            number: 55,
+            head: { sha: headSha, repo: { id: 1 } },
+            base: { ref: 'feat/parent', repo: { id: 1 } },
+          },
+        }),
+      ),
+    });
+    expect(stackedOpen.kind).toBe('enqueue_dirty');
+    if (stackedOpen.kind === 'enqueue_dirty') {
+      expect(stackedOpen.target.triggerRepoFanout).toBe(true);
+    }
+
+    const retargetedEdit = classifyGitHubWebhook({
+      eventName: 'pull_request',
+      deliveryId: d2,
+      ownAppId,
+      rawBody: encodeUtf8Strict(
+        JSON.stringify({
+          action: 'edited',
+          changes: { base: { ref: { from: 'main' } } },
+          installation: { id: 9001 },
+          repository: { full_name: 'acme-corp/billing-api', default_branch: 'main' },
+          pull_request: {
+            number: 56,
+            head: { sha: headSha, repo: { id: 1 } },
+            base: { ref: 'feat/other', repo: { id: 1 } },
+          },
+        }),
+      ),
+    });
+    expect(retargetedEdit.kind).toBe('enqueue_dirty');
+    if (retargetedEdit.kind === 'enqueue_dirty') {
+      expect(retargetedEdit.target.triggerRepoFanout).toBe(true);
+    }
+
+    // 20 筆 commits 達 GitHub payload 截斷上限，即使前 20 筆未含政策檔仍須 fail closed 觸發 fanout。
+    const twentyCommits = Array.from({ length: 20 }, (_, i) => ({
+      added: [],
+      modified: [`src/f${i}.ts`],
+      removed: [],
+    }));
+    expect(
+      classifyGitHubWebhook({
+        eventName: 'push',
+        deliveryId: d1,
+        ownAppId,
+        rawBody: encodeUtf8Strict(
+          JSON.stringify({
+            ref: 'refs/heads/main',
+            after: headSha,
+            forced: false,
+            installation: { id: 9001 },
+            repository: { full_name: 'acme-corp/billing-api', default_branch: 'main' },
+            commits: twentyCommits,
+          }),
+        ),
+      }).kind,
+    ).toBe('fanout_default_branch_policy');
+
+    // commits 未含政策檔但 head_commit 觸及 .github/reviewlatch.json 時也須觸發 fanout。
+    expect(
+      classifyGitHubWebhook({
+        eventName: 'push',
+        deliveryId: d2,
+        ownAppId,
+        rawBody: encodeUtf8Strict(
+          JSON.stringify({
+            ref: 'refs/heads/main',
+            after: headSha,
+            forced: false,
+            installation: { id: 9001 },
+            repository: { full_name: 'acme-corp/billing-api', default_branch: 'main' },
+            commits: [{ added: [], modified: ['README.md'], removed: [] }],
+            head_commit: { added: [], modified: ['.github/reviewlatch.json'], removed: [] },
+          }),
+        ),
+      }).kind,
+    ).toBe('fanout_default_branch_policy');
+
+    const plan = planWebhookDeliveryRecovery({
+      deliveries: [{ id: 99, guid: d1, statusCode: 413, deliveredAtMs: 1_000, redelivery: false }],
+      knownOutboxGuids: new Set(),
+      nowMs: 2_000,
+    });
+    expect(plan.redeliverDeliveryIds).toEqual([]);
+    expect(plan.permanentFailureAlerts.map((a) => a.guid)).toEqual([d1]);
+  });
 });

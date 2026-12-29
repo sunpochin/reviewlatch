@@ -31,7 +31,7 @@ Keep policy outside an untrusted PR checkout. A contributor who can replace the 
 
 ## CLI reference
 
-Every command except `review-post`, `audit-history`, and `handoff-plan` requires `--config FILE` (`audit-history` and `handoff-plan` accept `--config FILE` optionally). Live commands require `NUMBER --repo OWNER/REPO` (or `--repo OWNER/REPO` for `audit-history`).
+Every command except `review-post`, `audit-history`, `handoff-plan`, and `init` requires `--config FILE` (`audit-history` and `handoff-plan` accept `--config FILE` optionally). Live commands require `NUMBER --repo OWNER/REPO` (or `--repo OWNER/REPO` for `audit-history` and optional `--repo OWNER/REPO` for `init --suggest`).
 
 | Command | Reads | Writes |
 | --- | --- | --- |
@@ -42,9 +42,14 @@ Every command except `review-post`, `audit-history`, and `handoff-plan` requires
 | `merge NUMBER` | Complete live snapshot | Only with `--execute --expect-head SHA`: guarded merge |
 | `audit-history (--snapshots FILE \| --repo OWNER/REPO [--limit N])` | Offline merged bundle or recent merged live PRs (`1..50`, default `20`; scans up to 2,000 updated merged PRs before failing closed) | None |
 | `handoff-plan (NUMBER --repo OWNER/REPO \| --snapshot FILE [--comments FILE])` | PR snapshot and issue-comment `agy-review-state:v1` receipts; computes 5-section handoff draft and fail-closed `continue`/`idle` mode | Optional local UTF-8 files (`--anchor-out`, `--prompt-out` when `continue`) |
+| `init --suggest [--workflows-dir DIR] [--repo OWNER/REPO [--limit N] \| --snapshots FILE]` | Local `.github/workflows` YAML files (non-symlink, `<= 256 KB` each, up to 50 files) and optional merged PR history bundle or read-only live history | None by default (stdout only); `--write FILE` writes atomically (`O_EXCL \| O_NOFOLLOW`) and refuses overwrite without `--force` |
 
 In baseline mode (without `--config`), `audit-history` treats every non-`SUCCESS` check (including `SKIPPED`, `NEUTRAL`, and `PENDING`) as a gap; pass `--config` to narrow evaluation to your repository's `requiredChecks`. Pass `--format sarif` on `audit-history` to emit SARIF 2.1.0 (`RL001`–`RL007` findings at `error` level plus `RL008` `unpinnedChecks` provenance telemetry at `note` level, preserving exit codes `0`/`1`/`2` and mutually exclusive with `--json`).
 
-`--release` applies to `check`, `status`, and `merge`. It declares that release authorization already exists; it does not obtain or authenticate that authorization. `--locale en|zh|id|ja|ko|es` changes human output; `--json` returns versioned data. Exit `0`: selected check passed; `1`: blocked; `2`: error or uncertain write outcome. A `gate` success is not the same as full merge readiness.
+`init --suggest` always emits a schema-valid v1 policy draft (`parsePolicy` verified) with `requiresManualReview` and explicit `warnings` whenever human confirmation is required (for example, placeholder `maintainer-login`, unpinned `appId: null` statuses, conflicting app IDs, missing workflow directories, or zero discovered non-noisy checks). `--snapshots` expects a merged history bundle (`state === "MERGED"`, matching `examples/history.json`). It excludes `reviewlatch/` self-checks, workflow jobs lacking `pull_request`/`pull_request_target`/`push` triggers, empirical noisy buckets (`docs_preview_deploy`, `label_triage_stale_bot`, `coverage`), and history checks that are predominantly `SKIPPED` or `NEUTRAL`, recording every exclusion with a reason.
+
+`--json` returns versioned data with a machine-readable remediation envelope (`code`, `retryable`, `evidenceStatus`, `safeNextAction`) nested under `remediation` across all commands, and also flattened at the top level on `check`, `status`, `gate`, `merge`, and error responses (preserving all existing keys such as `error`, `field`, `decision`, and exit codes `0`/`1`/`2`). Error classification stays fail-closed without leaking raw `stderr`/`stdout` or tokens: `publicationUnknown` is non-retryable (`inspect_remote_before_retry`), unknown GitHub errors are non-retryable (`escalate_to_human`), `changed` is retryable (`refresh_and_recheck`), and mixed retryable + non-retryable gate blockers always report `retryable: false` anchored on the first non-retryable blocker.
+
+`--release` applies to `check`, `status`, and `merge`. It declares that release authorization already exists; it does not obtain or authenticate that authorization. `--locale en|zh|id|ja|ko|es` changes human output. Exit `0`: selected check passed (or `init --suggest` generated a draft); `1`: blocked; `2`: error or uncertain write outcome. A `gate` success is not the same as full merge readiness.
 
 The JSON output can contain review bodies and repository metadata. Store it with the same access restrictions as the repository; do not paste private snapshots into public issues.

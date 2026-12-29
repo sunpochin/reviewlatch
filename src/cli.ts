@@ -2,10 +2,10 @@
 /*
 檔案用途：可獨立安裝的命令列入口；所在層：CLI；主要關聯：policy、github、delivery、history、review-loop、review-post、threads-write、i18n。
 */
-import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { closeSync, constants, fstatSync, ftruncateSync, lstatSync, openSync, readdirSync, readSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { evaluate } from './gate.ts';
+import { buildErrorRemediation, buildGateRemediation, evaluate, type RemediationEnvelope } from './gate.ts';
 import {
   collectMergedHistory,
   collectOptionalPolicySnapshot,
@@ -19,8 +19,8 @@ import {
 } from './github.ts';
 import { auditHistory, auditHistoryToSarif, MAX_HISTORY_LIMIT, parseHistoryBundle } from './history.ts';
 import { mergePullRequest } from './delivery.ts';
-import { InputError, integer, parseSnapshot, parseStrictJson, repository, sha } from './model.ts';
-import { parsePolicy } from './policy.ts';
+import { InputError, integer, parseSnapshot, parseStrictJson, repository, sha, type Snapshot } from './model.ts';
+import { parsePolicy, suggestPolicy } from './policy.ts';
 import { detectLocale, hasMessageKey, isSupportedLocale, text, type Locale } from './i18n.ts';
 import { buildHandoffPlan, parseReviewIssueComments, validateReviewPayload } from './review-loop.ts';
 import { postReviewRound } from './review-post.ts';
@@ -28,10 +28,14 @@ import { mutateReviewThreads } from './threads-write.ts';
 
 const MAX_JSON_FILE_BYTES = 1_048_576;
 const MAX_BODY_FILE_BYTES = 65_536;
+const MAX_WORKFLOW_FILE_BYTES = 262_144;
+const MAX_WORKFLOW_FILES = 50;
+const DEFAULT_WORKFLOWS_DIR = '.github/workflows';
 const VALUE_FLAGS = new Set([
   '--config', '--repo', '--snapshot', '--snapshots', '--limit', '--locale', '--expect-head', '--format',
   '--input', '--resolve', '--reply-ids', '--reply', '--body-file',
   '--comments', '--disputed', '--anchor-out', '--prompt-out',
+  '--workflows-dir', '--write',
 ]);
 
 type Args = {
@@ -47,6 +51,10 @@ type Args = {
   anchorOut?: string;
   promptOut?: string;
   autoContinue: boolean;
+  suggest: boolean;
+  workflowsDir?: string;
+  writePath?: string;
+  force: boolean;
   input?: string;
   resolveIds: string[];
   replyIds: string[];
@@ -123,8 +131,10 @@ export function parseArgs(argv: string[]): Args | null {
     publish: false,
     release: false,
     autoContinue: false,
+    suggest: false,
+    force: false,
   };
-  if (!['check', 'status', 'threads', 'merge', 'gate', 'review-post', 'audit-history', 'handoff-plan'].includes(result.command)) throw new InputError('command');
+  if (!['check', 'status', 'threads', 'merge', 'gate', 'review-post', 'audit-history', 'handoff-plan', 'init'].includes(result.command)) throw new InputError('command');
   const flags = new Set<string>();
   for (let i = 1; i < argv.length; i++) {
     const key = argv[i]!;
@@ -136,6 +146,8 @@ export function parseArgs(argv: string[]): Args | null {
     else if (key === '--publish') result.publish = true;
     else if (key === '--release') result.release = true;
     else if (key === '--auto-continue') result.autoContinue = true;
+    else if (key === '--suggest') result.suggest = true;
+    else if (key === '--force') result.force = true;
     else if (VALUE_FLAGS.has(key)) {
       const value = argv[++i];
       // 拒絕缺值、雙破折號旗標、單獨 '-' 與 '-h' 誤當作檔案路徑或回覆內容。
@@ -144,6 +156,8 @@ export function parseArgs(argv: string[]): Args | null {
       if (key === '--repo') result.repo = repository(value);
       if (key === '--snapshot') result.snapshot = value;
       if (key === '--snapshots') result.snapshots = value;
+      if (key === '--workflows-dir') result.workflowsDir = value;
+      if (key === '--write') result.writePath = value;
       if (key === '--limit') {
         if (!/^[1-9]\d*$/.test(value)) throw new InputError('limit');
         const n = integer(Number(value), 'limit', 1);
@@ -179,8 +193,16 @@ export function parseArgs(argv: string[]): Args | null {
   if (result.reply !== undefined && result.bodyFile !== undefined) throw new InputError('reply');
   if (result.command !== 'threads' && hasThreadMutation) throw new InputError('threadsMutation');
   if (result.command !== 'review-post' && result.input !== undefined) throw new InputError('input');
-  if (result.command !== 'audit-history' && (result.snapshots !== undefined || result.limit !== undefined)) {
+  if (result.command !== 'audit-history' && result.command !== 'init' && (result.snapshots !== undefined || result.limit !== undefined)) {
     throw new InputError('auditHistoryMode');
+  }
+  const hasInitFlag =
+    result.suggest
+    || result.workflowsDir !== undefined
+    || result.writePath !== undefined
+    || result.force;
+  if (result.command !== 'init' && hasInitFlag) {
+    throw new InputError('initMode');
   }
   const hasHandoffPlanFlag =
     result.comments !== undefined
@@ -190,6 +212,29 @@ export function parseArgs(argv: string[]): Args | null {
     || result.autoContinue;
   if (result.command !== 'handoff-plan' && hasHandoffPlanFlag) {
     throw new InputError('handoffPlanMode');
+  }
+
+  if (result.command === 'init') {
+    if (
+      !result.suggest
+      || result.number
+      || result.config
+      || result.snapshot !== undefined
+      || result.input !== undefined
+      || hasThreadMutation
+      || hasHandoffPlanFlag
+      || result.execute
+      || result.publish
+      || result.release
+      || result.expectedHead !== undefined
+      || result.format !== undefined
+    ) {
+      throw new InputError('initMode');
+    }
+    if (result.repo && result.snapshots !== undefined) throw new InputError('initMode');
+    if (result.limit !== undefined && !result.repo) throw new InputError('initMode');
+    if (result.force && result.writePath === undefined) throw new InputError('initMode');
+    return result;
   }
 
   if (result.command === 'handoff-plan') {
@@ -268,12 +313,90 @@ export function parseArgs(argv: string[]): Args | null {
   return result;
 }
 
+function getErrnoCode(err: unknown): string | undefined {
+  if (typeof err === 'object' && err !== null && 'code' in err && typeof err.code === 'string') {
+    return err.code;
+  }
+  return undefined;
+}
+
 function readRegularFileBounded(path: string, maxBytes: number, field: string): string {
-  // 拒絕符號連結與非一般檔案，並先檢查位元組上限，防止 symlink 讀取任意檔或超大 payload 耗盡記憶體。
+  // 拒絕符號連結與非一般檔案，並以 O_NOFOLLOW 開啟後採位元組上限讀取迴圈，防止 lstat/read TOCTOU 或特殊檔大小歸零造成記憶體耗盡。
   let stat;
   try { stat = lstatSync(path); } catch { throw new InputError(field); }
   if (stat.isSymbolicLink() || !stat.isFile() || stat.size > maxBytes) throw new InputError(field);
-  try { return readFileSync(path, 'utf8'); } catch { throw new InputError(field); }
+  let fd: number | null = null;
+  try {
+    const nofollow = typeof constants.O_NOFOLLOW === 'number' ? constants.O_NOFOLLOW : 0;
+    fd = openSync(path, constants.O_RDONLY | nofollow);
+    const openedStat = fstatSync(fd);
+    if (!openedStat.isFile() || openedStat.size > maxBytes) throw new InputError(field);
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    const buf = Buffer.allocUnsafe(Math.min(65_536, maxBytes + 1));
+    while (true) {
+      const remaining = maxBytes + 1 - totalBytes;
+      const bytesRead = readSync(fd, buf, 0, Math.min(buf.length, remaining), null);
+      if (bytesRead === 0) break;
+      totalBytes += bytesRead;
+      if (totalBytes > maxBytes) throw new InputError(field);
+      chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
+    }
+    return Buffer.concat(chunks, totalBytes).toString('utf8');
+  } catch (err) {
+    if (err instanceof InputError) throw err;
+    throw new InputError(field);
+  } finally {
+    if (fd !== null) {
+      try { closeSync(fd); } catch { /* 關閉檔案描述符失敗不遮蓋主結果 */ }
+    }
+  }
+}
+
+function readWorkflowDirBounded(dir: string): {
+  workflows: Array<{ path: string; content: string }>;
+  warnings: string[];
+  requiresManualReview: boolean;
+} {
+  let dirStat;
+  try {
+    dirStat = lstatSync(dir);
+  } catch (err) {
+    if (getErrnoCode(err) === 'ENOENT') {
+      return {
+        workflows: [],
+        warnings: [`Workflow directory "${safeTerminal(dir)}" was not found; skipped local workflow scan.`],
+        requiresManualReview: true,
+      };
+    }
+    throw new InputError('workflowsDir');
+  }
+  // 拒絕 symlink workflowsDir，避免藉符號連結誘導讀取儲存庫外部 YAML 檔案。
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) throw new InputError('workflowsDir');
+  let entries: string[];
+  try {
+    entries = readdirSync(dir)
+      .filter((entry) => /\.ya?ml$/i.test(entry))
+      .sort();
+  } catch {
+    throw new InputError('workflowsDir');
+  }
+  const warnings: string[] = [];
+  let requiresManualReview = false;
+  if (entries.length > MAX_WORKFLOW_FILES) {
+    entries = entries.slice(0, MAX_WORKFLOW_FILES);
+    warnings.push(`Workflow directory exceeded ${MAX_WORKFLOW_FILES} files; only the first ${MAX_WORKFLOW_FILES} were inspected.`);
+    requiresManualReview = true;
+  }
+  const workflows: Array<{ path: string; content: string }> = [];
+  for (const entry of entries) {
+    const filePath = join(dir, entry);
+    workflows.push({
+      path: filePath,
+      content: readRegularFileBounded(filePath, MAX_WORKFLOW_FILE_BYTES, 'workflowsDir'),
+    });
+  }
+  return { workflows, warnings, requiresManualReview };
 }
 
 function jsonFile(path: string): unknown {
@@ -281,8 +404,14 @@ function jsonFile(path: string): unknown {
   return parseStrictJson(raw, 'JSON file');
 }
 
-function writeRegularFileSafe(path: string, content: string, field: string): void {
-  if (Buffer.byteLength(content, 'utf8') > MAX_BODY_FILE_BYTES) throw new InputError(field);
+function writeRegularFileSafe(
+  path: string,
+  content: string,
+  field: string,
+  options: { exclusive?: boolean; maxBytes?: number } = {},
+): void {
+  const maxBytes = options.maxBytes ?? MAX_BODY_FILE_BYTES;
+  if (Buffer.byteLength(content, 'utf8') > maxBytes) throw new InputError(field);
   // 允許 macOS /tmp 等合法目錄符號連結（以 statSync 解析父目錄），但對目標檔案本身以 lstat + O_NOFOLLOW 原子拒收符號連結。
   let dirStat;
   try { dirStat = statSync(dirname(path)); } catch { throw new InputError(field); }
@@ -291,20 +420,28 @@ function writeRegularFileSafe(path: string, content: string, field: string): voi
   try {
     existingStat = lstatSync(path);
   } catch (err) {
-    const code = (err as NodeJS.ErrnoException | undefined)?.code;
-    if (code !== 'ENOENT') throw new InputError(field);
+    if (getErrnoCode(err) !== 'ENOENT') throw new InputError(field);
   }
   if (existingStat && (existingStat.isSymbolicLink() || !existingStat.isFile())) {
     throw new InputError(field);
   }
+  if (options.exclusive && existingStat) {
+    throw new InputError('initWriteExists');
+  }
   let fd: number | null = null;
   try {
     const nofollow = typeof constants.O_NOFOLLOW === 'number' ? constants.O_NOFOLLOW : 0;
-    fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | nofollow, 0o600);
+    // 覆寫模式不在 openSync 帶 O_TRUNC，必須先以 fstatSync 確認為一般檔案後才 truncate，避免破壞非一般檔。
+    const modeFlags = options.exclusive
+      ? constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | nofollow
+      : constants.O_WRONLY | constants.O_CREAT | nofollow;
+    fd = openSync(path, modeFlags, 0o600);
     if (!fstatSync(fd).isFile()) throw new InputError(field);
+    if (!options.exclusive) ftruncateSync(fd, 0);
     writeFileSync(fd, content, 'utf8');
   } catch (err) {
     if (err instanceof InputError) throw err;
+    if (options.exclusive && getErrnoCode(err) === 'EEXIST') throw new InputError('initWriteExists');
     throw new InputError(field);
   } finally {
     if (fd !== null) {
@@ -321,16 +458,76 @@ function safeTerminal(value: string): string {
 export function main(argv: string[], run: Runner = runGh, write: (line: string) => void = console.log): number {
   const prefs = scanOutputPrefs(argv);
   let locale = prefs.locale;
+  // 標記目前是否已進入非冪等或遠端寫入階段；一旦進入，任何 github 錯誤皆不得建議自動重試。
+  let mutatingCommand = false;
   try {
     const args = parseArgs(argv);
     if (!args) { write(text('help', locale)); return 0; }
     locale = args.locale;
 
+    if (args.command === 'init') {
+      const workflowsDir = args.workflowsDir ?? DEFAULT_WORKFLOWS_DIR;
+      const scanned = readWorkflowDirBounded(workflowsDir);
+      let snapshots: Snapshot[] = [];
+      if (args.snapshots !== undefined) {
+        snapshots = parseHistoryBundle(jsonFile(args.snapshots));
+      } else if (args.repo) {
+        snapshots = collectMergedHistory(run, args.repo, { limit: args.limit });
+      }
+      const suggestion = suggestPolicy({ workflows: scanned.workflows, snapshots });
+      if (scanned.warnings.length > 0) {
+        suggestion.warnings.unshift(...scanned.warnings);
+      }
+      if (scanned.requiresManualReview) {
+        suggestion.requiresManualReview = true;
+      }
+      const serialized = `${JSON.stringify(suggestion.policy, null, 2)}\n`;
+      const written = args.writePath !== undefined;
+      if (written) {
+        writeRegularFileSafe(args.writePath!, serialized, 'write', {
+          exclusive: !args.force,
+          maxBytes: MAX_JSON_FILE_BYTES,
+        });
+      }
+      const remediation: RemediationEnvelope = suggestion.requiresManualReview
+        ? { code: 'manual_review_required', retryable: false, evidenceStatus: 'incomplete', safeNextAction: 'fix_input_or_policy' }
+        : { code: 'ready', retryable: false, evidenceStatus: 'complete', safeNextAction: 'proceed' };
+      if (args.json) {
+        write(JSON.stringify({
+          schemaVersion: 1,
+          ...suggestion,
+          written,
+          ...(args.writePath !== undefined ? { path: args.writePath } : {}),
+          remediation,
+        }));
+      } else {
+        write(text('initSuggestHeader', locale));
+        if (written) write(`${text('initWritten', locale)}: ${safeTerminal(args.writePath!)}`);
+        if (suggestion.requiresManualReview) write(text('initManualReview', locale));
+        if (suggestion.excludedChecks.length > 0) {
+          const excludedSummary = suggestion.excludedChecks
+            .map((entry) => `${safeTerminal(entry.name)} (${entry.category})`)
+            .join(', ');
+          write(`${text('initExcluded', locale)}: ${excludedSummary}`);
+        }
+        if (suggestion.warnings.length > 0) {
+          write(`${text('initWarnings', locale)}:`);
+          for (const warning of suggestion.warnings) write(`- ${safeTerminal(warning)}`);
+        }
+        if (!written) write(JSON.stringify(suggestion.policy, null, 2));
+      }
+      return 0;
+    }
+
     if (args.command === 'review-post') {
       const payload = validateReviewPayload(jsonFile(args.input!));
+      if (args.execute) mutatingCommand = true;
       const result = postReviewRound(run, args.repo, payload, { execute: args.execute });
       if (args.json) {
-        write(JSON.stringify({ schemaVersion: 1, ...result }));
+        const remediation: RemediationEnvelope = result.failedThreads.length > 0
+          ? { code: 'review_post_partial_failure', retryable: false, evidenceStatus: 'unknown', safeNextAction: 'inspect_remote_before_retry' }
+          : { code: result.dryRun ? 'dry_run' : 'posted', retryable: false, evidenceStatus: 'complete', safeNextAction: 'proceed' };
+        write(JSON.stringify({ schemaVersion: 1, ...result, remediation }));
       } else {
         write(text(result.dryRun ? 'reviewDryRun' : result.failedThreads.length ? 'reviewPostFailed' : 'reviewPosted', locale));
         write(`${safeTerminal(result.repository)} #${result.prNumber} ${text('roundLabel', locale)}=${result.round} ${text('decisionLabel', locale)}=${result.decision.action}`);
@@ -345,7 +542,10 @@ export function main(argv: string[], run: Runner = runGh, write: (line: string) 
         : collectMergedHistory(run, args.repo, { limit: args.limit, policy });
       const report = auditHistory(snapshots, policy);
       if (args.json) {
-        write(JSON.stringify({ schemaVersion: 1, ...report }));
+        const remediation: RemediationEnvelope = report.summary.riskyMerged === 0
+          ? { code: 'ready', retryable: false, evidenceStatus: 'complete', safeNextAction: 'proceed' }
+          : { code: 'history_gaps_found', retryable: false, evidenceStatus: 'complete', safeNextAction: 'fix_pr_or_checks' };
+        write(JSON.stringify({ schemaVersion: 1, ...report, remediation }));
       } else if (args.format === 'sarif') {
         write(JSON.stringify(auditHistoryToSarif(report)));
       } else {
@@ -399,11 +599,15 @@ export function main(argv: string[], run: Runner = runGh, write: (line: string) 
         writeRegularFileSafe(args.promptOut!, `${plan.continuePrompt}\n`, 'promptOut');
       }
       if (args.json) {
+        const remediation: RemediationEnvelope = plan.relayMode === 'continue'
+          ? { code: 'handoff_continue', retryable: false, evidenceStatus: 'complete', safeNextAction: 'proceed' }
+          : { code: 'handoff_idle', retryable: false, evidenceStatus: 'complete', safeNextAction: 'escalate_to_human' };
         write(JSON.stringify({
           schemaVersion: 1,
           ...plan,
           anchorWritten: args.anchorOut !== undefined,
           promptWritten,
+          remediation,
         }));
       } else {
         write(text(plan.relayMode === 'continue' ? 'handoffContinue' : 'handoffIdle', locale));
@@ -420,6 +624,7 @@ export function main(argv: string[], run: Runner = runGh, write: (line: string) 
         replyBody = readRegularFileBounded(args.bodyFile, MAX_BODY_FILE_BYTES, 'bodyFile');
       }
       const effectiveReplyIds = args.replyIds.length ? args.replyIds : (replyBody !== undefined ? args.resolveIds : []);
+      if (args.execute) mutatingCommand = true;
       const result = mutateReviewThreads(run, args.repo, args.number, {
         resolveIds: args.resolveIds,
         replyIds: effectiveReplyIds,
@@ -427,7 +632,13 @@ export function main(argv: string[], run: Runner = runGh, write: (line: string) 
         execute: args.execute,
       });
       if (args.json) {
-        write(JSON.stringify({ schemaVersion: 1, ...result }));
+        const remediation: RemediationEnvelope = {
+          code: result.dryRun ? 'dry_run' : 'updated',
+          retryable: false,
+          evidenceStatus: 'complete',
+          safeNextAction: 'proceed',
+        };
+        write(JSON.stringify({ schemaVersion: 1, ...result, remediation }));
       } else {
         write(text(result.dryRun ? 'threadsDryRun' : 'threadsUpdated', locale));
         write(`${safeTerminal(result.repository)} #${result.prNumber} resolved=${result.resolved.length} replied=${result.replied.length}`);
@@ -440,8 +651,14 @@ export function main(argv: string[], run: Runner = runGh, write: (line: string) 
       const result = mergePullRequest(run, args.repo, args.number, policy, {
         execute: args.execute, expectedHead: args.expectedHead, releaseAuthorized: args.release,
       });
-      if (args.json) write(JSON.stringify({ schemaVersion: 1, ...result }));
-      else {
+      if (args.json) {
+        const remediation = buildGateRemediation(result.decision, {
+          purpose: 'merge',
+          mergeable: result.snapshot.mergeable,
+          mergeState: result.snapshot.mergeState,
+        });
+        write(JSON.stringify({ schemaVersion: 1, ...result, ...remediation, remediation }));
+      } else {
         write(text(result.merged ? 'merged' : result.decision.ready ? 'ready' : 'blocked', locale));
         for (const reason of result.decision.reasons) write(`${text(reason.code, locale)} ${safeTerminal(reason.detail ?? '')}`.trim());
         if (!args.execute) write(text('dryRun', locale));
@@ -460,11 +677,13 @@ export function main(argv: string[], run: Runner = runGh, write: (line: string) 
         state: revision.state,
         draft: revision.isDraft,
       };
+      mutatingCommand = true;
       // 先清掉舊綠燈，再讀完整資料；中途 API 出錯時保留 pending，不能沿用過期 success。
       publishStatus(run, publishing, 'pending', text('blocked', locale));
     }
+    const purpose = args.command === 'gate' ? 'review' : 'merge';
     const snapshot = args.command === 'check' ? parseSnapshot(jsonFile(args.snapshot!)) : collectSnapshot(run, args.repo, args.number, policy);
-    const decision = evaluate(snapshot, policy, { releaseAuthorized: args.release, purpose: args.command === 'gate' ? 'review' : 'merge' });
+    const decision = evaluate(snapshot, policy, { releaseAuthorized: args.release, purpose });
     if (publishing) {
       // 必須同時確認 head、base、baseBranch、state 與 draft 未在讀取期間漂移，避免發佈過期綠燈。
       if (
@@ -478,11 +697,24 @@ export function main(argv: string[], run: Runner = runGh, write: (line: string) 
     }
     if (args.command === 'threads') {
       const unresolved = snapshot.threads.filter((t) => !t.resolved);
-      write(args.json ? JSON.stringify({ schemaVersion: 1, threads: unresolved }) : unresolved.map((t) => `${safeTerminal(t.id)} ${safeTerminal(t.path)}`).join('\n'));
+      if (args.json) {
+        const remediation: RemediationEnvelope = unresolved.length
+          ? { code: 'threads', retryable: false, evidenceStatus: 'complete', safeNextAction: 'resolve_threads' }
+          : { code: 'ready', retryable: false, evidenceStatus: 'complete', safeNextAction: 'proceed' };
+        write(JSON.stringify({ schemaVersion: 1, threads: unresolved, remediation }));
+      } else {
+        write(unresolved.map((t) => `${safeTerminal(t.id)} ${safeTerminal(t.path)}`).join('\n'));
+      }
       return unresolved.length ? 1 : 0;
     }
-    if (args.json) write(JSON.stringify({ schemaVersion: 1, purpose: args.command === 'gate' ? 'review' : 'merge', snapshot, decision }));
-    else {
+    if (args.json) {
+      const remediation = buildGateRemediation(decision, {
+        purpose,
+        mergeable: snapshot.mergeable,
+        mergeState: snapshot.mergeState,
+      });
+      write(JSON.stringify({ schemaVersion: 1, purpose, snapshot, decision, ...remediation, remediation }));
+    } else {
       write(`${safeTerminal(snapshot.repository)} #${snapshot.number} ${snapshot.head.slice(0, 10)}`);
       write(text(decision.ready ? 'ready' : 'blocked', locale));
       for (const reason of decision.reasons) write(`${text(reason.code, locale)} ${safeTerminal(reason.detail ?? '')}`.trim());
@@ -491,9 +723,20 @@ export function main(argv: string[], run: Runner = runGh, write: (line: string) 
   } catch (error) {
     const code = error instanceof OperationError ? error.code : error instanceof InputError ? 'invalid' : 'error';
     const rawDetail = error instanceof InputError ? safeTerminal(error.field) : undefined;
-    // 僅轉譯專屬參數錯誤鍵 duplicateFlag，避免將 draft/base 等 schema 欄位名稱誤映射成 PR 狀態文案。
-    const detail = rawDetail ? (rawDetail === 'duplicateFlag' && !prefs.json && hasMessageKey(rawDetail) ? text(rawDetail, locale) : rawDetail) : undefined;
-    write(prefs.json ? JSON.stringify({ schemaVersion: 1, error: code, ...(detail ? { field: detail } : {}) }) : `${text(code, locale)}${detail ? `: ${detail}` : ''}`);
+    // 僅轉譯專屬 CLI 錯誤鍵（duplicateFlag、initWriteExists），避免將 draft/base 等 schema 欄位名稱誤映射成 PR 狀態文案。
+    const translateDetail = (rawDetail === 'duplicateFlag' || rawDetail === 'initWriteExists') && !prefs.json && hasMessageKey(rawDetail);
+    const detail = rawDetail ? (translateDetail ? text(rawDetail, locale) : rawDetail) : undefined;
+    const remediation = buildErrorRemediation({
+      errorCode: code,
+      detail: error instanceof OperationError ? error.detail : undefined,
+      field: rawDetail,
+      mutating: mutatingCommand,
+    });
+    write(
+      prefs.json
+        ? JSON.stringify({ schemaVersion: 1, error: code, ...(detail ? { field: detail } : {}), ...remediation, remediation })
+        : `${text(code, locale)}${detail ? `: ${detail}` : ''}`,
+    );
     return 2;
   }
 }

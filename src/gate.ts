@@ -1302,3 +1302,139 @@ export function sameRevision(a: Snapshot, b: Snapshot): boolean {
     a.head === b.head && a.base === b.base && a.baseBranch === b.baseBranch &&
     a.headBranch === b.headBranch && a.lastBaseChange === b.lastBaseChange;
 }
+
+export type EvidenceStatus = 'complete' | 'incomplete' | 'stale' | 'unknown' | 'invalid_input';
+export type SafeNextAction =
+  | 'proceed'
+  | 'retry_with_backoff'
+  | 'refresh_and_recheck'
+  | 'inspect_remote_before_retry'
+  | 'fix_input_or_policy'
+  | 'fix_pr_or_checks'
+  | 'obtain_review'
+  | 'resolve_threads'
+  | 'request_release_authorization'
+  | 'handle_dependents'
+  | 'escalate_to_human';
+export type RemediationEnvelope = {
+  code: string;
+  retryable: boolean;
+  evidenceStatus: EvidenceStatus;
+  safeNextAction: SafeNextAction;
+};
+
+type ClassifiedReason = {
+  code: string;
+  retryable: boolean;
+  evidenceStatus: EvidenceStatus;
+  safeNextAction: SafeNextAction;
+};
+
+function classifyGateReason(
+  reason: Reason,
+  options?: { purpose?: 'merge' | 'review'; mergeable?: string; mergeState?: string },
+): ClassifiedReason {
+  switch (reason.code) {
+    case 'threadsIncomplete':
+      return { code: 'threadsIncomplete', retryable: true, evidenceStatus: 'incomplete', safeNextAction: 'retry_with_backoff' };
+    case 'mergeable':
+      if ((reason.detail ?? options?.mergeable) === 'UNKNOWN') {
+        return { code: 'mergeable', retryable: true, evidenceStatus: 'incomplete', safeNextAction: 'retry_with_backoff' };
+      }
+      return { code: 'mergeable', retryable: false, evidenceStatus: 'complete', safeNextAction: 'fix_pr_or_checks' };
+    case 'mergeState':
+      if ((reason.detail ?? options?.mergeState) === 'UNKNOWN') {
+        return { code: 'mergeState', retryable: true, evidenceStatus: 'incomplete', safeNextAction: 'retry_with_backoff' };
+      }
+      return { code: 'mergeState', retryable: false, evidenceStatus: 'complete', safeNextAction: 'fix_pr_or_checks' };
+    case 'release':
+      return { code: 'release', retryable: false, evidenceStatus: 'complete', safeNextAction: 'request_release_authorization' };
+    case 'reviewMissing':
+      return { code: 'reviewMissing', retryable: false, evidenceStatus: 'complete', safeNextAction: 'obtain_review' };
+    case 'changesRequested':
+      return { code: 'changesRequested', retryable: false, evidenceStatus: 'complete', safeNextAction: 'escalate_to_human' };
+    case 'threads':
+      return { code: 'threads', retryable: false, evidenceStatus: 'complete', safeNextAction: 'resolve_threads' };
+    case 'dependents':
+      return { code: 'dependents', retryable: false, evidenceStatus: 'complete', safeNextAction: 'handle_dependents' };
+    case 'checkMissing':
+    case 'checkFailed':
+    case 'closed':
+    case 'draft':
+    case 'base':
+      return { code: reason.code, retryable: false, evidenceStatus: 'complete', safeNextAction: 'fix_pr_or_checks' };
+    default:
+      return { code: 'unknown_blocked', retryable: false, evidenceStatus: 'unknown', safeNextAction: 'escalate_to_human' };
+  }
+}
+
+// 僅在所有阻擋原因皆屬暫時性計算中或不完整證據時才標記 retryable: true；只要含任一不可自動重試的阻擋因素即 fail-closed。
+export function buildGateRemediation(
+  decision: Decision,
+  options?: { purpose?: 'merge' | 'review'; mergeable?: string; mergeState?: string },
+): RemediationEnvelope {
+  if (decision.ready && decision.reasons.length === 0) {
+    return { code: 'ready', retryable: false, evidenceStatus: 'complete', safeNextAction: 'proceed' };
+  }
+  if (!decision.reasons.length) {
+    return { code: 'unknown_blocked', retryable: false, evidenceStatus: 'unknown', safeNextAction: 'escalate_to_human' };
+  }
+  const classified = decision.reasons.map((reason) => classifyGateReason(reason, options));
+  const retryable = classified.every((item) => item.retryable);
+  const evidenceStatus: EvidenceStatus = classified.some((item) => item.evidenceStatus === 'unknown')
+    ? 'unknown'
+    : classified.some((item) => item.evidenceStatus === 'incomplete')
+      ? 'incomplete'
+      : 'complete';
+  // 混合可重試與不可重試原因時，優先回報第一個不可重試原因，避免代理端誤以為僅靠退避重試即可通過。
+  const primary = classified.find((item) => !item.retryable) ?? classified[0]!;
+  return {
+    code: primary.code,
+    retryable,
+    evidenceStatus,
+    safeNextAction: primary.safeNextAction,
+  };
+}
+
+// 對未知錯誤或不明寫入結果一律 fail-closed，特別禁止對 publicationUnknown 或已送出寫入指令的 github 錯誤自動重試。
+export function buildErrorRemediation(input: {
+  errorCode: string;
+  detail?: string;
+  field?: string;
+  mutating?: boolean;
+}): RemediationEnvelope {
+  if (input.mutating === true && input.errorCode === 'github') {
+    return { code: 'write_outcome_unknown', retryable: false, evidenceStatus: 'unknown', safeNextAction: 'inspect_remote_before_retry' };
+  }
+  switch (input.errorCode) {
+    case 'publicationUnknown':
+      return { code: 'publication_unknown', retryable: false, evidenceStatus: 'unknown', safeNextAction: 'inspect_remote_before_retry' };
+    case 'changed':
+      return { code: 'head_changed', retryable: true, evidenceStatus: 'stale', safeNextAction: 'refresh_and_recheck' };
+    case 'expectedHead':
+      return { code: 'missing_expected_head', retryable: false, evidenceStatus: 'invalid_input', safeNextAction: 'fix_input_or_policy' };
+    case 'invalid':
+      return { code: 'invalid_input', retryable: false, evidenceStatus: 'invalid_input', safeNextAction: 'fix_input_or_policy' };
+    case 'blocked':
+      return { code: 'policy_blocked', retryable: false, evidenceStatus: 'complete', safeNextAction: 'fix_pr_or_checks' };
+    case 'github':
+      switch (input.detail) {
+        case 'rate_limit':
+          return { code: 'github_rate_limit', retryable: true, evidenceStatus: 'incomplete', safeNextAction: 'retry_with_backoff' };
+        case 'transient_network':
+          return { code: 'github_transient_error', retryable: true, evidenceStatus: 'incomplete', safeNextAction: 'retry_with_backoff' };
+        case 'incomplete_evidence':
+          return { code: 'github_incomplete_evidence', retryable: true, evidenceStatus: 'incomplete', safeNextAction: 'retry_with_backoff' };
+        case 'auth_or_permission':
+          return { code: 'github_auth_error', retryable: false, evidenceStatus: 'unknown', safeNextAction: 'escalate_to_human' };
+        case 'not_found':
+          return { code: 'github_not_found', retryable: false, evidenceStatus: 'unknown', safeNextAction: 'fix_input_or_policy' };
+        case 'malformed_response':
+          return { code: 'github_malformed_response', retryable: false, evidenceStatus: 'unknown', safeNextAction: 'escalate_to_human' };
+        default:
+          return { code: 'github_error', retryable: false, evidenceStatus: 'unknown', safeNextAction: 'escalate_to_human' };
+      }
+    default:
+      return { code: 'internal_error', retryable: false, evidenceStatus: 'unknown', safeNextAction: 'escalate_to_human' };
+  }
+}

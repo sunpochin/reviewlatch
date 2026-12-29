@@ -1,13 +1,29 @@
 /* 檔案用途：公開純函式 API；所在層：套件入口；主要關聯：model、policy、gate、review-loop、history。 */
 export { parseSnapshot, InputError } from './model.ts';
 export type { Snapshot, Review, Check, Thread } from './model.ts';
-export { parsePolicy } from './policy.ts';
-export type { Policy, ReviewKind } from './policy.ts';
+export {
+  parsePolicy,
+  GITHUB_ACTIONS_APP_ID,
+  extractWorkflowChecks,
+  classifyCheckNoise,
+  suggestPolicy,
+} from './policy.ts';
+export type {
+  Policy,
+  ReviewKind,
+  CheckNoiseCategory,
+  WorkflowCheckCandidate,
+  SuggestedExclusion,
+  PolicySuggestionInput,
+  PolicySuggestion,
+} from './policy.ts';
 export {
   evaluate,
   currentReviewers,
   reviewedCommit,
   sameRevision,
+  buildGateRemediation,
+  buildErrorRemediation,
   isGeminiReview,
   isGeminiFailure,
   parseGeminiReview,
@@ -32,6 +48,9 @@ export type {
   Decision,
   Reason,
   ReasonCode,
+  EvidenceStatus,
+  SafeNextAction,
+  RemediationEnvelope,
   GeminiReviewSummary,
   CodeRabbitReviewSummary,
   ClaudeReviewSummary,

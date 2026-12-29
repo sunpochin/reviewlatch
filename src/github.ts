@@ -10,27 +10,135 @@ import { parsePolicy, type Policy } from './policy.ts';
 import { parseReviewIssueComments, type ReviewIssueComment } from './review-loop.ts';
 
 export type Runner = (args: string[]) => unknown;
+export type OperationFailureDetail =
+  | 'rate_limit'
+  | 'transient_network'
+  | 'auth_or_permission'
+  | 'not_found'
+  | 'incomplete_evidence'
+  | 'malformed_response'
+  | 'head_changed'
+  | 'missing_expected_head'
+  | 'write_outcome_unknown'
+  | 'policy_blocked'
+  | 'unknown';
+
+export type OperationErrorCode = 'github' | 'changed' | 'publicationUnknown' | 'blocked' | 'expectedHead';
+
+function defaultOperationDetail(code: OperationErrorCode): OperationFailureDetail {
+  switch (code) {
+    case 'changed':
+      return 'head_changed';
+    case 'expectedHead':
+      return 'missing_expected_head';
+    case 'publicationUnknown':
+      return 'write_outcome_unknown';
+    case 'blocked':
+      return 'policy_blocked';
+    case 'github':
+      return 'unknown';
+  }
+}
+
 export class OperationError extends Error {
   // 改用顯式欄位宣告而非 parameter property，確保 Node.js >= 22.6 strip-types 模式不需額外轉譯即可載入。
-  public code: 'github' | 'changed' | 'publicationUnknown' | 'blocked' | 'expectedHead';
+  public code: OperationErrorCode;
   public readonly invalidLine: boolean;
+  public readonly detail: OperationFailureDetail;
   constructor(
-    code: 'github' | 'changed' | 'publicationUnknown' | 'blocked' | 'expectedHead',
-    options: { invalidLine?: boolean } = {},
+    code: OperationErrorCode,
+    options: { invalidLine?: boolean; detail?: OperationFailureDetail } = {},
   ) {
     super(code);
     this.name = 'OperationError';
     this.code = code;
     this.invalidLine = options.invalidLine === true;
+    this.detail = options.detail ?? defaultOperationDetail(code);
   }
 }
 
 const INVALID_LINE_FIELDS = new Set(['line', 'side', 'start_line', 'start_side', 'position']);
 const REST_CHECK_PENDING_STATUSES = new Set(['QUEUED', 'IN_PROGRESS', 'WAITING', 'REQUESTED', 'PENDING']);
+const TRANSIENT_SPAWN_CODES = new Set([
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'EAI_AGAIN',
+  'EPIPE',
+  'ECONNABORTED',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_SOCKET',
+]);
+const RATE_LIMIT_TEXT_RE = /secondary rate limit|rate limit exceeded|api rate limit|abuse detection|"type"\s*:\s*"RATE_LIMITED"/i;
+const TRANSIENT_NETWORK_TEXT_RE = /\b(?:bad gateway|service unavailable|gateway timeout|econnreset|etimedout|eai_again|epipe|econnaborted|socket hang up|tls handshake|stream timeout)\b/i;
+const AUTH_PERMISSION_TEXT_RE = /\b(?:bad credentials|not logged into|resource not accessible|insufficient permissions?|requires authentication|must have push access|saml enforcement|forbidden)\b/i;
+const NOT_FOUND_TEXT_RE = /\bcould not resolve to a (?:repository|pull\s*request)\b|\bnot found\b/i;
+
+function extractSpawnErrorCode(error: Error): string | undefined {
+  if ('code' in error && typeof error.code === 'string') return error.code;
+  return undefined;
+}
+
+const EXPLICIT_HTTP_HEADER_RE = /(?:^|\n)\s*(?:gh:\s*.*?\(HTTP (\d{3})\)|gh:\s*HTTP (\d{3})\b|HTTP\/[0-9.]+\s+(\d{3})\b)/gm;
+const JSON_STATUS_FIELD_RE = /"status"\s*:\s*"?(\d{3})"?(?=[,}\s]|$)/g;
+
+function extractStructuredErrorText(stdout: string): string {
+  const trimmed = stdout.trim();
+  if (!trimmed.startsWith('{')) return '';
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (!isPlainObject(parsed)) return '';
+    const parts: string[] = [];
+    if (typeof parsed.message === 'string') parts.push(parsed.message);
+    if (Array.isArray(parsed.errors)) {
+      for (const entry of parsed.errors) {
+        if (!isPlainObject(entry)) continue;
+        if (typeof entry.type === 'string') parts.push(`"type":"${entry.type}"`);
+        if (typeof entry.message === 'string') parts.push(entry.message);
+      }
+    }
+    return parts.join('\n');
+  } catch {
+    return '';
+  }
+}
+
+// 僅依 stderr HTTP 狀態碼、spawn 錯誤碼與固定錯誤模式分類，絕不回傳原始 stderr/stdout 以防洩漏憑證或私有中繼資料。
+export function classifyGhFailureDetail(
+  stderr: string,
+  stdout = '',
+  spawnErrorCode?: string,
+): OperationFailureDetail {
+  if (spawnErrorCode && TRANSIENT_SPAWN_CODES.has(spawnErrorCode)) return 'transient_network';
+  const errText = typeof stderr === 'string' ? stderr : '';
+  const outText = typeof stdout === 'string' ? stdout : '';
+  // 先獨立解析明確的 stderr HTTP 標頭行；僅在無標頭行時才退回 stderr 的 JSON "status" 欄位，防止 body 覆蓋標頭狀態碼。
+  const headerStatuses = [...errText.matchAll(EXPLICIT_HTTP_HEADER_RE)].map((m) => m[1] ?? m[2] ?? m[3]);
+  const effectiveStatuses = headerStatuses.length > 0
+    ? headerStatuses
+    : [...errText.matchAll(JSON_STATUS_FIELD_RE)].map((m) => m[1]);
+  if (effectiveStatuses.includes('429')) return 'rate_limit';
+  if (effectiveStatuses.some((status) => status === '502' || status === '503' || status === '504')) return 'transient_network';
+  if (effectiveStatuses.includes('401')) return 'auth_or_permission';
+  if (effectiveStatuses.includes('403')) {
+    // 速率限制必須優先於 403 權限判定；stdout 僅解析結構化錯誤 JSON 欄位，避免任意本文偽造 retryable: true。
+    const structuredOut = extractStructuredErrorText(outText);
+    const rateCheckText = structuredOut.length ? `${errText}\n${structuredOut}` : errText;
+    return RATE_LIMIT_TEXT_RE.test(rateCheckText) ? 'rate_limit' : 'auth_or_permission';
+  }
+  if (effectiveStatuses.includes('404')) return 'not_found';
+  // 若 stderr 已明確給出其他 HTTP 狀態（如 422/400/500），不再退回關鍵字猜測，維持 fail-closed。
+  if (effectiveStatuses.length > 0) return 'unknown';
+  // 無 HTTP 狀態碼時僅掃描 stderr，防止 stdout 夾帶的 PR/留言文字翻轉成 retryable: true。
+  if (RATE_LIMIT_TEXT_RE.test(errText)) return 'rate_limit';
+  if (TRANSIENT_NETWORK_TEXT_RE.test(errText)) return 'transient_network';
+  if (AUTH_PERMISSION_TEXT_RE.test(errText)) return 'auth_or_permission';
+  if (NOT_FOUND_TEXT_RE.test(errText)) return 'not_found';
+  return 'unknown';
+}
 
 function asciiStateUpper(value: unknown): string {
   // 先驗證純 ASCII 再轉大寫，防止 U+017F (長 s) 經 toUpperCase() 折疊成 ASCII 'SUCCESS'。
-  if (typeof value !== 'string' || !/^[A-Za-z_]+$/.test(value)) throw new OperationError('github');
+  if (typeof value !== 'string' || !/^[A-Za-z_]+$/.test(value)) throw new OperationError('github', { detail: 'malformed_response' });
   return value.toUpperCase();
 }
 
@@ -78,11 +186,24 @@ export function runGh(args: string[]): unknown {
     env: { ...process.env, GH_PROMPT_DISABLED: '1', GH_PAGER: 'cat' },
   });
   // HTTP 422 狀態僅信賴 stderr，避免非 422 錯誤的 stdout 偽造狀態碼；確認為 422 後一併解析 gh api 印在 stdout 的結構化欄位 JSON。
-  if (result.error) throw new OperationError('github');
-  if (result.status !== 0) {
-    throw new OperationError('github', { invalidLine: isInvalidLineRejection(result.stderr ?? '', result.stdout ?? '') });
+  if (result.error) {
+    throw new OperationError('github', {
+      detail: classifyGhFailureDetail(result.stderr ?? '', result.stdout ?? '', extractSpawnErrorCode(result.error)),
+    });
   }
-  try { return JSON.parse(result.stdout); } catch { throw new OperationError('github'); }
+  if (result.status !== 0) {
+    const stderr = result.stderr ?? '';
+    const stdout = result.stdout ?? '';
+    throw new OperationError('github', {
+      invalidLine: isInvalidLineRejection(stderr, stdout),
+      detail: classifyGhFailureDetail(stderr, stdout),
+    });
+  }
+  try {
+    return JSON.parse(result.stdout);
+  } catch {
+    throw new OperationError('github', { detail: 'malformed_response' });
+  }
 }
 const PR_FIELDS = 'number author { login } state isDraft isCrossRepository headRefOid headRefName baseRefOid baseRefName mergeable mergeStateStatus mergeCommit { oid }';
 const PR_QUERY = `query($owner:String!,$name:String!,$number:Int!){ repository(owner:$owner,name:$name){ nameWithOwner pullRequest(number:$number){ ${PR_FIELDS} } } }`;
@@ -97,7 +218,13 @@ function gql(run: Runner, query: string, variables: Record<string, string | numb
   for (const [key, value] of Object.entries(variables)) args.push(typeof value === 'number' ? '-F' : '-f', `${key}=${value}`);
   const response = object(run(args), 'graphql');
   // GraphQL 規範無錯誤時省略 errors 欄位；即使值為 null/false/0/"" 也代表回應異常。
-  if (Object.hasOwn(response, 'errors') && response.errors !== undefined) throw new OperationError('github');
+  if (Object.hasOwn(response, 'errors') && response.errors !== undefined) {
+    // 混合 RATE_LIMITED 與權限／架構錯誤時必須 fail-closed，僅所有錯誤皆為 RATE_LIMITED 才標記可重試。
+    const isRateLimited = Array.isArray(response.errors)
+      && response.errors.length > 0
+      && response.errors.every((entry) => isPlainObject(entry) && entry.type === 'RATE_LIMITED');
+    throw new OperationError('github', { detail: isRateLimited ? 'rate_limit' : 'unknown' });
+  }
   return object(response.data, 'graphql.data');
 }
 function variables(repo: string, number: number): { owner: string; name: string; number: number } {
@@ -108,16 +235,16 @@ function variables(repo: string, number: number): { owner: string; name: string;
 export function readRevision(run: Runner, repo: string, number: number): Record<string, unknown> {
   const data = gql(run, PR_QUERY, variables(repo, number));
   const result = object(data.repository, 'repository');
-  if (!matchesRepoAscii(result.nameWithOwner, repo)) throw new OperationError('github');
+  if (!matchesRepoAscii(result.nameWithOwner, repo)) throw new OperationError('github', { detail: 'malformed_response' });
   const pr = object(result.pullRequest, 'pullRequest');
   sha(pr.headRefOid, 'headRefOid'); sha(pr.baseRefOid, 'baseRefOid');
-  if (pr.number !== number) throw new OperationError('github');
+  if (pr.number !== number) throw new OperationError('github', { detail: 'malformed_response' });
   return pr;
 }
 function restPages(run: Runner, endpoint: string, key?: string): Record<string, unknown>[] {
   const pages = array(run([endpoint, '--paginate', '--slurp']), 'pages');
   // --paginate --slurp 至少應回傳一頁（如 [[]]）；空陣列代表回應缺失。
-  if (!pages.length) throw new OperationError('github');
+  if (!pages.length) throw new OperationError('github', { detail: 'incomplete_evidence' });
   const items: Record<string, unknown>[] = [];
   let expectedTotal: number | null = null;
   for (const page of pages) {
@@ -125,7 +252,7 @@ function restPages(run: Runner, endpoint: string, key?: string): Record<string, 
       const pageObj = object(page, 'page');
       if (Object.hasOwn(pageObj, 'total_count') && pageObj.total_count !== undefined) {
         if (typeof pageObj.total_count !== 'number' || !Number.isSafeInteger(pageObj.total_count) || pageObj.total_count < 0) {
-          throw new OperationError('github');
+          throw new OperationError('github', { detail: 'malformed_response' });
         }
         expectedTotal = expectedTotal === null ? pageObj.total_count : Math.max(expectedTotal, pageObj.total_count);
       }
@@ -134,7 +261,7 @@ function restPages(run: Runner, endpoint: string, key?: string): Record<string, 
       items.push(...array(page, 'page').map((item) => object(item, 'item')));
     }
   }
-  if (expectedTotal !== null && items.length < expectedTotal) throw new OperationError('github');
+  if (expectedTotal !== null && items.length < expectedTotal) throw new OperationError('github', { detail: 'incomplete_evidence' });
   return items;
 }
 // 每次只查一條 connection，完整分頁；缺游標、空白游標、重複游標、跨 repo/PR 或重複節點 ID 都停止。
@@ -149,14 +276,14 @@ function connection(run: Runner, repo: string, number: number, name: string, sel
     if (cursor) vars.cursor = cursor;
     const data = gql(run, query, vars);
     const repoObj = object(data.repository, 'repository');
-    if (repoObj.nameWithOwner !== undefined && !matchesRepoAscii(repoObj.nameWithOwner, repo)) throw new OperationError('github');
+    if (repoObj.nameWithOwner !== undefined && !matchesRepoAscii(repoObj.nameWithOwner, repo)) throw new OperationError('github', { detail: 'malformed_response' });
     const pr = object(repoObj.pullRequest, 'pullRequest');
-    if (pr.number !== undefined && pr.number !== number) throw new OperationError('github');
+    if (pr.number !== undefined && pr.number !== number) throw new OperationError('github', { detail: 'malformed_response' });
     const result = object(pr[name], name);
     for (const rawNode of array(result.nodes, 'nodes')) {
       const node = object(rawNode, 'node');
       if (typeof node.id === 'string') {
-        if (seenIds.has(node.id)) throw new OperationError('github');
+        if (seenIds.has(node.id)) throw new OperationError('github', { detail: 'malformed_response' });
         seenIds.add(node.id);
       }
       nodes.push(node);
@@ -164,11 +291,11 @@ function connection(run: Runner, repo: string, number: number, name: string, sel
     const info = object(result.pageInfo, 'pageInfo');
     if (info.hasNextPage === false) return nodes;
     if (info.hasNextPage !== true || typeof info.endCursor !== 'string' || !info.endCursor.trim() || seenCursors.has(info.endCursor)) {
-      throw new OperationError('github');
+      throw new OperationError('github', { detail: 'incomplete_evidence' });
     }
     cursor = info.endCursor; seenCursors.add(cursor);
   }
-  throw new OperationError('github');
+  throw new OperationError('github', { detail: 'incomplete_evidence' });
 }
 function dedupClassicStatuses(
   statuses: Record<string, unknown>[],
@@ -651,27 +778,27 @@ export function collectMergedHistory(
     if (cursor) vars.cursor = cursor;
     const data = gql(run, MERGED_PRS_QUERY, vars);
     const repoObj = object(data.repository, 'repository');
-    if (!matchesRepoAscii(repoObj.nameWithOwner, targetRepo)) throw new OperationError('github');
+    if (!matchesRepoAscii(repoObj.nameWithOwner, targetRepo)) throw new OperationError('github', { detail: 'malformed_response' });
     const prs = object(repoObj.pullRequests, 'pullRequests');
     const nodes = array(prs.nodes, 'nodes');
-    if (nodes.length > MERGED_PRS_PAGE_SIZE) throw new OperationError('github');
+    if (nodes.length > MERGED_PRS_PAGE_SIZE) throw new OperationError('github', { detail: 'malformed_response' });
     const info = object(prs.pageInfo, 'pageInfo');
-    if (nodes.length === 0 && info.hasNextPage === true) throw new OperationError('github');
+    if (nodes.length === 0 && info.hasNextPage === true) throw new OperationError('github', { detail: 'incomplete_evidence' });
 
     let pageMinUpdatedInstant: number | null = null;
     for (const rawNode of nodes) {
       const node = object(rawNode, 'node');
       if (typeof node.id === 'string') {
-        if (seenIds.has(node.id)) throw new OperationError('github');
+        if (seenIds.has(node.id)) throw new OperationError('github', { detail: 'malformed_response' });
         seenIds.add(node.id);
       }
       const num = integer(node.number, 'number');
-      if (seenNumbers.has(num)) throw new OperationError('github');
+      if (seenNumbers.has(num)) throw new OperationError('github', { detail: 'malformed_response' });
       seenNumbers.add(num);
-      if (typeof node.mergedAt !== 'string' || typeof node.updatedAt !== 'string') throw new OperationError('github');
+      if (typeof node.mergedAt !== 'string' || typeof node.updatedAt !== 'string') throw new OperationError('github', { detail: 'malformed_response' });
       const mergedInstant = parseIsoInstant(node.mergedAt, { allowSubMsNonZero: true });
       const updatedInstant = parseIsoInstant(node.updatedAt, { allowSubMsNonZero: true });
-      if (mergedInstant === null || updatedInstant === null) throw new OperationError('github');
+      if (mergedInstant === null || updatedInstant === null) throw new OperationError('github', { detail: 'malformed_response' });
       candidates.push({ number: num, mergedInstant });
       // 取整頁最小 updatedAt 而非最後一筆，防止回傳陣列微幅亂序導致過早停止分頁。
       pageMinUpdatedInstant = pageMinUpdatedInstant === null ? updatedInstant : Math.min(pageMinUpdatedInstant, updatedInstant);
@@ -687,7 +814,7 @@ export function collectMergedHistory(
       || !info.endCursor.trim()
       || seenCursors.has(info.endCursor)
     ) {
-      throw new OperationError('github');
+      throw new OperationError('github', { detail: 'incomplete_evidence' });
     }
 
     if (candidates.length >= limit && pageMinUpdatedInstant !== null) {
@@ -705,7 +832,7 @@ export function collectMergedHistory(
     seenCursors.add(cursor);
   }
 
-  if (!completed) throw new OperationError('github');
+  if (!completed) throw new OperationError('github', { detail: 'incomplete_evidence' });
 
   const selected = [...candidates]
     .sort((a, b) => b.mergedInstant - a.mergedInstant || b.number - a.number)
@@ -718,7 +845,7 @@ export function collectMergedHistory(
       retainHistoricalCodexSummaries: true,
       asOfInstant: candidate.mergedInstant,
     });
-    if (snap.state !== 'MERGED') throw new OperationError('github');
+    if (snap.state !== 'MERGED') throw new OperationError('github', { detail: 'malformed_response' });
     snapshots.push(snap);
   }
   return snapshots;

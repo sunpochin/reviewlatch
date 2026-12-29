@@ -2897,102 +2897,108 @@ function isRfcDocPath(relPath) {
   return base.startsWith('rfc-') && base.endsWith('.md');
 }
 
-function extractYamlFlowMapKeys(flowLines) {
-  // 解析單行或多行 YAML flow mapping `with: { k1: v1, "k2": { inner: 1 }, 'k3': [a, b] }` 的第一層鍵名與行號。
-  const keys = [];
-  let braceDepth = 0;
-  let bracketDepth = 0;
-  let quote = null;
-  let expectingKey = false;
+function createYamlFlowMapState() {
+  return {
+    keys: [],
+    braceDepth: 0,
+    bracketDepth: 0,
+    quote: null,
+    expectingKey: false,
+    closed: false,
+  };
+}
 
-  for (const item of flowLines) {
-    const text = item.text;
-    const lineNum = item.line;
-    let i = 0;
-    while (i < text.length) {
-      const ch = text[i];
-      if (quote === '\'') {
-        if (ch === '\'' && i + 1 < text.length && text[i + 1] === '\'') {
-          i += 2;
-          continue;
-        }
-        if (ch === '\'') quote = null;
+function advanceYamlFlowMapLine(state, text, lineNum) {
+  // 以單趟增量狀態機推進單行或多行 YAML flow mapping `with: { k1: v1, "k2":"v2", 'k3':'v3' }`，確保 N 行跨行映射維持嚴格 O(n) 時間。
+  if (state.closed) return true;
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (state.quote === '\'') {
+      if (ch === '\'' && i + 1 < text.length && text[i + 1] === '\'') {
+        i += 2;
+        continue;
+      }
+      if (ch === '\'') state.quote = null;
+      i += 1;
+      continue;
+    }
+    if (state.quote === '"') {
+      if (ch === '\\' && i + 1 < text.length) {
+        i += 2;
+        continue;
+      }
+      if (ch === '"') state.quote = null;
+      i += 1;
+      continue;
+    }
+    if (ch === '#' && (i === 0 || text[i - 1] === ' ' || text[i - 1] === '\t')) {
+      break;
+    }
+    if (state.braceDepth === 1 && state.bracketDepth === 0 && state.expectingKey) {
+      if (ch === ' ' || ch === '\t') {
         i += 1;
         continue;
       }
-      if (quote === '"') {
-        if (ch === '\\' && i + 1 < text.length) {
-          i += 2;
-          continue;
-        }
-        if (ch === '"') quote = null;
-        i += 1;
-        continue;
-      }
-      if (ch === '#' && (i === 0 || text[i - 1] === ' ' || text[i - 1] === '\t')) {
-        break;
-      }
-      if (braceDepth === 1 && bracketDepth === 0 && expectingKey) {
-        if (ch === ' ' || ch === '\t') {
-          i += 1;
-          continue;
-        }
-        if (ch === '}' || ch === ',') {
-          if (ch === '}') {
-            braceDepth = 0;
-            return { keys, closed: true };
-          }
-          i += 1;
-          continue;
-        }
-        const tail = text.slice(i);
-        const km = /^(?:([A-Za-z0-9_-]+)|"([A-Za-z0-9_-]+)"|'([A-Za-z0-9_-]+)'):(?=$|[ \t,}#])/.exec(tail);
-        if (km) {
-          keys.push({ name: km[1] ?? km[2] ?? km[3], line: lineNum });
-          expectingKey = false;
-          i += km[0].length;
-          continue;
-        }
-        expectingKey = false;
-      }
-      if (ch === '\'' || ch === '"') {
-        quote = ch;
-        i += 1;
-        continue;
-      }
-      if (ch === '{') {
-        braceDepth += 1;
-        if (braceDepth === 1) expectingKey = true;
-        i += 1;
-        continue;
-      }
-      if (ch === '}') {
-        braceDepth -= 1;
-        if (braceDepth <= 0) {
-          return { keys, closed: true };
+      if (ch === '}' || ch === ',') {
+        if (ch === '}') {
+          state.braceDepth = 0;
+          state.closed = true;
+          return true;
         }
         i += 1;
         continue;
       }
-      if (ch === '[') {
-        bracketDepth += 1;
-        i += 1;
+      const tail = text.slice(i);
+      // YAML 1.2 §7.4.2 允許 JSON 風格引號鍵緊接冒號（如 `{"bad-key":"1",'bad-sq':2}`），裸鍵則維持冒號後須接空白或分隔符。
+      const km = /^(?:([A-Za-z0-9_-]+):(?=$|[ \t,}#])|"([A-Za-z0-9_-]+)"[ \t]*:|'([A-Za-z0-9_-]+)'[ \t]*:)/.exec(tail);
+      if (km) {
+        state.keys.push({ name: km[1] ?? km[2] ?? km[3], line: lineNum });
+        state.expectingKey = false;
+        i += km[0].length;
         continue;
       }
-      if (ch === ']' && bracketDepth > 0) {
-        bracketDepth -= 1;
-        i += 1;
-        continue;
-      }
-      if (ch === ',' && braceDepth === 1 && bracketDepth === 0) {
-        expectingKey = true;
-        i += 1;
-        continue;
+      state.expectingKey = false;
+    }
+    if (ch === '\'' || ch === '"') {
+      state.quote = ch;
+      i += 1;
+      continue;
+    }
+    if (ch === '{') {
+      state.braceDepth += 1;
+      if (state.braceDepth === 1) state.expectingKey = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '}') {
+      state.braceDepth -= 1;
+      if (state.braceDepth <= 0) {
+        state.braceDepth = 0;
+        state.closed = true;
+        return true;
       }
       i += 1;
+      continue;
     }
+    if (ch === '[') {
+      state.bracketDepth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === ']' && state.bracketDepth > 0) {
+      state.bracketDepth -= 1;
+      i += 1;
+      continue;
+    }
+    if (ch === ',' && state.braceDepth === 1 && state.bracketDepth === 0) {
+      state.expectingKey = true;
+      i += 1;
+      continue;
+    }
+    i += 1;
   }
-  return { keys, closed: braceDepth <= 0 };
+  return state.closed;
 }
 
 function checkActionYamlWithBlocks(entries, relPath, actionInputs, findings, locale) {
@@ -3016,23 +3022,21 @@ function checkActionYamlWithBlocks(entries, relPath, actionInputs, findings, loc
     let inWith = false;
     let withKeyIndent = -1;
     let withInputIndent = -1;
-    let flowWithLines = null;
+    let flowWithState = null;
     let inRunScalar = false;
     let runScalarIndent = -1;
 
     const flushFlowWith = () => {
-      if (!flowWithLines) return;
-      const parsedFlow = extractYamlFlowMapKeys(flowWithLines);
-      for (const fk of parsedFlow.keys) {
+      if (!flowWithState) return;
+      for (const fk of flowWithState.keys) {
         withKeys.push(fk);
       }
-      flowWithLines = null;
+      flowWithState = null;
     };
 
     const inspectStepKeyLine = (keyText, lineNumber, keyIndent) => {
-      if (flowWithLines) {
-        flowWithLines.push({ text: keyText, line: lineNumber });
-        if (extractYamlFlowMapKeys(flowWithLines).closed) {
+      if (flowWithState) {
+        if (advanceYamlFlowMapLine(flowWithState, keyText, lineNumber)) {
           flushFlowWith();
         }
         return;
@@ -3073,8 +3077,8 @@ function checkActionYamlWithBlocks(entries, relPath, actionInputs, findings, loc
       }
       const flowWithMatch = /^with:[ \t]*(\{.*)$/.exec(keyText);
       if (flowWithMatch) {
-        flowWithLines = [{ text: flowWithMatch[1], line: lineNumber }];
-        if (extractYamlFlowMapKeys(flowWithLines).closed) {
+        flowWithState = createYamlFlowMapState();
+        if (advanceYamlFlowMapLine(flowWithState, flowWithMatch[1], lineNumber)) {
           flushFlowWith();
         }
         return;

@@ -2363,6 +2363,8 @@ test('fails closed on missing or JSON-null empirical summary, multiline shell qu
         '        with:',
         '          "quoted-block-bad": yes',
         "          'single-quoted-bad': yes",
+        '      - uses: sunpochin/reviewlatch@v1',
+        '        with: {"bad-json-dq":"1",\'bad-json-sq\':2}',
       ].join('\n'),
     );
 
@@ -2409,7 +2411,34 @@ test('fails closed on missing or JSON-null empirical summary, multiline shell qu
       { path: '.github/workflows/action-edge-cases.yml', line: 9, input: 'bare-bad' },
       { path: '.github/workflows/action-edge-cases.yml', line: 12, input: 'quoted-block-bad' },
       { path: '.github/workflows/action-edge-cases.yml', line: 13, input: 'single-quoted-bad' },
+      { path: '.github/workflows/action-edge-cases.yml', line: 15, input: 'bad-json-dq' },
+      { path: '.github/workflows/action-edge-cases.yml', line: 15, input: 'bad-json-sq' },
     ]);
+
+    // 驗證 10,000 行跨行 YAML flow `with: { ... }` 維持嚴格 O(n) 線性時間（< 150ms）。
+    const flowLines = Array.from({ length: 10000 }, () => '          repository: owner/repo,');
+    writeFixture(
+      dir,
+      '.github/workflows/large-flow-with.yml',
+      [
+        '# 檔案用途：驗證萬行跨行 flow with 線性時間解析；所在層：測試工作流；主要關聯：scripts/garden-check.mjs。',
+        'name: Large Flow With',
+        'on: push',
+        'jobs:',
+        '  verify:',
+        '    runs-on: ubuntu-latest',
+        '    steps:',
+        '      - uses: sunpochin/reviewlatch@v1',
+        '        with: {',
+        ...flowLines,
+        '        }',
+      ].join('\n'),
+    );
+    const t0 = performance.now();
+    const perfReport = runGardenCheck(dir);
+    const elapsedMs = performance.now() - t0;
+    expect(perfReport.ok).toBe(false);
+    expect(elapsedMs).toBeLessThan(150);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

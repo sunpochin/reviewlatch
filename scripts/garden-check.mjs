@@ -2904,7 +2904,12 @@ function tokenizeShellArgs(text) {
       continue;
     }
     if (ch === '|' || ch === '&' || ch === ';' || ch === ')') {
-      if (inToken) tokens.push(current);
+      if (inToken) {
+        tokens.push(current);
+        // 遇到管線、串接運算子或 `$(...)` 右括號提前結束時必須歸零 inToken，防止迴圈外收尾再次重複推入同一權杖。
+        current = '';
+        inToken = false;
+      }
       break;
     }
     if (ch === '\\' && i + 1 < text.length) {
@@ -3177,59 +3182,126 @@ function extractMarkdownCodeArtifacts(rawText) {
   return { normalized, collectedCodeBlocks, collectedCodeSpans };
 }
 
-function hasShellLineContinuation(text) {
-  // 僅當尾端反斜線為未跳脫且位於單引號與 POSIX `#` 註解之外的單一反斜線時，才視為 shell 續行。
-  if (!text.endsWith('\\')) return false;
-  const stack = [{ kind: 'root', quote: null }];
-  let lastEndedCmdSubAt = -2;
-  for (let i = 0; i < text.length; i += 1) {
-    const top = stack[stack.length - 1];
-    const ch = text[i];
+function createShellContinuationState() {
+  return {
+    stack: [{ kind: 'root', quote: null }],
+    canStartComment: true,
+    pendingDollar: false,
+  };
+}
+
+function advanceShellContinuationLine(state, line) {
+  // 單趟推進單一物理行的引號、`$(...)` 堆疊與 `#` 註解邊界狀態，避免跨行續接時重頭掃描已合併前綴：
+  // POSIX 單引號內的 `\` 為純字面字元而非續行；未加引號或雙引號／`$(...)` 內的尾端未跳脫 `\` 會連同換行移除並延續原詞法狀態。
+  for (let i = 0; i < line.length; i += 1) {
+    const top = state.stack[state.stack.length - 1];
+    const ch = line[i];
+
     if (top.quote === '\'') {
-      if (ch === '\'') top.quote = null;
-      continue;
-    }
-    if (top.quote === '"') {
-      if (ch === '\\') {
-        if (i === text.length - 1) return true;
-        i += 1;
-      } else if (ch === '"') {
+      if (ch === '\'') {
         top.quote = null;
+        state.canStartComment = false;
+        state.pendingDollar = false;
       }
       continue;
     }
+
+    if (top.quote === '"') {
+      if (ch === '\\') {
+        if (i === line.length - 1) return true;
+        state.pendingDollar = false;
+        i += 1;
+        continue;
+      }
+      if (state.pendingDollar && ch === '(') {
+        state.pendingDollar = false;
+        state.stack.push({ kind: 'cmdsub', quote: null });
+        state.canStartComment = true;
+        continue;
+      }
+      state.pendingDollar = ch === '$';
+      if (ch === '"') {
+        top.quote = null;
+        state.canStartComment = false;
+      }
+      continue;
+    }
+
     if (ch === '\\') {
-      if (i === text.length - 1) return true;
+      if (i === line.length - 1) return true;
+      state.pendingDollar = false;
+      state.canStartComment = false;
       i += 1;
       continue;
     }
+
+    if (state.pendingDollar) {
+      state.pendingDollar = false;
+      if (ch === '(') {
+        state.stack.push({ kind: 'cmdsub', quote: null });
+        state.canStartComment = true;
+        continue;
+      }
+    }
+
     if (ch === '\'' || ch === '"') {
       top.quote = ch;
+      state.canStartComment = false;
       continue;
     }
-    if (ch === '$' && i + 1 < text.length && text[i + 1] === '(') {
-      stack.push({ kind: 'cmdsub', quote: null });
-      i += 1;
-      continue;
-    }
-    if (ch === '(') {
-      stack.push({ kind: 'subshell', quote: null });
-      continue;
-    }
-    if (ch === ')' && stack.length > 1) {
-      const closed = stack.pop();
-      if (closed.kind === 'cmdsub') lastEndedCmdSubAt = i;
-      continue;
-    }
-    if (ch === '#' && isShellCommentBoundary(text, i, lastEndedCmdSubAt)) {
+
+    if (ch === '#' && state.canStartComment) {
       // 進入 POSIX `#` 註解後至換行前，尾端反斜線僅屬註解文字而非跨行續接。
       return false;
     }
+
+    if (ch === '$') {
+      state.pendingDollar = true;
+      state.canStartComment = false;
+      continue;
+    }
+
+    if (ch === '(') {
+      state.stack.push({ kind: 'subshell', quote: null });
+      state.canStartComment = true;
+      continue;
+    }
+
+    if (ch === ')') {
+      if (state.stack.length > 1) {
+        const closed = state.stack.pop();
+        state.canStartComment = closed.kind !== 'cmdsub';
+      } else {
+        state.canStartComment = true;
+      }
+      continue;
+    }
+
+    state.canStartComment = (
+      ch === ' '
+      || ch === '\t'
+      || ch === '\r'
+      || ch === '|'
+      || ch === '&'
+      || ch === ';'
+      || ch === '<'
+      || ch === '>'
+    );
   }
   return false;
 }
 
+function canJoinNextShellLine(items, idx, startItem, prevLine, requireBlockMatch) {
+  if (idx + 1 >= items.length) return false;
+  const next = items[idx + 1];
+  if (next.line !== prevLine + 1) return false;
+  if (requireBlockMatch && (!next.joinable || next.blockId !== startItem.blockId)) return false;
+  return true;
+}
+
 function joinShellContinuationItems(items, requireBlockMatch = false) {
+  // 每個物理行最多掃描一次並以陣列收集片段後單次 `join('')`，維持嚴格線性 O(n) 時間；
+  // 依 POSIX 規範僅移除 `\`+`<newline>` 而不注入空白或裁切次行縮排，防止 `foo\\\n#bar` 被誤插入空白後當成註解吞掉後續指令。
   const logical = [];
   for (let idx = 0; idx < items.length; idx += 1) {
     const cur = items[idx];
@@ -3237,42 +3309,95 @@ function joinShellContinuationItems(items, requireBlockMatch = false) {
       logical.push({ line: cur.line, text: cur.text });
       continue;
     }
-    let combined = cur.text;
+    if (
+      !cur.text.endsWith('\\')
+      || !canJoinNextShellLine(items, idx, cur, cur.line, requireBlockMatch)
+    ) {
+      logical.push({ line: cur.line, text: cur.text });
+      continue;
+    }
+
+    const state = createShellContinuationState();
+    if (!advanceShellContinuationLine(state, cur.text)) {
+      logical.push({ line: cur.line, text: cur.text });
+      continue;
+    }
+
     const startLine = cur.line;
     let prevLine = startLine;
-    while (
-      hasShellLineContinuation(combined)
-      && idx + 1 < items.length
-      && (!requireBlockMatch || (items[idx + 1].joinable && items[idx + 1].blockId === cur.blockId))
-      && items[idx + 1].line === prevLine + 1
-    ) {
+    const pieces = [cur.text.slice(0, -1)];
+
+    while (canJoinNextShellLine(items, idx, cur, prevLine, requireBlockMatch)) {
       idx += 1;
-      prevLine = items[idx].line;
-      combined = `${combined.slice(0, -1)} ${items[idx].text.trim()}`;
+      const nextItem = items[idx];
+      prevLine = nextItem.line;
+      const nextText = nextItem.text;
+      if (
+        !nextText.endsWith('\\')
+        || !canJoinNextShellLine(items, idx, cur, prevLine, requireBlockMatch)
+        || !advanceShellContinuationLine(state, nextText)
+      ) {
+        pieces.push(nextText);
+        break;
+      }
+      pieces.push(nextText.slice(0, -1));
     }
-    logical.push({ line: startLine, text: combined });
+
+    logical.push({ line: startLine, text: pieces.join('') });
   }
   return logical;
 }
 
 export function extractCommandContexts(rawText, isMarkdown, precomputedArtifacts = null) {
+  // 入口統一正規化 CRLF / CR 為 LF，使直接傳入 CRLF YAML 的呼叫端與 runGardenCheck 行為完全一致。
+  const normalizedInput = normalizeNewlines(rawText);
   if (!isMarkdown) {
-    // YAML 檔案僅檢查 run: 指令行或多行 run: | 區塊，並支援尾端反斜線續行。
-    const rawLines = rawText.split('\n');
+    // YAML 檔案僅檢查 run: 指令行或多行 run: | 區塊；區塊內僅剝除基準縮排 blockIndent 以保留 shell 次行縮排與 `#bar` 緊鄰續接語意。
+    const rawLines = normalizedInput.split('\n');
     const cmdLines = [];
+    const pendingBlankLines = [];
     let inRunBlock = false;
     let runIndent = -1;
+    let blockIndent = -1;
+    let runBlockId = 0;
     for (let i = 0; i < rawLines.length; i += 1) {
       const line = rawLines[i];
-      if (line.trim() === '' || /^[ \t]*#/.test(line)) continue;
-      const ind = countLeadingSpaces(line);
       if (inRunBlock) {
+        if (line.trim() === '') {
+          if (blockIndent >= 0) {
+            pendingBlankLines.push({
+              line: i + 1,
+              text: line.length > blockIndent ? line.slice(blockIndent) : '',
+              joinable: true,
+              blockId: runBlockId,
+            });
+          }
+          continue;
+        }
+        const ind = countLeadingSpaces(line);
         if (ind > runIndent) {
-          cmdLines.push({ line: i + 1, text: line.slice(ind) });
+          if (blockIndent < 0) {
+            blockIndent = ind;
+          }
+          if (pendingBlankLines.length > 0) {
+            for (const blankEntry of pendingBlankLines) {
+              cmdLines.push(blankEntry);
+            }
+            pendingBlankLines.length = 0;
+          }
+          cmdLines.push({
+            line: i + 1,
+            text: line.slice(Math.min(ind, blockIndent)),
+            joinable: true,
+            blockId: runBlockId,
+          });
           continue;
         }
         inRunBlock = false;
+        blockIndent = -1;
+        pendingBlankLines.length = 0;
       }
+      if (line.trim() === '' || /^[ \t]*#/.test(line)) continue;
       const rm = /^([ \t]*(?:-[ \t]+)?)run:[ \t]*(.*)$/.exec(line);
       if (rm) {
         const rest = rm[2].trim();
@@ -3280,19 +3405,22 @@ export function extractCommandContexts(rawText, isMarkdown, precomputedArtifacts
           inRunBlock = true;
           // 以 `run:` 鍵名的起始欄位（而非序列 `-` 的欄位）作為區塊純量基準縮排，防止 `- run: |` 後方的同層 `env:` 被誤併入腳本。
           runIndent = rm[1].length;
+          blockIndent = -1;
+          pendingBlankLines.length = 0;
+          runBlockId += 1;
         } else if (rest !== '') {
           const parsedRun = parseYamlSingleLineRun(rest);
           if (parsedRun !== '') {
-            cmdLines.push({ line: i + 1, text: parsedRun });
+            cmdLines.push({ line: i + 1, text: parsedRun, joinable: false, blockId: -1 });
           }
         }
       }
     }
-    return joinShellContinuationItems(cmdLines, false);
+    return joinShellContinuationItems(cmdLines, true);
   }
 
   // Markdown 直接消費單趟區塊掃描收集的純程式碼行與行內反引號，避免開關圍欄行混入指令或程式碼內的 `<!-- ... -->` 被誤刪。
-  const { normalized, collectedCodeBlocks, collectedCodeSpans } = precomputedArtifacts ?? extractMarkdownCodeArtifacts(rawText);
+  const { normalized, collectedCodeBlocks, collectedCodeSpans } = precomputedArtifacts ?? extractMarkdownCodeArtifacts(normalizedInput);
   const snippets = [];
 
   for (let bIdx = 0; bIdx < collectedCodeBlocks.length; bIdx += 1) {

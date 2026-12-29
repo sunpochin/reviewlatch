@@ -1944,3 +1944,142 @@ test('does not join shell continuation backslashes inside # comments in Markdown
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('handles 10,000 shell continuation lines in < 150ms, preserves exact POSIX backslash-newline concatenation on foo\\\\\\n#bar, deduplicates $(...) token termination, and normalizes CRLF YAML', () => {
+  const dir = createCleanSyntheticRepo();
+  try {
+    writeFixture(
+      dir,
+      'package.json',
+      JSON.stringify({ name: 'synthetic-posix-cont', private: true, scripts: { test: 'bun test' } }),
+    );
+    writeFixture(
+      dir,
+      'src/cli.ts',
+      [
+        '/* 檔案用途：合成 CLI 入口；所在層：CLI；主要關聯：package.json。 */',
+        'const VALUE_FLAGS = new Set(["--repo", "--note"]);',
+        'export function parse(argv: string[]) {',
+        '  const result = { command: argv[0] ?? "" };',
+        '  if (!["gate", "status", "check"].includes(result.command)) throw new Error("cmd");',
+        '  const jsonFlag = argv.includes("--json");',
+        '  return { result, jsonFlag };',
+        '}',
+      ].join('\n'),
+    );
+    writeFixture(
+      dir,
+      'action.yml',
+      '# 檔案用途：合成 Action；所在層：根目錄；主要關聯：package.json。\ninputs:\n  repository:\n    required: true\n',
+    );
+
+    // 驗證無空白續行 `echo foo\\\n#bar && reviewlatch ghost` 不會被誤插入空白變成註解，且 `OUT="$(reviewlatch gate 1 --bad)"` 只發出一筆漂移。
+    writeFixture(
+      dir,
+      'docs/posix-continuation.md',
+      [
+        '<!-- 檔案用途：驗證 POSIX 反斜線續行無空白拼接與 $(...) 權杖終止去重；所在層：測試文件；主要關聯：scripts/garden-check.mjs。 -->',
+        '# POSIX Continuation & Command Substitution',
+        '',
+        '```sh',
+        'echo foo\\',
+        '#bar && reviewlatch ghost',
+        'echo "quoted\\',
+        '#hash" && reviewlatch ghost-after-dq',
+        'OUT="$(reviewlatch gate 1 --bad)"',
+        'reviewlatch status\\',
+        '  --json',
+        '```',
+      ].join('\n'),
+    );
+
+    writeFixture(
+      dir,
+      '.github/workflows/posix-continuation.yml',
+      [
+        '# 檔案用途：驗證 YAML run 區塊保留基準縮排後之次行空白與緊鄰 #bar 續行；所在層：測試工作流；主要關聯：scripts/garden-check.mjs。',
+        'name: POSIX Continuation YAML',
+        'on: push',
+        'jobs:',
+        '  verify:',
+        '    runs-on: ubuntu-latest',
+        '    steps:',
+        '      - run: |',
+        '          echo foo\\',
+        '          #bar && reviewlatch ghost',
+        '          reviewlatch status\\',
+        '            --json',
+      ].join('\n'),
+    );
+
+    const report = runGardenCheck(dir);
+    expect(report.ok).toBe(false);
+
+    const mdFindings = report.findings.filter(
+      (f: { code: string; path: string }) => f.code === 'DOC_CLI_DRIFT' && f.path === 'docs/posix-continuation.md',
+    );
+    const mdGhostFindings = mdFindings.filter(
+      (f: { params?: { subcommand?: string } }) => f.params?.subcommand === 'ghost',
+    );
+    expect(mdGhostFindings.length).toBe(1);
+    expect(mdGhostFindings[0].line).toBe(5);
+
+    const mdAfterDqFindings = mdFindings.filter(
+      (f: { params?: { subcommand?: string } }) => f.params?.subcommand === 'ghost-after-dq',
+    );
+    expect(mdAfterDqFindings.length).toBe(1);
+    expect(mdAfterDqFindings[0].line).toBe(7);
+
+    const mdBadFlagFindings = mdFindings.filter(
+      (f: { params?: { subcommand?: string; flag?: string } }) =>
+        f.params?.subcommand === 'gate' && f.params?.flag === '--bad',
+    );
+    expect(mdBadFlagFindings.length).toBe(1);
+    expect(mdFindings.length).toBe(3);
+
+    // 單引號內的尾端反斜線在 POSIX shell 屬純字面字元而非續行，不可刪除反斜線或將兩行合併。
+    expect(extractCommandContexts("```sh\necho 'foo\\\nbar'\n```", true)).toEqual([
+      { line: 2, text: "echo 'foo\\" },
+      { line: 3, text: "bar'" },
+    ]);
+
+    const wfFindings = report.findings.filter(
+      (f: { code: string; path: string }) =>
+        f.code === 'DOC_CLI_DRIFT' && f.path === '.github/workflows/posix-continuation.yml',
+    );
+    expect(wfFindings.length).toBe(1);
+    expect(wfFindings[0].line).toBe(9);
+    expect(wfFindings[0].params?.subcommand).toBe('ghost');
+
+    // 直接呼叫 extractCommandContexts 傳入 CRLF YAML 時，必須與 LF 輸入得出完全一致的續行合併結果。
+    const crlfYaml = [
+      'jobs:',
+      '  verify:',
+      '    steps:',
+      '      - run: |',
+      '          echo foo\\',
+      '          #bar && reviewlatch ghost',
+      '          reviewlatch status\\',
+      '            --json',
+    ].join('\r\n');
+    expect(extractCommandContexts(crlfYaml, false)).toEqual([
+      { line: 5, text: 'echo foo#bar && reviewlatch ghost' },
+      { line: 7, text: 'reviewlatch status  --json' },
+    ]);
+
+    // 驗證 10,000 行連續反斜線續行以嚴格線性 O(n) 時間在 150ms 內完成。
+    const cont10k = `${'echo hello \\\n'.repeat(10000)}done`;
+    const md10k = `\`\`\`sh\n${cont10k}\n\`\`\``;
+    extractCommandContexts('```sh\necho warm \\\ndone\n```', true);
+    const t0 = performance.now();
+    const joined10k = extractCommandContexts(md10k, true);
+    const elapsedMs = performance.now() - t0;
+    expect(elapsedMs).toBeLessThan(150);
+    expect(joined10k.length).toBe(1);
+    expect(joined10k[0].line).toBe(2);
+    expect(joined10k[0].text.length).toBe('echo hello '.length * 10000 + 'done'.length);
+    expect(joined10k[0].text.endsWith('echo hello done')).toBe(true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -3009,3 +3009,242 @@ test('fixes Round 2 findings: folded endLine/blank absorption, backtick cmdsub, 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('fixes remaining Round 2 findings: flow quote #, redirections, dynamic --locale, HTML backslash, nested ref-defs, CLI regex, YAML indent, HTML tail comment, TS regex, tab list indent, flow inputs', () => {
+  const dir = createCleanSyntheticRepo();
+  try {
+    writeFixture(
+      dir,
+      'package.json',
+      JSON.stringify({ name: 'synthetic-r2b', private: true, scripts: { test: 'bun test' } }),
+    );
+    writeFixture(
+      dir,
+      'src/cli.ts',
+      [
+        '/* 檔案用途：合成 CLI 入口；所在層：CLI；主要關聯：package.json。 */',
+        'const VALUE_FLAGS = new Set(["--repo", "--locale"]);',
+        'export function parse(argv: string[]) {',
+        '  const result = { command: argv[0] ?? "" };',
+        '  if (!["status", "check"].includes(result.command)) throw new Error("cmd");',
+        '  const jsonFlag = argv.includes("--json");',
+        '  return { result, jsonFlag };',
+        '}',
+      ].join('\n'),
+    );
+    writeFixture(
+      dir,
+      'action.yml',
+      [
+        '# 檔案用途：合成 Action（含 flow input）；所在層：根目錄；主要關聯：package.json。',
+        'inputs:',
+        '  repository:',
+        '    required: true',
+        '  mode: { description: "flow input" }',
+      ].join('\n'),
+    );
+
+    // 驗證權威基準 + if/while/obj.if 後方正則字面值不吞沒測試呼叫。
+    writeFixture(
+      dir,
+      'docs/adversarial-benchmark.md',
+      [
+        '<!-- 檔案用途：合成基準文件；所在層：文件；主要關聯：tests/unit/adversarial-benchmark.test.ts。 -->',
+        '## Round 1',
+        'Result: **1,000/1,000**',
+        'Verified `1,000` cases in `tests/unit/adversarial-benchmark.test.ts`.',
+      ].join('\n'),
+    );
+    writeFixture(
+      dir,
+      'tests/unit/adversarial-benchmark.test.ts',
+      [
+        '/* 檔案用途：合成基準測試；所在層：測試；主要關聯：docs/adversarial-benchmark.md。 */',
+        'declare function test(name: string, fn: () => void): void;',
+        'const x = true;',
+        'const obj = { if: (v: boolean) => (v ? 4 : 2) };',
+        'if (x) /"/.exec("a"); test("after-if-regex", () => {});',
+        'while (!x) /"/.exec("a"); test("after-while-regex", () => {});',
+        'const q = obj.if(x) / 2; test("after-dot-if", () => {}); const r = 1 / 2;',
+        'void q; void r;',
+      ].join('\n'),
+    );
+    writeFixture(
+      dir,
+      'README.md',
+      [
+        '<!-- 檔案用途：合成英文 README；所在層：根目錄；主要關聯：docs/adversarial-benchmark.md。 -->',
+        '![badge](https://img.shields.io/badge/adversarial%20benchmark-1000%2F1000-brightgreen)',
+        '# Hardened Against 1,000+ Adversarial Cases',
+        'Round 10 saw 300/300 cases; Round 5 reached 1,000/1,000 passing adversarial cases.',
+        'Round 5 reached 900/900 passing adversarial cases.',
+      ].join('\n'),
+    );
+    writeFixture(
+      dir,
+      'README.zh-TW.md',
+      [
+        '<!-- 檔案用途：合成繁中 README；所在層：根目錄；主要關聯：docs/adversarial-benchmark.md。 -->',
+        '![badge](https://img.shields.io/badge/adversarial%20benchmark-1000%2F1000-brightgreen)',
+        '# 經過 1,000+ 題紅藍對抗',
+        '第 10 輪 300/300 題；第 5 輪目前達 1,000/1,000。',
+        '第 5 輪目前達 900/900。',
+      ].join('\n'),
+    );
+
+    writeFixture(dir, 'docs/ok.md', '<!-- 檔案用途：合成目標文件；所在層：文件；主要關聯：README.md。 -->\n# OK\n');
+    writeFixture(
+      dir,
+      'docs/round2b.md',
+      [
+        '<!-- 檔案用途：驗證 Round 2 其餘修正；所在層：測試文件；主要關聯：scripts/garden-check.mjs。 -->',
+        '# Round 2b',
+        '',
+        '<a href="../docs\\/ok.md">bad-html-bs</a>',
+        '<a href="https\\://example.com">bad-html-scheme</a>',
+        '<a href="ok.md\\#frag">bad-html-frag-bs</a>',
+        '',
+        '10. [ref10]: missing-10.md',
+        '    [ref10-next]:',
+        '      missing-10-next.md',
+        '- outer',
+        '  - [ref-nested]:',
+        '      missing-nested.md',
+        '10. [ref-under]:',
+        '  should-not-pair.md',
+        '',
+        '```sh',
+        'reviewlatch status 42 2>&1 --bad-after-redir',
+        'reviewlatch status 42 --repo 2>&1 acme/api',
+        'reviewlatch status 42 &>out.log --bad-amp-redir',
+        'reviewlatch status 42 &>>out.log --bad-amp-append',
+        'reviewlatch status 42 --repo acme/api --locale $LOCALE',
+        'reviewlatch status 42 --repo acme/api --locale $(echo en)',
+        'reviewlatch status 42 --repo acme/api --locale <LOCALE>',
+        'reviewlatch status 42 --repo acme/api --locale "${{ inputs.locale }}"',
+        'reviewlatch status 42 --repo acme/api --locale ${{ inputs.locale }}',
+        'reviewlatch --help --locale $LOCALE',
+        'reviewlatch --help --locale fr',
+        'reviewlatch status 42 --locale fr',
+        'bun run --inspect test tests/unit',
+        'bun run --inspect-wait bogus-wait',
+        'bun run --inspect-brk bogus-brk',
+        'bun run src/cli.ts status --bad-bun-run',
+        'npx -y reviewlatch@latest status --bad-npx',
+        'bunx --bun reviewlatch@1.0.0 status --bad-bunx',
+        '```',
+        '',
+        '<!-- closed --> <!-- unclosed',
+        '```sh',
+        'reviewlatch status 42 --ignored-inside-second-comment',
+        '```',
+        '-->',
+        '',
+        '~~~~markdown',
+        '```yaml',
+        'steps:',
+        '  - uses: sunpochin/reviewlatch@v1',
+        '    with:',
+        '      mode: fast',
+        '      bogus-nested-yaml: 1',
+        '```',
+        '~~~~',
+      ].join('\n'),
+    );
+
+    writeFixture(
+      dir,
+      '.github/workflows/round2b.yml',
+      [
+        '# 檔案用途：驗證 flow quote #、明確縮排指示與 flow input；所在層：測試工作流；主要關聯：scripts/garden-check.mjs。',
+        'name: Round 2b',
+        'on: push',
+        'jobs:',
+        '  verify:',
+        '    runs-on: ubuntu-latest',
+        '    steps:',
+        '      - uses: sunpochin/reviewlatch@v1',
+        '        with: { repository: "line1',
+        '# closing line"',
+        '          , bogus-after-hash: 1, mode: ok }',
+        '      - uses: sunpochin/reviewlatch@v1',
+        '        run: >2',
+        '            echo first',
+        '          reviewlatch status 42 \\',
+        '            --bad-explicit-ind',
+        '        with:',
+        '          bogus-after-ind-run: 1',
+      ].join('\n'),
+    );
+
+    const report = runGardenCheck(dir);
+    expect(report.ok).toBe(false);
+
+    // 確認 if/while/obj.if 後的正則字面值沒有觸發 emptyBenchTestSuite。
+    expect(report.findings.some((f: { messageKey?: string }) => f.messageKey === 'emptyBenchTestSuite')).toBe(false);
+
+    // 確認千分位與雙位數輪次修正後，900/900 現行描述仍觸發漂移而 Round 10 / 第 10 輪歷史描述不誤報。
+    const proseDrifts = report.findings
+      .filter((f: { code: string }) => f.code === 'BENCHMARK_COUNT_DRIFT')
+      .map((f: { path: string; line: number }) => ({ path: f.path, line: f.line }));
+    expect(proseDrifts).toEqual([
+      { path: 'README.md', line: 5 },
+      { path: 'README.zh-TW.md', line: 5 },
+    ]);
+
+    const linkDrifts = report.findings
+      .filter((f: { code: string; path: string }) => f.code === 'BROKEN_RELATIVE_LINK' && f.path === 'docs/round2b.md')
+      .map((f: { line: number; params?: { target?: string } }) => ({ line: f.line, target: f.params?.target }));
+    expect(linkDrifts).toEqual([
+      { line: 4, target: '../docs\\/ok.md' },
+      { line: 5, target: 'https\\://example.com' },
+      { line: 6, target: 'ok.md\\#frag' },
+      { line: 8, target: 'missing-10.md' },
+      { line: 9, target: 'missing-10-next.md' },
+      { line: 12, target: 'missing-nested.md' },
+    ]);
+
+    const scriptDrifts = report.findings
+      .filter((f: { code: string; path: string }) => f.code === 'DOC_SCRIPT_DRIFT' && f.path === 'docs/round2b.md')
+      .map((f: { params?: { script?: string } }) => f.params?.script);
+    expect(scriptDrifts).toEqual(['bogus-wait', 'bogus-brk']);
+
+    const cliDrifts = report.findings
+      .filter((f: { code: string }) => f.code === 'DOC_CLI_DRIFT')
+      .map((f: { path: string; line: number; params?: { flag?: string } }) => ({
+        path: f.path,
+        line: f.line,
+        flag: f.params?.flag,
+      }));
+    expect(cliDrifts).toEqual([
+      { path: '.github/workflows/round2b.yml', line: 15, flag: '--bad-explicit-ind' },
+      { path: 'docs/round2b.md', line: 18, flag: '--bad-after-redir' },
+      { path: 'docs/round2b.md', line: 20, flag: '--bad-amp-redir' },
+      { path: 'docs/round2b.md', line: 21, flag: '--bad-amp-append' },
+      { path: 'docs/round2b.md', line: 28, flag: '--locale fr' },
+      { path: 'docs/round2b.md', line: 29, flag: '--locale fr' },
+      { path: 'docs/round2b.md', line: 33, flag: '--bad-bun-run' },
+      { path: 'docs/round2b.md', line: 34, flag: '--bad-npx' },
+      { path: 'docs/round2b.md', line: 35, flag: '--bad-bunx' },
+    ]);
+
+    const actionDrifts = report.findings
+      .filter((f: { code: string }) => f.code === 'DOC_ACTION_INPUT_DRIFT')
+      .map((f: { path: string; line: number; params?: { input?: string } }) => ({
+        path: f.path,
+        line: f.line,
+        input: f.params?.input,
+      }));
+    expect(actionDrifts).toEqual([
+      { path: '.github/workflows/round2b.yml', line: 11, input: 'bogus-after-hash' },
+      { path: '.github/workflows/round2b.yml', line: 18, input: 'bogus-after-ind-run' },
+      { path: 'docs/round2b.md', line: 50, input: 'bogus-nested-yaml' },
+    ]);
+
+    // 確認清單縮排門檻 > 4 時，清單內的 `  \t`（僅 4 欄）不會延續 activeIndentedCode（CommonMark §2.2）。
+    const maskedTab = maskMarkdownInternal('- item\n\n      code line\n  \tvisible-after-tab\n');
+    expect(maskedTab).toContain('visible-after-tab');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

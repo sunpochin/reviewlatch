@@ -19,7 +19,6 @@ const BUN_RUN_VALUE_FLAGS = new Set([
   '--cwd', '--filter', '-F', '--shell', '--config', '-c', '--env-file',
   '--preload', '-r', '--require', '--import', '--tsconfig-override',
   '--conditions', '--extension-order', '--elide-lines', '--watch-kill-signal',
-  '--inspect', '--inspect-wait', '--inspect-brk',
   '--cpu-prof-name', '--cpu-prof-dir', '--cpu-prof-interval',
   '--heap-prof-name', '--heap-prof-dir', '--heap-prof-interval',
   '--install', '--port', '--max-http-header-size', '--dns-result-order',
@@ -1435,6 +1434,75 @@ function maskParagraphInlineLinear(text, pStart, pEnd, maskCodeSpans, collectedC
   return chunks.join('');
 }
 
+function advanceListIndentStack(line, info, listIndentStack, listQuoteDepth) {
+  // 共用清單內容縮排堆疊，讓區塊遮罩與參考式連結定義對 `10.` 及巢狀清單維持完全一致的容器邊界。
+  let nextQuoteDepth = listQuoteDepth;
+  if (info.quoteDepth !== nextQuoteDepth) {
+    listIndentStack.length = 0;
+    nextQuoteDepth = info.quoteDepth;
+  }
+  if (info.afterQuotes.trim() !== '') {
+    const quoteLeadSpaces = countLeadingSpaces(info.afterQuotes);
+    while (listIndentStack.length > 0 && quoteLeadSpaces < listIndentStack[listIndentStack.length - 1]) {
+      listIndentStack.pop();
+    }
+  }
+  let markerStart = info.afterQuotesOffset;
+  let peeledAnyList = false;
+  let curListIndent = listIndentStack.length > 0 ? listIndentStack[listIndentStack.length - 1] : 0;
+  while (listIndentStack.length < 64) {
+    const rest = line.slice(markerStart);
+    const lead = countLeadingSpaces(rest);
+    const relOffset = peeledAnyList ? 0 : curListIndent;
+    if (lead < relOffset || lead > relOffset + 3) break;
+    const afterLead = rest.slice(lead);
+    if (THEMATIC_BREAK_RE.test(afterLead)) break;
+    const lm = /^(?:[-+*]|\d{1,9}[.)])([ \t]+)/.exec(afterLead);
+    if (!lm) break;
+    const markerAbsEnd = markerStart + lead + lm[0].length;
+    curListIndent = markerAbsEnd - info.afterQuotesOffset;
+    listIndentStack.push(curListIndent);
+    markerStart = markerAbsEnd;
+    peeledAnyList = true;
+  }
+  return {
+    listQuoteDepth: nextQuoteDepth,
+    listContentIndent: listIndentStack.length > 0 ? listIndentStack[listIndentStack.length - 1] : 0,
+    markerStart,
+    peeledAnyList,
+  };
+}
+
+function maskTrailingHtmlComments(line, startOffset, quoteDepth) {
+  // 同行閉合 `-->` 後若出現第二個未閉合 `<!--`，必須開啟 activeHtmlBlock 以避免後方圍欄漏遮罩。
+  const parts = [];
+  let pos = startOffset;
+  let nextStart = line.indexOf('<!--', pos);
+  while (nextStart !== -1) {
+    let bs = 0;
+    for (let k = nextStart - 1; k >= 0 && line[k] === '\\'; k -= 1) bs += 1;
+    if (bs % 2 === 1) {
+      parts.push(line.slice(pos, nextStart + 4));
+      pos = nextStart + 4;
+      nextStart = line.indexOf('<!--', pos);
+      continue;
+    }
+    parts.push(line.slice(pos, nextStart));
+    const nextClose = line.indexOf('-->', nextStart + 2);
+    if (nextClose !== -1) {
+      const nextEnd = nextClose + 3;
+      parts.push(' '.repeat(nextEnd - nextStart));
+      pos = nextEnd;
+      nextStart = line.indexOf('<!--', pos);
+    } else {
+      parts.push(' '.repeat(line.length - nextStart));
+      return { maskedLine: parts.join(''), openedHtmlBlock: { quoteDepth } };
+    }
+  }
+  parts.push(line.slice(pos));
+  return { maskedLine: parts.join(''), openedHtmlBlock: null };
+}
+
 function stripIndentedCodeIndent(afterQuotes, indentThreshold) {
   if (afterQuotes.trim() === '') return '';
   const spaces = countLeadingSpaces(afterQuotes);
@@ -1519,9 +1587,10 @@ export function maskMarkdownInternal(
       const closeIdx = line.indexOf('-->', info.afterQuotesOffset);
       if (closeIdx !== -1) {
         const maskEnd = closeIdx + 3;
-        blockMaskedLines.push(' '.repeat(maskEnd) + line.slice(maskEnd));
-        activeHtmlBlock = null;
-        prevAllowsIndentedCode = true;
+        const tail = maskTrailingHtmlComments(line, maskEnd, info.quoteDepth);
+        blockMaskedLines.push(' '.repeat(maskEnd) + tail.maskedLine);
+        activeHtmlBlock = tail.openedHtmlBlock;
+        prevAllowsIndentedCode = tail.openedHtmlBlock === null;
       } else {
         blockMaskedLines.push(' '.repeat(line.length));
       }
@@ -1556,7 +1625,12 @@ export function maskMarkdownInternal(
     if (activeIndentedCode) {
       const indentThreshold = currentListIndent() + 4;
       const afterQ = info.afterQuotes;
-      if (afterQ.trim() === '' || countLeadingSpaces(afterQ) >= indentThreshold || /^ {0,3}\t/.test(afterQ)) {
+      // CommonMark §2.2：Tab 僅等同 4 欄，位於縮排門檻 > 4 的清單項目內時不可無條件延續縮排程式碼區塊。
+      if (
+        afterQ.trim() === ''
+        || countLeadingSpaces(afterQ) >= indentThreshold
+        || (currentListIndent() === 0 && /^ {0,3}\t/.test(afterQ))
+      ) {
         codeBlockLineFlags[lineIdx] = 1;
         if (activeIndentedCode.block) {
           activeIndentedCode.block.push({
@@ -1572,31 +1646,9 @@ export function maskMarkdownInternal(
     }
 
     // 追蹤巢狀清單內容縮排堆疊，避免 >= 8 空白縮排的巢狀清單圍欄被誤判為段落內的反引號或漏遮罩後續內容。
-    if (info.afterQuotes.trim() !== '') {
-      const quoteLeadSpaces = countLeadingSpaces(info.afterQuotes);
-      while (listIndentStack.length > 0 && quoteLeadSpaces < currentListIndent()) {
-        listIndentStack.pop();
-      }
-    }
-    let markerStart = info.afterQuotesOffset;
-    let peeledAnyList = false;
-    let curListIndent = currentListIndent();
-    while (listIndentStack.length < 64) {
-      const rest = line.slice(markerStart);
-      const lead = countLeadingSpaces(rest);
-      const relOffset = peeledAnyList ? 0 : curListIndent;
-      if (lead < relOffset || lead > relOffset + 3) break;
-      const afterLead = rest.slice(lead);
-      if (THEMATIC_BREAK_RE.test(afterLead)) break;
-      const lm = /^(?:[-+*]|\d{1,9}[.)])([ \t]+)/.exec(afterLead);
-      if (!lm) break;
-      const markerAbsEnd = markerStart + lead + lm[0].length;
-      curListIndent = markerAbsEnd - info.afterQuotesOffset;
-      listIndentStack.push(curListIndent);
-      markerStart = markerAbsEnd;
-      peeledAnyList = true;
-    }
-    const listContentIndent = currentListIndent();
+    const listState = advanceListIndentStack(line, info, listIndentStack, listQuoteDepth);
+    listQuoteDepth = listState.listQuoteDepth;
+    const { markerStart, peeledAnyList, listContentIndent } = listState;
     if (peeledAnyList) {
       prevAllowsIndentedCode = false;
     }
@@ -1613,10 +1665,15 @@ export function maskMarkdownInternal(
       const closeIdx = line.indexOf('-->', commentStart + 2);
       if (closeIdx !== -1) {
         const maskEnd = closeIdx + 3;
+        const tail = maskTrailingHtmlComments(line, maskEnd, info.quoteDepth);
         blockMaskedLines.push(
-          line.slice(0, commentStart) + ' '.repeat(maskEnd - commentStart) + line.slice(maskEnd),
+          line.slice(0, commentStart) + ' '.repeat(maskEnd - commentStart) + tail.maskedLine,
         );
-        prevAllowsIndentedCode = true;
+        if (tail.openedHtmlBlock) {
+          activeHtmlBlock = tail.openedHtmlBlock;
+        } else {
+          prevAllowsIndentedCode = true;
+        }
       } else {
         activeHtmlBlock = { quoteDepth: info.quoteDepth };
         blockMaskedLines.push(' '.repeat(line.length));
@@ -2032,17 +2089,27 @@ function scanTitleSegment(seg, startOffset, closeQ, isParen) {
   return 'unclosed';
 }
 
-function isPermittedTitleContinuationLine(line, expectedQuoteDepth) {
+function inspectRefContinuationLine(line, expectedQuoteDepth, activeListIndent) {
   const info = inspectLineContainers(line);
-  if (info.quoteDepth !== expectedQuoteDepth || info.listMarkerLen > 0) return null;
-  const cand = info.afterContainers;
+  if (info.quoteDepth !== expectedQuoteDepth) return null;
+  const afterQ = info.afterQuotes;
+  if (afterQ.trim() === '') return null;
+  if (countLeadingSpaces(afterQ) < activeListIndent) return null;
+  const cand = afterQ.slice(activeListIndent);
   if (cand.trim() === '') return null;
+  if (!THEMATIC_BREAK_RE.test(cand) && /^( {0,3})(?:[-+*]|\d{1,9}[.)])([ \t]+)/.test(cand)) return null;
+  return cand;
+}
+
+function isPermittedTitleContinuationLine(line, expectedQuoteDepth, activeListIndent = 0) {
+  const cand = inspectRefContinuationLine(line, expectedQuoteDepth, activeListIndent);
+  if (cand === null) return null;
   if (/^ {0,3}#{1,6}(?:[ \t]|$)/.test(cand)) return null;
   if (/^ {0,3}(?:[-*_][ \t]*){3,}$/.test(cand)) return null;
   return cand;
 }
 
-function resolveMultilineCommonMarkTitle(lines, startLineIdx, rawTitleStart, expectedQuoteDepth, noCloseCache) {
+function resolveMultilineCommonMarkTitle(lines, startLineIdx, rawTitleStart, expectedQuoteDepth, activeListIndent, noCloseCache) {
   const t = rawTitleStart.trimStart();
   if (t.length === 0) return { ok: false, endLineIdx: startLineIdx };
   const q = t[0];
@@ -2055,15 +2122,15 @@ function resolveMultilineCommonMarkTitle(lines, startLineIdx, rawTitleStart, exp
   if (firstStatus === 'invalid') return { ok: false, endLineIdx: startLineIdx };
 
   const cached = noCloseCache.get(closeQ);
-  if (cached && cached.depth === expectedQuoteDepth && startLineIdx < cached.untilLine) {
+  if (cached && cached.depth === expectedQuoteDepth && cached.listIndent === activeListIndent && startLineIdx < cached.untilLine) {
     return { ok: false, endLineIdx: startLineIdx };
   }
 
   // 逐行收集允許續接的 CommonMark title 行；若遇到中斷或 EOF 皆未出現結束符號，記錄快取確保全檔總掃描仍為 O(n)。
   for (let curIdx = startLineIdx + 1; curIdx < lines.length; curIdx += 1) {
-    const cand = isPermittedTitleContinuationLine(lines[curIdx], expectedQuoteDepth);
+    const cand = isPermittedTitleContinuationLine(lines[curIdx], expectedQuoteDepth, activeListIndent);
     if (cand === null) {
-      noCloseCache.set(closeQ, { depth: expectedQuoteDepth, untilLine: curIdx });
+      noCloseCache.set(closeQ, { depth: expectedQuoteDepth, listIndent: activeListIndent, untilLine: curIdx });
       return { ok: false, endLineIdx: startLineIdx };
     }
     const status = scanTitleSegment(cand, 0, closeQ, isParen);
@@ -2071,7 +2138,7 @@ function resolveMultilineCommonMarkTitle(lines, startLineIdx, rawTitleStart, exp
     if (status === 'invalid') return { ok: false, endLineIdx: startLineIdx };
   }
 
-  noCloseCache.set(closeQ, { depth: expectedQuoteDepth, untilLine: lines.length });
+  noCloseCache.set(closeQ, { depth: expectedQuoteDepth, listIndent: activeListIndent, untilLine: lines.length });
   return { ok: false, endLineIdx: startLineIdx };
 }
 
@@ -2125,7 +2192,7 @@ function parseRefDefinitionPrefix(raw) {
   return { target: dest, restTitle: rest.trimStart() };
 }
 
-function parseRefDefinitionWithLines(lines, refLineIdx, raw, expectedQuoteDepth, noCloseCache) {
+function parseRefDefinitionWithLines(lines, refLineIdx, raw, expectedQuoteDepth, activeListIndent, noCloseCache) {
   const parsed = parseRefDefinitionPrefix(raw);
   if (parsed === null) return null;
   if (parsed.restTitle === '') {
@@ -2136,6 +2203,7 @@ function parseRefDefinitionWithLines(lines, refLineIdx, raw, expectedQuoteDepth,
     refLineIdx,
     parsed.restTitle,
     expectedQuoteDepth,
+    activeListIndent,
     noCloseCache,
   );
   if (!titleRes.ok) return null;
@@ -2155,6 +2223,9 @@ export function extractMarkdownLinks(markdown) {
 
   const lines = masked.split('\n');
   const noCloseTitleCache = new Map();
+  // 與 maskMarkdownInternal 共用清單縮排堆疊，確保 `10.` 與巢狀清單（>= 4 空白）內的參考式連結定義皆可提取。
+  const listIndentStack = [];
+  let listQuoteDepth = 0;
   // CommonMark 規範：參考式連結定義 `[label]: url` 只能出現在段落起點（含清單項目起點、空白行、標題、分隔線或前一筆定義之後）。
   let canOpenRefDef = true;
 
@@ -2163,10 +2234,15 @@ export function extractMarkdownLinks(markdown) {
     const lineNumber = lineIdx + 1;
 
     const containers = inspectLineContainers(line);
-    if (containers.listMarkerLen > 0) {
+    const listState = advanceListIndentStack(line, containers, listIndentStack, listQuoteDepth);
+    listQuoteDepth = listState.listQuoteDepth;
+    if (listState.peeledAnyList) {
       canOpenRefDef = true;
     }
-    const candidate = containers.afterContainers;
+    const activeListIndent = listState.listContentIndent;
+    const candidate = listState.peeledAnyList
+      ? line.slice(listState.markerStart)
+      : containers.afterQuotes.slice(Math.min(countLeadingSpaces(containers.afterQuotes), activeListIndent));
     if (candidate.trim() === '') {
       canOpenRefDef = true;
     } else if (/^ {0,3}#{1,6}(?:[ \t]|$)/.test(candidate) || THEMATIC_BREAK_RE.test(candidate)) {
@@ -2181,19 +2257,21 @@ export function extractMarkdownLinks(markdown) {
             lineIdx,
             sameLineRest,
             containers.quoteDepth,
+            activeListIndent,
             noCloseTitleCache,
           );
           if (parsedSame !== null) {
             results.push({ line: lineNumber, rawTarget: parsedSame.target });
             lineIdx = parsedSame.endLineIdx;
             if (!parsedSame.hasInlineTitle && lineIdx + 1 < lines.length) {
-              const nextCand = isPermittedTitleContinuationLine(lines[lineIdx + 1], containers.quoteDepth);
+              const nextCand = isPermittedTitleContinuationLine(lines[lineIdx + 1], containers.quoteDepth, activeListIndent);
               if (nextCand !== null) {
                 const nextTitleRes = resolveMultilineCommonMarkTitle(
                   lines,
                   lineIdx + 1,
                   nextCand,
                   containers.quoteDepth,
+                  activeListIndent,
                   noCloseTitleCache,
                 );
                 if (nextTitleRes.ok) {
@@ -2206,13 +2284,10 @@ export function extractMarkdownLinks(markdown) {
             canOpenRefDef = false;
           }
         } else if (lineIdx + 1 < lines.length) {
-          // CommonMark §4.7：同行冒號後為空時（如 `[ref]:\n  missing.md`），檢查相同 blockquote 層級的下一行目的地與跨行標題。
-          const nextInfo = inspectLineContainers(lines[lineIdx + 1]);
-          const nextCand = nextInfo.afterContainers;
+          // CommonMark §4.7：同行冒號後為空時（如 `[ref]:\n  missing.md`），檢查相同 blockquote 與清單層級的下一行目的地與跨行標題。
+          const nextCand = inspectRefContinuationLine(lines[lineIdx + 1], containers.quoteDepth, activeListIndent);
           if (
-            nextInfo.quoteDepth === containers.quoteDepth
-            && nextInfo.listMarkerLen === 0
-            && nextCand.trim() !== ''
+            nextCand !== null
             && !/^ {0,3}#{1,6}(?:[ \t]|$)/.test(nextCand)
             && !THEMATIC_BREAK_RE.test(nextCand)
             && !/^ {0,3}(?:=+|-+)[ \t]*$/.test(nextCand)
@@ -2222,19 +2297,21 @@ export function extractMarkdownLinks(markdown) {
               lineIdx + 1,
               nextCand,
               containers.quoteDepth,
+              activeListIndent,
               noCloseTitleCache,
             );
             if (parsedNext !== null) {
               results.push({ line: lineNumber, rawTarget: parsedNext.target });
               lineIdx = parsedNext.endLineIdx;
               if (!parsedNext.hasInlineTitle && lineIdx + 1 < lines.length) {
-                const nextTitleCand = isPermittedTitleContinuationLine(lines[lineIdx + 1], containers.quoteDepth);
+                const nextTitleCand = isPermittedTitleContinuationLine(lines[lineIdx + 1], containers.quoteDepth, activeListIndent);
                 if (nextTitleCand !== null) {
                   const nextTitleRes = resolveMultilineCommonMarkTitle(
                     lines,
                     lineIdx + 1,
                     nextTitleCand,
                     containers.quoteDepth,
+                    activeListIndent,
                     noCloseTitleCache,
                   );
                   if (nextTitleRes.ok) {
@@ -2283,7 +2360,8 @@ export function extractMarkdownLinks(markdown) {
     if ((tag.tagName === 'a' || tag.tagName === 'img') && tag.attrs) {
       for (const attr of tag.attrs) {
         if (attr.name === 'href' || attr.name === 'src') {
-          results.push({ line: scanLine, rawTarget: attr.value.trim() });
+          // 標記原始 HTML 屬性來源，避免後續套用 CommonMark 反斜線去跳脫而放行字面 `\` 斷鏈。
+          results.push({ line: scanLine, rawTarget: attr.value.trim(), isHtml: true });
         }
       }
     }
@@ -2293,9 +2371,9 @@ export function extractMarkdownLinks(markdown) {
   return results;
 }
 
-// 先在未解碼字元參考前剝離真實的 URL `?query` 與 `#fragment`（跳過 `&#NN;` / `&#xHH;` 數值字元參考與 `\#` / `\?` 跳脫），避免 `foo&#35;bar.md` 解碼後被 `.split('#')` 誤截斷成 `foo`。
-function stripRawQueryAndFragment(rawTarget) {
-  const escMask = computeEscapedMaskRange(rawTarget, 0, rawTarget.length);
+// 先在未解碼字元參考前剝離真實的 URL `?query` 與 `#fragment`（跳過 `&#NN;` / `&#xHH;` 數值字元參考與 Markdown 的 `\#` / `\?` 跳脫），避免 `foo&#35;bar.md` 解碼後被 `.split('#')` 誤截斷成 `foo`。
+function stripRawQueryAndFragment(rawTarget, honorBackslashEscapes = true) {
+  const escMask = honorBackslashEscapes ? computeEscapedMaskRange(rawTarget, 0, rawTarget.length) : null;
   for (let i = 0; i < rawTarget.length; i += 1) {
     if (escMask !== null && escMask[i] === 1) continue;
     const ch = rawTarget[i];
@@ -2353,8 +2431,10 @@ function checkRelativeLinksForFile({ rawRoot, rootReal, mdFile, dirEntriesCache 
       continue;
     }
 
-    // 先以字元參考與標點反斜線還原後的值檢測協定（例如 `&#x68;ttps://...` 或 `&#x66;ile:///...`），避免把外部連結誤當成相對檔案路徑。
-    const schemeProbe = unescapeCommonMarkPunctuation(decodeHtmlCharRefs(rawTarget)).trim();
+    // 先以字元參考（非 HTML 連結另含 CommonMark 反斜線還原）後的值檢測協定，避免 HTML 的 `https\://` 被誤放行。
+    const isHtml = Boolean(item.isHtml);
+    const decodedProbe = decodeHtmlCharRefs(rawTarget);
+    const schemeProbe = (isHtml ? decodedProbe : unescapeCommonMarkPunctuation(decodedProbe)).trim();
     if (/^\/\/[^/\s]/.test(schemeProbe)) {
       continue;
     }
@@ -2387,7 +2467,7 @@ function checkRelativeLinksForFile({ rawRoot, rootReal, mdFile, dirEntriesCache 
       continue;
     }
 
-    const withoutAnchorRaw = stripRawQueryAndFragment(rawTarget).trim();
+    const withoutAnchorRaw = stripRawQueryAndFragment(rawTarget, !isHtml).trim();
     if (withoutAnchorRaw === '') {
       continue;
     }
@@ -2397,8 +2477,8 @@ function checkRelativeLinksForFile({ rawRoot, rootReal, mdFile, dirEntriesCache 
       continue;
     }
 
-    // 先還原 CommonMark 標點反斜線跳脫（如 `foo\(1\).md` -> `foo(1).md`），再進行 URI 解碼與路徑正規化。
-    const unescapedTarget = unescapeCommonMarkPunctuation(htmlDecodedTarget);
+    // 僅針對 Markdown 連結還原 CommonMark 標點反斜線跳脫（如 `foo\(1\).md` -> `foo(1).md`）；HTML 屬性保留字面 `\` 交由後方拒絕。
+    const unescapedTarget = isHtml ? htmlDecodedTarget : unescapeCommonMarkPunctuation(htmlDecodedTarget);
 
     let decodedPath;
     try {
@@ -2631,11 +2711,13 @@ const REGEX_PREFIX_KEYWORDS = new Set([
   'in', 'instanceof', 'new', 'of', 'else', 'do',
 ]);
 
+const STATEMENT_HEADER_KEYWORDS = new Set(['if', 'while', 'for', 'with']);
+
 function stripTsCommentsAndStrings(tsSource) {
-  // 單趟線性剝離註解、字串、樣板字串（追蹤 `${...}` 巢狀大括號）與表達式位置的正則字面值（避免 `/"/` 吞沒後續測試定義）。
+  // 單趟線性剝離註解、字串、樣板字串（追蹤 `${...}` 巢狀大括號）與表達式位置的正則字面值（含 `if (...) /.../`，避免 `/"/` 吞沒後續測試定義）。
   const chunks = [];
   const len = tsSource.length;
-  const modeStack = [{ kind: 'code', braceDepth: 0 }];
+  const modeStack = [{ kind: 'code', braceDepth: 0, parenStack: [], prevWord: '', afterDot: false }];
   let canStartRegex = true;
   let i = 0;
 
@@ -2651,7 +2733,7 @@ function stripTsCommentsAndStrings(tsSource) {
       }
       if (ch === '$' && i + 1 < len && tsSource[i + 1] === '{') {
         chunks.push('(');
-        modeStack.push({ kind: 'code', braceDepth: 0, closesTemplate: true });
+        modeStack.push({ kind: 'code', braceDepth: 0, parenStack: [], prevWord: '', afterDot: false, closesTemplate: true });
         canStartRegex = true;
         i += 2;
         continue;
@@ -2708,6 +2790,8 @@ function stripTsCommentsAndStrings(tsSource) {
       if (closed) {
         chunks.push(' ');
         canStartRegex = false;
+        top.prevWord = '';
+        top.afterDot = false;
         i = j;
         continue;
       }
@@ -2730,11 +2814,15 @@ function stripTsCommentsAndStrings(tsSource) {
         i += 1;
       }
       canStartRegex = false;
+      top.prevWord = '';
+      top.afterDot = false;
       continue;
     }
     if (ch === '`') {
       chunks.push(' ');
-      modeStack.push({ kind: 'template', braceDepth: 0 });
+      top.prevWord = '';
+      top.afterDot = false;
+      modeStack.push({ kind: 'template', braceDepth: 0, parenStack: [], prevWord: '', afterDot: false });
       i += 1;
       continue;
     }
@@ -2742,6 +2830,8 @@ function stripTsCommentsAndStrings(tsSource) {
       top.braceDepth += 1;
       chunks.push(ch);
       canStartRegex = true;
+      top.prevWord = '';
+      top.afterDot = false;
       i += 1;
       continue;
     }
@@ -2755,6 +2845,8 @@ function stripTsCommentsAndStrings(tsSource) {
       if (top.braceDepth > 0) top.braceDepth -= 1;
       chunks.push(ch);
       canStartRegex = true;
+      top.prevWord = '';
+      top.afterDot = false;
       i += 1;
       continue;
     }
@@ -2770,6 +2862,13 @@ function stripTsCommentsAndStrings(tsSource) {
       const word = tsSource.slice(startWord, i);
       chunks.push(word);
       canStartRegex = REGEX_PREFIX_KEYWORDS.has(word);
+      if (top.afterDot) {
+        top.prevWord = '';
+        top.afterDot = false;
+      } else {
+        // 支援 `for await (...)` 與 `if/while/for/with (...)` 後方直接出現正則字面值。
+        top.prevWord = word === 'await' && top.prevWord === 'for' ? 'for' : word;
+      }
       continue;
     }
     if (/\d/.test(ch)) {
@@ -2778,22 +2877,47 @@ function stripTsCommentsAndStrings(tsSource) {
       while (i < len && /[\w.]/.test(tsSource[i])) i += 1;
       chunks.push(tsSource.slice(startNum, i));
       canStartRegex = false;
+      top.prevWord = '';
+      top.afterDot = false;
       continue;
     }
-    if (ch === ')' || ch === ']') {
+    if (ch === '(') {
+      top.parenStack.push(STATEMENT_HEADER_KEYWORDS.has(top.prevWord));
+      chunks.push(ch);
+      canStartRegex = true;
+      top.prevWord = '';
+      top.afterDot = false;
+      i += 1;
+      continue;
+    }
+    if (ch === ')') {
+      chunks.push(ch);
+      canStartRegex = top.parenStack.length > 0 ? top.parenStack.pop() : false;
+      top.prevWord = '';
+      top.afterDot = false;
+      i += 1;
+      continue;
+    }
+    if (ch === ']') {
       chunks.push(ch);
       canStartRegex = false;
+      top.prevWord = '';
+      top.afterDot = false;
       i += 1;
       continue;
     }
     if ((ch === '+' && next === '+') || (ch === '-' && next === '-')) {
       chunks.push(ch, next);
       canStartRegex = false;
+      top.prevWord = '';
+      top.afterDot = false;
       i += 2;
       continue;
     }
     chunks.push(ch);
     canStartRegex = true;
+    top.prevWord = '';
+    top.afterDot = ch === '.';
     i += 1;
   }
   return chunks.join('');
@@ -2919,18 +3043,18 @@ function parseAuthoritativeBenchmark(benchFile, testFile, findings, locale) {
   return latestTotal;
 }
 
-// 限制數字長度 `{1,16}` 與間距上限 `{0,240}`，避免在超長連續數字字串上發生二次方正則回溯。
+// 限制數字長度 `{1,16}` 與間距上限 `{0,240}`，支援千分位逗號與多位數輪次，避免超長連續數字字串觸發二次方回溯。
 function isHistoricalBenchmarkClause(clauseText, docLocale) {
   if (docLocale === 'zh') {
-    if (/(?:一路修補至|修補至|目前達|累計達)[ \t]{0,16}\*{0,2}[ \t]{0,16}\d{1,16}\/\d{1,16}/.test(clauseText)) return false;
-    if (clauseText.includes('全數通過') && /\d{1,16}\/\d{1,16}[^，、；。]{0,240}全數通過/.test(clauseText)) return false;
-    return /(?:第[ \t]{0,4}[1-9](?:[ \t]{0,4}[/／–-][ \t]{0,4}[1-9])?[ \t]{0,4}(?:輪|波)|(?:Round|Wave)s?[ \t]{1,4}[1-9])/i.test(clauseText);
+    if (/(?:一路修補至|修補至|目前達|累計達)[ \t]{0,16}\*{0,2}[ \t]{0,16}\d[\d,]{0,15}\/\d[\d,]{0,15}/.test(clauseText)) return false;
+    if (clauseText.includes('全數通過') && /\d[\d,]{0,15}\/\d[\d,]{0,15}[^，、；。]{0,240}全數通過/.test(clauseText)) return false;
+    return /(?:第[ \t]{0,4}[1-9]\d{0,2}(?:[ \t]{0,4}[/／–-][ \t]{0,4}[1-9]\d{0,2})?[ \t]{0,4}(?:輪|波)|(?:Round|Wave)s?[ \t]{1,4}[1-9]\d{0,2})/i.test(clauseText);
   }
-  if (/\b(?:up[ \t]+to|currently|now|reaching)[ \t]{1,16}\*{0,2}\d{1,16}\/\d{1,16}/i.test(clauseText)) return false;
-  if (/passing[ \t]+adversarial/i.test(clauseText) && /\d{1,16}\/\d{1,16}[^,;.]{0,240}\bpassing[ \t]+adversarial\b/i.test(clauseText)) {
+  if (/\b(?:up[ \t]+to|currently|now|reaching)[ \t]{1,16}\*{0,2}\d[\d,]{0,15}\/\d[\d,]{0,15}/i.test(clauseText)) return false;
+  if (/passing[ \t]+adversarial/i.test(clauseText) && /\d[\d,]{0,15}\/\d[\d,]{0,15}(?:[^,;.]|(?<=\d),(?=\d)){0,240}\bpassing[ \t]+adversarial\b/i.test(clauseText)) {
     return false;
   }
-  return /\b(?:Round|Wave)s?[ \t]{1,4}[1-9](?:[ \t]{0,4}[/–-][ \t]{0,4}[1-9])?\b/i.test(clauseText);
+  return /\b(?:Round|Wave)s?[ \t]{1,4}[1-9]\d{0,2}(?:[ \t]{0,4}[/–-][ \t]{0,4}[1-9]\d{0,2})?\b/i.test(clauseText);
 }
 
 function checkReadmeBenchmarkClaims({ readmeFile, docLocale, authoritativeTotal, findings, locale }) {
@@ -3279,7 +3403,8 @@ function parseActionInputs(actionFile) {
         childIndent = ind;
       }
       if (ind === childIndent) {
-        const keyMatch = /^(?:"([A-Za-z0-9_-]+)"|'([A-Za-z0-9_-]+)'|([A-Za-z0-9_-]+))[ \t]*:[ \t]*(?:#.*)?$/.exec(line.slice(ind));
+        // 支援行內 flow mapping 輸入宣告（如 `mode: { description: m }`）與引號鍵名，同時仍排除 `http://...` 等無空白裸冒號。
+        const keyMatch = /^(?:(?:"([A-Za-z0-9_-]+)"|'([A-Za-z0-9_-]+)')[ \t]*:|([A-Za-z0-9_-]+)[ \t]*:(?=$|[ \t#]))/.exec(line.slice(ind));
         if (keyMatch) {
           inputs.add(keyMatch[1] ?? keyMatch[2] ?? keyMatch[3]);
         }
@@ -3496,7 +3621,7 @@ function checkActionYamlWithBlocks(entries, relPath, actionInputs, findings, loc
         }
         return;
       }
-      if (/^run:[ \t]*[|>][+-]?[ \t]*(?:#.*)?$/.test(keyText)) {
+      if (/^run:[ \t]*[|>](?:[+-]?[1-9]?|[1-9][+-]?)[ \t]*(?:#.*)?$/.test(keyText)) {
         inRunScalar = true;
         runScalarIndent = keyIndent;
       }
@@ -3510,6 +3635,12 @@ function checkActionYamlWithBlocks(entries, relPath, actionInputs, findings, loc
     while (j < entries.length) {
       const subEntry = entries[j];
       const sub = subEntry.text;
+      // flow mapping 引號內若出現空白行或以 `#` 開頭的續行，不可當作註解略過或依縮排中斷，否則引號狀態會卡死並漏檢後續輸入鍵。
+      if (flowWithState?.quote) {
+        inspectStepKeyLine(sub, subEntry.line, 0);
+        j += 1;
+        continue;
+      }
       if (sub.trim() === '' || /^[ \t]*#/.test(sub)) {
         j += 1;
         continue;
@@ -3584,7 +3715,7 @@ function tokenizeShellArgs(text) {
       i += 1;
       continue;
     }
-    if (ch === '<' || ch === '>') {
+    if (ch === '<' || ch === '>' || (ch === '&' && text[i + 1] === '>')) {
       // 文件範例常見 `<PR>`、`<HEAD_SHA>`、`<40-char SHA>` 等佔位權杖：不可誤判為 shell `<` 重導向而丟失帶值旗標的值；真正的 `<in.txt >out.txt` 或 `<in.txt>/dev/null` 仍視為重導向略過。
       if (ch === '<' && !inToken && text[i + 1] !== '<' && text[i + 1] !== '&' && text[i + 1] !== '>') {
         const placeholderMatch = /^<[^ \t<>|\r\n;&](?:[^<>|\r\n;&]{0,126}[^ \t<>|\r\n;&])?>(?=$|[\s`|;&)])/.exec(text.slice(i, i + 132));
@@ -3594,17 +3725,17 @@ function tokenizeShellArgs(text) {
           continue;
         }
       }
-      // 丟棄緊鄰重導向運算子前的純數字 fd 前綴（例如 `2>&1` / `2>/dev/null` 中的 `2`），並略過重導向運算子與目標權杖。
-      if (inToken && !/^\d+$/.test(current)) {
+      // 丟棄緊鄰 `<`/`>` 重導向運算子前的純數字 fd 前綴（例如 `2>&1` / `2>/dev/null` 中的 `2`）；`&>` 不收 fd 前綴。
+      if (inToken && (ch === '&' || !/^\d+$/.test(current))) {
         tokens.push(current);
       }
       current = '';
       inToken = false;
       const op3 = text.slice(i, i + 3);
       const op2 = text.slice(i, i + 2);
-      if (op3 === '<<<' || op3 === '<<-') {
+      if (op3 === '<<<' || op3 === '<<-' || op3 === '&>>') {
         i += 3;
-      } else if (op2 === '>>' || op2 === '>&' || op2 === '<>' || op2 === '<<' || op2 === '<&') {
+      } else if (op2 === '>>' || op2 === '>&' || op2 === '<>' || op2 === '<<' || op2 === '<&' || op2 === '&>') {
         i += 2;
         if (op2 === '>&' || op2 === '<&') {
           while (i < text.length && (text[i] === ' ' || text[i] === '\t')) i += 1;
@@ -3861,7 +3992,18 @@ function splitShellCommandEntries(entries) {
         }
         continue;
       }
-      if (ch === '|' || ch === '&' || ch === ';' || ch === '\n') {
+      if (ch === '&') {
+        const prevUnescaped = i > 0 && lastEscapedAt !== i - 1 ? text[i - 1] : '';
+        const nextCh = i + 1 < text.length ? text[i + 1] : '';
+        // 保留 `2>&1`、`>&2`、`<&0`、`&>file`、`&>>file` 重導向中的 `&`，避免誤切命令而漏檢後方旗標或誤判前一個帶值旗標。
+        if (prevUnescaped === '>' || prevUnescaped === '<' || (nextCh === '>' && prevUnescaped !== '&')) {
+          recordChar(top, ch, curLine);
+          continue;
+        }
+        flushFrame(top, curLine);
+        continue;
+      }
+      if (ch === '|' || ch === ';' || ch === '\n') {
         flushFrame(top, curLine);
         continue;
       }
@@ -4358,13 +4500,14 @@ function extractYamlRunCommandsFromEntries(entries, baseBlockId = 0) {
     const rm = /^([ \t]*(?:-[ \t]+)?)run:[ \t]*(.*)$/.exec(line);
     if (rm) {
       const rest = rm[2].trim();
-      const blockHeader = /^([|>])(?:[+-]?[1-9]?|[1-9][+-]?)[ \t]*(?:#.*)?$/.exec(rest);
+      const blockHeader = /^([|>])(?:[+-]?([1-9])?|([1-9])[+-]?)[ \t]*(?:#.*)?$/.exec(rest);
       if (blockHeader) {
         inRunBlock = true;
         isFoldedRunBlock = blockHeader[1] === '>';
-        // 以 `run:` 鍵名的起始欄位（而非序列 `-` 的欄位）作為區塊純量基準縮排，防止 `- run: |` 後方的同層 `env:` 被誤併入腳本。
+        // 以 `run:` 鍵名的起始欄位（而非序列 `-` 的欄位）作為基準縮排；若有明確縮排指示字元（如 `>2`、`|-2`）則直接依 YAML 1.2 §8.1.1.1 計算。
         runIndent = rm[1].length;
-        blockIndent = -1;
+        const indentIndicator = blockHeader[2] ?? blockHeader[3];
+        blockIndent = indentIndicator ? runIndent + Number(indentIndicator) : -1;
         prevWasMoreIndented = false;
         prevFoldedEndWasBase = false;
         pendingBlankLines.length = 0;
@@ -4490,6 +4633,39 @@ function extractBunRunTarget(afterRunText) {
   return null;
 }
 
+function collectActionYamlBlocks(collectedCodeBlocks, collectedCodeBlockLangs, depth = 0) {
+  // 與 collectMarkdownCommandSnippets 一致，遞迴展開 markdown/md 圍欄內的巢狀 yaml 區塊（深度上限 2）並映射回原始行號。
+  const yamlBlocks = [];
+  for (let bIdx = 0; bIdx < collectedCodeBlocks.length; bIdx += 1) {
+    const block = collectedCodeBlocks[bIdx];
+    const lang = collectedCodeBlockLangs[bIdx] ?? '';
+    if (YAML_FENCE_LANGS.has(lang) || lang === '') {
+      yamlBlocks.push(block);
+    } else if (MARKDOWN_FENCE_LANGS.has(lang) && depth < 2 && block.length > 0) {
+      const innerArtifacts = extractMarkdownCodeArtifacts(block.map((b) => b.text).join('\n'));
+      const innerBlocks = collectActionYamlBlocks(
+        innerArtifacts.collectedCodeBlocks,
+        innerArtifacts.collectedCodeBlockLangs,
+        depth + 1,
+      );
+      for (const innerBlock of innerBlocks) {
+        yamlBlocks.push(innerBlock.map((entry) => ({
+          line: block[entry.line - 1]?.line ?? block[0].line,
+          text: entry.text,
+        })));
+      }
+    }
+  }
+  return yamlBlocks;
+}
+
+function isDynamicLocaleValue(val) {
+  // 允許 shell 變數、Actions 表達式、命令替換占位符與 `<LOCALE>` 佔位符，避免誤報合法範例同時持續拒絕靜態無效語系（如 `fr`）。
+  return val.includes('__CMD_SUB__')
+    || /\$(?:[A-Za-z_@*#?$!0-9]|\{)/.test(val)
+    || /^<[^<>]+>$/.test(val);
+}
+
 function checkCommandAndActionReferences({ rawRoot, files, byRelPath, findings, locale }) {
   const pkgResult = parsePackageScripts(byRelPath.get('package.json') ?? null);
   const cliResult = parseCliSurface(byRelPath.get('src/cli.ts') ?? null);
@@ -4544,8 +4720,8 @@ function checkCommandAndActionReferences({ rawRoot, files, byRelPath, findings, 
   });
 
   const bunRunPrefixRe = /\bbun[ \t]+run[ \t]+/g;
-  // `splitShellCommandEntries` 已將引號外換行切為獨立區段；此處在遮罩字串上比對呼叫前綴與子指令，再從原始 cmdSegment 切片保留引號與換行參數。
-  const cliInvokeRe = /(?:^|[\s`$(])(?:(?:npx|bunx)[ \t]+reviewlatch(?:@[^\s`|;&)]+)?|reviewlatch|(?:bun|node)(?:[ \t]+--no-env-file)?[ \t]+(?:\S+\/)?(?:src\/cli\.ts|dist\/cli\.mjs))[ \t]+(--?[A-Za-z0-9_=-]+|[A-Za-z][A-Za-z0-9_-]*)(?=$|[\s`|;&)])/g;
+  // `splitShellCommandEntries` 已將引號外換行切為獨立區段；支援 `bun run [--no-env-file] src/cli.ts` 與 `npx`/`bunx` 常見前綴旗標。
+  const cliInvokeRe = /(?:^|[\s`$(])(?:(?:npx|bunx)(?:[ \t]+(?:-y|--yes|--bun)){0,4}[ \t]+reviewlatch(?:@[^\s`|;&)]+)?|reviewlatch|(?:bun(?:[ \t]+--no-env-file[ \t]+run|[ \t]+run(?:[ \t]+--no-env-file)?|[ \t]+--no-env-file)?|node(?:[ \t]+--no-env-file)?)[ \t]+(?:\S+\/)?(?:src\/cli\.ts|dist\/cli\.mjs))[ \t]+(--?[A-Za-z0-9_=-]+|[A-Za-z][A-Za-z0-9_-]*)(?=$|[\s`|;&)])/g;
 
   for (const fileObj of docTargets) {
     const isMarkdown = fileObj.relPath.endsWith('.md');
@@ -4556,11 +4732,9 @@ function checkCommandAndActionReferences({ rawRoot, files, byRelPath, findings, 
       const yamlEntries = rawText.split('\n').map((text, idx) => ({ line: idx + 1, text }));
       commandRefsChecked += checkActionYamlWithBlocks(yamlEntries, fileObj.relPath, actionInputs, findings, locale);
     } else if (actionInputs && mdArtifacts) {
-      for (let bIdx = 0; bIdx < mdArtifacts.collectedCodeBlocks.length; bIdx += 1) {
-        const lang = mdArtifacts.collectedCodeBlockLangs[bIdx] ?? '';
-        if (YAML_FENCE_LANGS.has(lang) || lang === '') {
-          commandRefsChecked += checkActionYamlWithBlocks(mdArtifacts.collectedCodeBlocks[bIdx], fileObj.relPath, actionInputs, findings, locale);
-        }
+      const yamlBlocks = collectActionYamlBlocks(mdArtifacts.collectedCodeBlocks, mdArtifacts.collectedCodeBlockLangs);
+      for (const yamlBlock of yamlBlocks) {
+        commandRefsChecked += checkActionYamlWithBlocks(yamlBlock, fileObj.relPath, actionInputs, findings, locale);
       }
     }
 
@@ -4643,7 +4817,7 @@ function checkCommandAndActionReferences({ rawRoot, files, byRelPath, findings, 
                     params: { flag: tok, subcommand },
                   }, locale);
                 } else {
-                  if (!isSupportedLocale(nextVal)) {
+                  if (!isDynamicLocaleValue(nextVal) && !isSupportedLocale(nextVal)) {
                     pushFinding(findings, {
                       code: 'DOC_CLI_DRIFT',
                       messageKey: 'docCliFlagDrift',
@@ -4704,7 +4878,7 @@ function checkCommandAndActionReferences({ rawRoot, files, byRelPath, findings, 
                     params: { flag: tok, subcommand },
                   }, locale);
                 } else {
-                  if (tok === '--locale' && !isSupportedLocale(nextVal)) {
+                  if (tok === '--locale' && !isDynamicLocaleValue(nextVal) && !isSupportedLocale(nextVal)) {
                     pushFinding(findings, {
                       code: 'DOC_CLI_DRIFT',
                       messageKey: 'docCliFlagDrift',

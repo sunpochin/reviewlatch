@@ -123,7 +123,8 @@ function mapGitHubCheckConclusion(rawStatus: unknown, rawConclusion: unknown): s
   if (status === 'QUEUED' || status === 'IN_PROGRESS' || status === 'WAITING' || status === 'REQUESTED' || status === 'PENDING') {
     return 'PENDING';
   }
-  if (typeof rawConclusion === 'string' && /^[A-Za-z_]+$/.test(rawConclusion)) {
+  // 僅在 Check Run 明確處於 COMPLETED 狀態時採信 conclusion，防止非完成狀態夾帶殘留 conclusion 被誤判為通過。
+  if (status === 'COMPLETED' && typeof rawConclusion === 'string' && /^[A-Za-z_]+$/.test(rawConclusion)) {
     return rawConclusion.toUpperCase();
   }
   return 'UNKNOWN';
@@ -406,7 +407,11 @@ export class GitHubAppClient {
       );
       for (const rawPr of rows) {
         const pr = object(rawPr, 'pr');
-        if (pr.state === 'open') {
+        if (pr.state !== 'open') continue;
+        const headObj = object(pr.head, 'pr.head');
+        const prHeadSha = sha(headObj.sha, 'pr.head.sha');
+        // GitHub /commits/{sha}/pulls 亦會回傳將 targetSha 視為歷史祖先提交的開放 PR；必須確認當前 head.sha 完全相符，絕不可拿新 HEAD 快照去放行舊 commit。
+        if (prHeadSha === targetSha) {
           seen.add(integer(pr.number, 'pr.number', 1));
         }
       }
@@ -499,6 +504,69 @@ export class GitHubAppClient {
 
   public async getRestJson(restPath: string, token: string): Promise<unknown> {
     return await this.requestJson('GET', restPath, token);
+  }
+
+  public async listCombinedChecksForCommit(repoFullName: string, headSha: string, token: string): Promise<Check[]> {
+    const repo = validateRepositoryPath('github', repoFullName);
+    const targetSha = sha(headSha, 'headSha');
+    const authToken = nonBlankString(token, 'token');
+    const [checkRuns, commitStatuses] = await Promise.all([
+      this.fetchCheckRunsForCommit(repo, targetSha, authToken),
+      this.fetchCommitStatusesForCommit(repo, targetSha, authToken),
+    ]);
+    return [...checkRuns, ...commitStatuses];
+  }
+
+  private async fetchCheckRunsForCommit(repo: string, headSha: string, token: string): Promise<Check[]> {
+    const checks: Check[] = [];
+    for (let page = 1; page <= MAX_PAGINATION_PAGES; page++) {
+      const wrap = object(
+        await this.getRestJson(`/repos/${repo}/commits/${headSha}/check-runs?per_page=100&filter=latest&page=${page}`, token),
+        'check_runs',
+      );
+      const totalCount = typeof wrap.total_count === 'number' ? integer(wrap.total_count, 'check_runs.total_count', 0) : null;
+      const rows = array(wrap.check_runs, 'check_runs.check_runs');
+      for (const rawCr of rows) {
+        const cr = object(rawCr, 'check_run');
+        const appObj = isPlainObject(cr.app) ? cr.app : null;
+        const appId = appObj && typeof appObj.id === 'number' ? integer(appObj.id, 'check_run.app.id', 1) : null;
+        checks.push({
+          name: nonBlankString(cr.name, 'check_run.name'),
+          state: mapGitHubCheckConclusion(cr.status, cr.conclusion),
+          appId,
+        });
+      }
+      if (rows.length < 100) {
+        if (totalCount !== null && checks.length < totalCount) throw new OperationError('github');
+        return checks;
+      }
+    }
+    throw new OperationError('github');
+  }
+
+  private async fetchCommitStatusesForCommit(repo: string, headSha: string, token: string): Promise<Check[]> {
+    const checks: Check[] = [];
+    for (let page = 1; page <= MAX_PAGINATION_PAGES; page++) {
+      const wrap = object(
+        await this.getRestJson(`/repos/${repo}/commits/${headSha}/status?per_page=100&page=${page}`, token),
+        'commit_status',
+      );
+      const totalCount = typeof wrap.total_count === 'number' ? integer(wrap.total_count, 'commit_status.total_count', 0) : null;
+      const rows = array(wrap.statuses, 'commit_status.statuses');
+      for (const rawSt of rows) {
+        const st = object(rawSt, 'status');
+        checks.push({
+          name: nonBlankString(st.context, 'status.context'),
+          state: mapGitHubStatusState(st.state),
+          appId: null,
+        });
+      }
+      if (rows.length < 100) {
+        if (totalCount !== null && checks.length < totalCount) throw new OperationError('github');
+        return checks;
+      }
+    }
+    throw new OperationError('github');
   }
 }
 
@@ -614,58 +682,6 @@ class GitHubAppForgeReader implements AsyncForgeReader {
     throw new OperationError('github');
   }
 
-  private async fetchCheckRuns(repo: string, headSha: string, token: string): Promise<Check[]> {
-    const checks: Check[] = [];
-    for (let page = 1; page <= MAX_PAGINATION_PAGES; page++) {
-      const wrap = object(
-        await this.client.getRestJson(`/repos/${repo}/commits/${headSha}/check-runs?per_page=100&filter=latest&page=${page}`, token),
-        'check_runs',
-      );
-      const totalCount = typeof wrap.total_count === 'number' ? integer(wrap.total_count, 'check_runs.total_count', 0) : null;
-      const rows = array(wrap.check_runs, 'check_runs.check_runs');
-      for (const rawCr of rows) {
-        const cr = object(rawCr, 'check_run');
-        const appObj = isPlainObject(cr.app) ? cr.app : null;
-        const appId = appObj && typeof appObj.id === 'number' ? integer(appObj.id, 'check_run.app.id', 1) : null;
-        checks.push({
-          name: nonBlankString(cr.name, 'check_run.name'),
-          state: mapGitHubCheckConclusion(cr.status, cr.conclusion),
-          appId,
-        });
-      }
-      if (rows.length < 100) {
-        if (totalCount !== null && checks.length < totalCount) throw new OperationError('github');
-        return checks;
-      }
-    }
-    throw new OperationError('github');
-  }
-
-  private async fetchCommitStatuses(repo: string, headSha: string, token: string): Promise<Check[]> {
-    const checks: Check[] = [];
-    for (let page = 1; page <= MAX_PAGINATION_PAGES; page++) {
-      const wrap = object(
-        await this.client.getRestJson(`/repos/${repo}/commits/${headSha}/status?per_page=100&page=${page}`, token),
-        'commit_status',
-      );
-      const totalCount = typeof wrap.total_count === 'number' ? integer(wrap.total_count, 'commit_status.total_count', 0) : null;
-      const rows = array(wrap.statuses, 'commit_status.statuses');
-      for (const rawSt of rows) {
-        const st = object(rawSt, 'status');
-        checks.push({
-          name: nonBlankString(st.context, 'status.context'),
-          state: mapGitHubStatusState(st.state),
-          appId: null,
-        });
-      }
-      if (rows.length < 100) {
-        if (totalCount !== null && checks.length < totalCount) throw new OperationError('github');
-        return checks;
-      }
-    }
-    throw new OperationError('github');
-  }
-
   public async collectSnapshot(
     target: string,
     number: number,
@@ -680,16 +696,14 @@ class GitHubAppForgeReader implements AsyncForgeReader {
 
     const [
       reviewRows,
-      checkRuns,
-      commitStatuses,
+      checks,
       pullCommentRows,
       issueCommentRows,
       timelineRows,
       threads,
     ] = await Promise.all([
       this.fetchPaginatedRestArray(`/repos/${repo}/pulls/${prNumber}/reviews`, this.token, 'reviews'),
-      this.fetchCheckRuns(repo, rev1.head, this.token),
-      this.fetchCommitStatuses(repo, rev1.head, this.token),
+      this.client.listCombinedChecksForCommit(repo, rev1.head, this.token),
       this.fetchPaginatedRestArray(`/repos/${repo}/pulls/${prNumber}/comments`, this.token, 'pull_comments'),
       this.fetchPaginatedRestArray(`/repos/${repo}/issues/${prNumber}/comments`, this.token, 'issue_comments'),
       this.fetchPaginatedRestArray(`/repos/${repo}/issues/${prNumber}/events`, this.token, 'issue_events'),
@@ -711,16 +725,19 @@ class GitHubAppForgeReader implements AsyncForgeReader {
       }
     }
 
-    const checks: Check[] = [...checkRuns, ...commitStatuses];
     const reviews: Review[] = [];
     for (const rev of reviewRows) {
-      const login = extractGitHubUserLogin(rev.user, 'review.user');
       const state = nonBlankString(rev.state, 'review.state').toUpperCase();
       if (state === 'PENDING') continue;
+      const hasValidId = typeof rev.id === 'number' && Number.isSafeInteger(rev.id) && rev.id >= 1;
+      // 兩個不同的已刪除帳號皆會回傳 user: null；必須以 review.id 區隔為 ghost#review:<id>（GitHub DISMISSED 會原位更新同一 review.id），
+      // 避免另一位已刪除帳號的留言／核准把前一位的 CHANGES_REQUESTED 覆蓋洗白，同時因不符 ASCII_LOGIN_RE 而絕不會誤計入信任核准。
+      const login = rev.user === null
+        ? `ghost#review:${integer(rev.id, 'review.id', 1)}`
+        : extractGitHubUserLogin(rev.user, 'review.user');
       const commit = rev.commit_id === null ? UNKNOWN_COMMIT_SHA : sha(rev.commit_id, 'review.commit_id');
       const at = nonBlankString(rev.submitted_at, 'review.submitted_at');
       if (parseIsoInstant(at, { allowSubMsNonZero: true }) === null) throw new OperationError('github');
-      const hasValidId = typeof rev.id === 'number' && Number.isSafeInteger(rev.id) && rev.id >= 1;
       if (!hasValidId && inlineBotMode && policy !== null && policy.review.logins.includes(login)) {
         throw new OperationError('github');
       }
@@ -854,7 +871,17 @@ class GitHubAppForgeReader implements AsyncForgeReader {
     }
 
     const rev2 = await this.readRevision(repo, prNumber);
-    if (rev2.head !== rev1.head || rev2.base !== rev1.base || rev2.baseBranch !== rev1.baseBranch || rev2.state !== rev1.state) {
+    if (
+      rev2.head !== rev1.head
+      || rev2.base !== rev1.base
+      || rev2.baseBranch !== rev1.baseBranch
+      || rev2.state !== rev1.state
+      || rev2.draft !== rev1.draft
+      || rev2.mergeable !== rev1.mergeable
+      || rev2.mergeState !== rev1.mergeState
+      || rev2.headBranch !== rev1.headBranch
+      || rev2.isCrossRepo !== rev1.isCrossRepo
+    ) {
       throw new OperationError('changed');
     }
 

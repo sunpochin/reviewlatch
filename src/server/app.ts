@@ -41,15 +41,10 @@ function deriveSyntheticDeliveryUuid(seed: string): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
 }
 
-function buildReconcileDeliveryUuid(prNumber: number, headSha: string, nowMs: number): string {
-  // 同時編碼 prNumber、5 分鐘對帳視窗與 headSha 前綴，確保共用同一 headSha 的不同開放 PR 絕不因合成 UUID 碰撞而被去重吃掉。
-  const prHex = prNumber.toString(16).padStart(8, '0').slice(-8);
-  const bucketHex = Math.floor(Math.max(0, nowMs) / RECONCILE_BUCKET_MS)
-    .toString(16)
-    .padStart(7, '0')
-    .slice(-7);
-  const shaHex = headSha.toLowerCase().slice(0, 12).padEnd(12, '0');
-  return `${prHex}-${bucketHex.slice(0, 4)}-4${bucketHex.slice(4, 7)}-8000-${shaHex}`;
+function buildReconcileDeliveryUuid(repo: string, prNumber: number, headSha: string, nowMs: number): string {
+  // 同時雜湊完整 repo（小寫）、prNumber、完整 40 碼 headSha 與 5 分鐘對帳視窗，避免共用 headSha 或跨儲存庫同號 PR 在同一個 OutboxStore 去重碰撞。
+  const bucket = Math.floor(Math.max(0, nowMs) / RECONCILE_BUCKET_MS);
+  return deriveSyntheticDeliveryUuid(`reconcile:${repo.toLowerCase()}:${prNumber}:${headSha.toLowerCase()}:${bucket}`);
 }
 
 export class ServerGateApp {
@@ -331,33 +326,65 @@ export class ServerGateApp {
       const targetPrs = prNumbers.length > 0 ? prNumbers : fallbackPrs;
 
       let finalDecision: Decision | null = null;
-      let mergeGroupFailureSummary: string | null = null;
+      let gateFailureTitle: string | null = null;
+      let gateFailureSummary: string | null = null;
+      const normalizedTargetSha = item.headSha.toLowerCase();
 
       if (targetPrs.length === 0) {
         if (item.targetKind === 'merge_group') {
-          mergeGroupFailureSummary =
+          gateFailureTitle = 'ReviewLatch gate blocked (merge_group_unresolvable)';
+          gateFailureSummary =
             'not_ready: merge_group_unresolvable (unable to resolve pull request number from merge_group commit or head_ref).';
         } else {
           finalDecision = { ready: false, reasons: [{ code: 'closed' }], reviewers: [] };
         }
       } else {
         const decisions: Decision[] = [];
+        // merge_group 合成合併提交的 requiredChecks 跑在 item.headSha 上而非原 PR head；必須以 item.headSha 的檢查狀態做放行裁決。
+        const mergeGroupChecks = item.targetKind === 'merge_group'
+          ? await this.client.listCombinedChecksForCommit(item.repository, item.headSha, token)
+          : null;
+
         for (const prNum of targetPrs) {
           const rawSnapshot = await reader.collectSnapshot(item.repository, prNum, policy, {
             includeDependents: true,
           });
-          const evalSnapshot = this.prepareSnapshotForGateEvaluation(rawSnapshot);
-          decisions.push(evaluate(evalSnapshot, policy, { purpose: 'merge', releaseAuthorized: false }));
+          if (item.targetKind !== 'merge_group') {
+            if (rawSnapshot.head.toLowerCase() !== normalizedTargetSha) {
+              if (prNumbers.length > 0) {
+                // listOpenPullNumbersForHead 剛看到該 PR 位於 targetSha，毫秒內又推進至新 HEAD，拋出例外觸發暫時性重試重新列舉。
+                throw new Error('snapshot_head_changed_during_eval');
+              }
+              // fallbackPrs 中的 PR 已推進至新 HEAD（例如 BBBB），絕不可拿新 HEAD 的通過快照去認證舊歷史祖先 commit（AAAA）。
+              continue;
+            }
+            const evalSnapshot = this.prepareSnapshotForGateEvaluation(rawSnapshot);
+            decisions.push(evaluate(evalSnapshot, policy, { purpose: 'merge', releaseAuthorized: false }));
+          } else {
+            const snapshotForMergeGroup: Snapshot =
+              mergeGroupChecks !== null && rawSnapshot.head.toLowerCase() !== normalizedTargetSha
+                ? { ...rawSnapshot, checks: mergeGroupChecks }
+                : rawSnapshot;
+            const evalSnapshot = this.prepareSnapshotForGateEvaluation(snapshotForMergeGroup);
+            decisions.push(evaluate(evalSnapshot, policy, { purpose: 'merge', releaseAuthorized: false }));
+          }
         }
-        const mergedReviewers = [...new Set(decisions.flatMap((d) => d.reviewers))].sort();
-        // 多個開放 PR 共用同一 headSha 時，任何一個被阻擋即整體 fail closed。
-        const blocked = decisions.filter((d) => !d.ready);
-        if (blocked.length === 0) {
-          finalDecision = { ready: true, reasons: [], reviewers: mergedReviewers };
+
+        if (decisions.length === 0) {
+          gateFailureTitle = 'ReviewLatch gate blocked (head_superseded)';
+          gateFailureSummary =
+            'not_ready: head_superseded (pull request head moved past evaluated commit).';
         } else {
-          const combinedReasons: Reason[] = [];
-          for (const b of blocked) combinedReasons.push(...b.reasons);
-          finalDecision = { ready: false, reasons: combinedReasons, reviewers: mergedReviewers };
+          const mergedReviewers = [...new Set(decisions.flatMap((d) => d.reviewers))].sort();
+          // 多個開放 PR 共用同一 headSha 時，任何一個被阻擋即整體 fail closed。
+          const blocked = decisions.filter((d) => !d.ready);
+          if (blocked.length === 0) {
+            finalDecision = { ready: true, reasons: [], reviewers: mergedReviewers };
+          } else {
+            const combinedReasons: Reason[] = [];
+            for (const b of blocked) combinedReasons.push(...b.reasons);
+            finalDecision = { ready: false, reasons: combinedReasons, reviewers: mergedReviewers };
+          }
         }
       }
 
@@ -368,13 +395,13 @@ export class ServerGateApp {
         return { processed: true, key: item.key, conclusion: 'requeued', checkRunId };
       }
 
-      if (mergeGroupFailureSummary !== null) {
+      if (gateFailureSummary !== null) {
         await this.client.completeCheckRun({
           repo: item.repository,
           token,
           checkRunId,
-          failureTitle: 'ReviewLatch gate blocked (merge_group_unresolvable)',
-          failureSummary: mergeGroupFailureSummary,
+          failureTitle: gateFailureTitle ?? 'ReviewLatch gate failed closed',
+          failureSummary: gateFailureSummary,
         });
       } else if (finalDecision !== null) {
         await this.client.completeCheckRun({
@@ -446,7 +473,7 @@ export class ServerGateApp {
     const now = this.nowMs();
     let enqueued = 0;
     for (const pr of openPrs) {
-      const syntheticDelivery = buildReconcileDeliveryUuid(pr.number, pr.headSha, now);
+      const syntheticDelivery = buildReconcileDeliveryUuid(repo, pr.number, pr.headSha, now);
       const res = await this.store.enqueueDirty(
         {
           taskKind: 'evaluate_head',

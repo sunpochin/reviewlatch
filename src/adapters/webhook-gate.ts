@@ -1099,7 +1099,8 @@ export function upsertDirtyTarget(
       dirtySeq: previous.dirtySeq + 1,
       needsInvalidation: requiresFreshInvalidation,
       status: previous.status === 'leased' && nowMs < previous.leaseExpiresAtMs ? 'leased' : 'dirty',
-      snapshotFailures: 0,
+      // 保留累積的快照失敗次數，避免上游 API 故障期間新進 Webhook 反覆把退避與失敗計數歸零而阻礙停損告警。
+      snapshotFailures: previous.snapshotFailures,
       invalidationEligibleAtMs: requiresFreshInvalidation
         ? Math.min(previous.invalidationEligibleAtMs, nowMs)
         : previous.invalidationEligibleAtMs,

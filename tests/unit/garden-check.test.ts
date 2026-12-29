@@ -7,7 +7,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, w
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { expect, test } from 'bun:test';
-import { detectLocale, extractCommandContexts, main, maskMarkdownInternal, runGardenCheck, SUPPORTED_LOCALES } from '../../scripts/garden-check.mjs';
+import { detectLocale, extractCommandContexts, extractMarkdownLinks, main, maskMarkdownInternal, runGardenCheck, SUPPORTED_LOCALES } from '../../scripts/garden-check.mjs';
 
 const REPO_ROOT = resolve(import.meta.dir, '../..');
 const GARDEN_SCRIPT = resolve(REPO_ROOT, 'scripts/garden-check.mjs');
@@ -2079,6 +2079,157 @@ test('handles 10,000 shell continuation lines in < 150ms, preserves exact POSIX 
     expect(joined10k[0].line).toBe(2);
     expect(joined10k[0].text.length).toBe('echo hello '.length * 10000 + 'done'.length);
     expect(joined10k[0].text.endsWith('echo hello done')).toBe(true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('extracts reference definitions with multiline CommonMark titles in O(n) time while rejecting unclosed titles across blanks', () => {
+  const dir = createCleanSyntheticRepo();
+  try {
+    writeFixture(
+      dir,
+      'docs/multiline-ref-titles.md',
+      [
+        '<!-- 檔案用途：驗證跨行 CommonMark 參考連結標題提取與未閉合拒收；所在層：測試文件；主要關聯：scripts/garden-check.mjs。 -->',
+        '# Multiline Reference Titles',
+        '',
+        '[ref1]: missing-inline-title.md "Title',
+        'on two lines"',
+        '',
+        '[ref2]:',
+        '  missing-next-line-dest.md (Title',
+        '  in parens)',
+        '',
+        '[ref3]: missing-next-line-title.md',
+        "  'Standalone title",
+        "  on two lines'",
+        '[ref4]: missing-after-standalone.md',
+        '',
+        '> [ref5]: missing-blockquote-title.md "Quoted',
+        '> title"',
+        '',
+        '[unclosed]: ignored-unclosed.md "Never closed',
+        '',
+        '[ref1] [ref2] [ref3] [ref4] [ref5] [unclosed]',
+      ].join('\n'),
+    );
+
+    const report = runGardenCheck(dir);
+    expect(report.ok).toBe(false);
+    const broken = report.findings
+      .filter((f: { code: string; path: string }) => f.code === 'BROKEN_RELATIVE_LINK' && f.path === 'docs/multiline-ref-titles.md')
+      .map((f: { params?: { target?: string }; line: number }) => ({ target: f.params?.target, line: f.line }));
+
+    expect(broken).toEqual([
+      { target: 'missing-inline-title.md', line: 4 },
+      { target: 'missing-next-line-dest.md', line: 7 },
+      { target: 'missing-next-line-title.md', line: 11 },
+      { target: 'missing-after-standalone.md', line: 14 },
+      { target: 'missing-blockquote-title.md', line: 16 },
+    ]);
+
+    // 驗證數千行連續未閉合 title 參考定義仍維持線性時間，不發生 O(n^2) 重掃。
+    const pathological = `${Array.from({ length: 4000 }, (_, i) => `[r${i}]: m${i}.md "unclosed`).join('\n')}\n`;
+    extractMarkdownLinks('[a]: b.md "ok"');
+    const t0 = performance.now();
+    const links = extractMarkdownLinks(pathological);
+    const elapsedMs = performance.now() - t0;
+    expect(links).toEqual([]);
+    expect(elapsedMs).toBeLessThan(150);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('handles escaped space before #, YAML decoded backslash-newline continuations, and executable $(...) inside double quotes', () => {
+  const dir = createCleanSyntheticRepo();
+  try {
+    writeFixture(
+      dir,
+      'package.json',
+      JSON.stringify({ name: 'synthetic-shell-edge', private: true, scripts: { test: 'bun test' } }),
+    );
+    writeFixture(
+      dir,
+      'src/cli.ts',
+      [
+        '/* 檔案用途：合成 CLI 入口；所在層：CLI；主要關聯：package.json。 */',
+        'const VALUE_FLAGS = new Set(["--repo"]);',
+        'export function parse(argv: string[]) {',
+        '  const result = { command: argv[0] ?? "" };',
+        '  if (!["status"].includes(result.command)) throw new Error("cmd");',
+        '  return { result, VALUE_FLAGS };',
+        '}',
+      ].join('\n'),
+    );
+    writeFixture(
+      dir,
+      'action.yml',
+      '# 檔案用途：合成 Action；所在層：根目錄；主要關聯：package.json。\ninputs:\n  repository:\n    required: true\n',
+    );
+
+    writeFixture(
+      dir,
+      'docs/shell-edge-cases.md',
+      [
+        '<!-- 檔案用途：驗證跳脫空白、雙引號內可執行命令替換與字面字串隔離；所在層：測試文件；主要關聯：scripts/garden-check.mjs。 -->',
+        '# Shell Edge Cases',
+        '',
+        'Inline span with quoted command substitution: `out="$(bun run missing-span-dq)"`',
+        '',
+        '```sh',
+        'echo a\\ #b; bun run missing-after-escaped-space',
+        'echo a\\\\ #b; bun run ignored-after-real-comment',
+        'echo ok # note && bun run ignored-comment',
+        'out="$(bun run missing-fence-dq)"',
+        'echo "prefix $(bun run missing-inner-dq) suffix"',
+        'echo "bun run literal-dq-ignored"',
+        'echo "\\$(bun run escaped-dq-ignored)"',
+        '```',
+      ].join('\n'),
+    );
+
+    writeFixture(
+      dir,
+      '.github/workflows/shell-edge-cases.yml',
+      [
+        '# 檔案用途：驗證 YAML 單行雙引號解碼續行與 run 區塊雙引號命令替換；所在層：測試工作流；主要關聯：scripts/garden-check.mjs。',
+        'name: Shell Edge Cases',
+        'on: push',
+        'jobs:',
+        '  verify:',
+        '    runs-on: ubuntu-latest',
+        '    steps:',
+        '      - run: "echo foo\\\\\\n#bar && bun run missing-yaml-single-cont"',
+        '      - run: "echo \'foo\\\\\\n#bar\' && bun run missing-yaml-sq"',
+        '      - run: "echo ok # comment \\\\\\necho next && bun run missing-yaml-comment"',
+        '      - run: |',
+        '          out="$(bun run missing-yaml-block-dq)"',
+        '          echo "bun run literal-yaml-ignored"',
+      ].join('\n'),
+    );
+
+    const report = runGardenCheck(dir);
+    expect(report.ok).toBe(false);
+    const scriptFindings = report.findings
+      .filter((f: { code: string }) => f.code === 'DOC_SCRIPT_DRIFT')
+      .map((f: { path: string; line: number; params?: { script?: string } }) => ({
+        path: f.path,
+        line: f.line,
+        script: f.params?.script,
+      }));
+
+    expect(scriptFindings).toEqual([
+      { path: '.github/workflows/shell-edge-cases.yml', line: 8, script: 'missing-yaml-single-cont' },
+      { path: '.github/workflows/shell-edge-cases.yml', line: 9, script: 'missing-yaml-sq' },
+      { path: '.github/workflows/shell-edge-cases.yml', line: 10, script: 'missing-yaml-comment' },
+      { path: '.github/workflows/shell-edge-cases.yml', line: 12, script: 'missing-yaml-block-dq' },
+      { path: 'docs/shell-edge-cases.md', line: 4, script: 'missing-span-dq' },
+      { path: 'docs/shell-edge-cases.md', line: 7, script: 'missing-after-escaped-space' },
+      { path: 'docs/shell-edge-cases.md', line: 10, script: 'missing-fence-dq' },
+      { path: 'docs/shell-edge-cases.md', line: 11, script: 'missing-inner-dq' },
+    ]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

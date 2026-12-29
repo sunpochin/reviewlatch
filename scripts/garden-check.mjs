@@ -1797,23 +1797,73 @@ function extractInlineMarkdownLinks(paragraph, paragraphStartOffset, lineStarts,
   }
 }
 
-function isStandaloneCommonMarkTitle(raw) {
-  const t = raw.trim();
-  if (t.length < 2) return false;
-  const q = t[0];
-  if (q !== '"' && q !== '\'' && q !== '(') return false;
-  const closeQ = q === '(' ? ')' : q;
-  const esc = computeEscapedMask(t);
-  if (t[t.length - 1] !== closeQ || esc[t.length - 1] === 1) return false;
-  for (let k = 1; k < t.length - 1; k += 1) {
-    if (esc[k] === 0 && (t[k] === closeQ || (q === '(' && t[k] === '('))) {
-      return false;
+function scanTitleSegment(seg, startOffset, closeQ, isParen) {
+  let escaped = false;
+  for (let i = startOffset; i < seg.length; i += 1) {
+    const ch = seg[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\') {
+      escaped = true;
+      continue;
+    }
+    if (isParen && ch === '(') {
+      return 'invalid';
+    }
+    if (ch === closeQ) {
+      // CommonMark §4.7：title 結束符號後方同行只能出現空格或 tab。
+      return /^[ \t]*$/.test(seg.slice(i + 1)) ? 'closed' : 'invalid';
     }
   }
-  return true;
+  return 'unclosed';
 }
 
-function parseRefDefinitionLine(raw) {
+function isPermittedTitleContinuationLine(line, expectedQuoteDepth) {
+  const info = inspectLineContainers(line);
+  if (info.quoteDepth !== expectedQuoteDepth || info.listMarkerLen > 0) return null;
+  const cand = info.afterContainers;
+  if (cand.trim() === '') return null;
+  if (/^ {0,3}#{1,6}(?:[ \t]|$)/.test(cand)) return null;
+  if (/^ {0,3}(?:[-*_][ \t]*){3,}$/.test(cand)) return null;
+  return cand;
+}
+
+function resolveMultilineCommonMarkTitle(lines, startLineIdx, rawTitleStart, expectedQuoteDepth, noCloseCache) {
+  const t = rawTitleStart.trimStart();
+  if (t.length === 0) return { ok: false, endLineIdx: startLineIdx };
+  const q = t[0];
+  if (q !== '"' && q !== '\'' && q !== '(') return { ok: false, endLineIdx: startLineIdx };
+  const closeQ = q === '(' ? ')' : q;
+  const isParen = q === '(';
+
+  const firstStatus = scanTitleSegment(t, 1, closeQ, isParen);
+  if (firstStatus === 'closed') return { ok: true, endLineIdx: startLineIdx };
+  if (firstStatus === 'invalid') return { ok: false, endLineIdx: startLineIdx };
+
+  const cached = noCloseCache.get(closeQ);
+  if (cached && cached.depth === expectedQuoteDepth && startLineIdx < cached.untilLine) {
+    return { ok: false, endLineIdx: startLineIdx };
+  }
+
+  // 逐行收集允許續接的 CommonMark title 行；若遇到中斷或 EOF 皆未出現結束符號，記錄快取確保全檔總掃描仍為 O(n)。
+  for (let curIdx = startLineIdx + 1; curIdx < lines.length; curIdx += 1) {
+    const cand = isPermittedTitleContinuationLine(lines[curIdx], expectedQuoteDepth);
+    if (cand === null) {
+      noCloseCache.set(closeQ, { depth: expectedQuoteDepth, untilLine: curIdx });
+      return { ok: false, endLineIdx: startLineIdx };
+    }
+    const status = scanTitleSegment(cand, 0, closeQ, isParen);
+    if (status === 'closed') return { ok: true, endLineIdx: curIdx };
+    if (status === 'invalid') return { ok: false, endLineIdx: startLineIdx };
+  }
+
+  noCloseCache.set(closeQ, { depth: expectedQuoteDepth, untilLine: lines.length });
+  return { ok: false, endLineIdx: startLineIdx };
+}
+
+function parseRefDefinitionPrefix(raw) {
   const trimmed = raw.trim();
   if (trimmed === '') return null;
   const esc = computeEscapedMask(trimmed);
@@ -1858,10 +1908,26 @@ function parseRefDefinitionLine(raw) {
   }
 
   const rest = trimmed.slice(afterIdx);
-  if (rest === '') return { target: dest, hasInlineTitle: false };
+  if (rest === '') return { target: dest, restTitle: '' };
   if (rest[0] !== ' ' && rest[0] !== '\t') return null;
-  if (!isStandaloneCommonMarkTitle(rest)) return null;
-  return { target: dest, hasInlineTitle: true };
+  return { target: dest, restTitle: rest.trimStart() };
+}
+
+function parseRefDefinitionWithLines(lines, refLineIdx, raw, expectedQuoteDepth, noCloseCache) {
+  const parsed = parseRefDefinitionPrefix(raw);
+  if (parsed === null) return null;
+  if (parsed.restTitle === '') {
+    return { target: parsed.target, hasInlineTitle: false, endLineIdx: refLineIdx };
+  }
+  const titleRes = resolveMultilineCommonMarkTitle(
+    lines,
+    refLineIdx,
+    parsed.restTitle,
+    expectedQuoteDepth,
+    noCloseCache,
+  );
+  if (!titleRes.ok) return null;
+  return { target: parsed.target, hasInlineTitle: true, endLineIdx: titleRes.endLineIdx };
 }
 
 export function extractMarkdownLinks(markdown) {
@@ -1876,6 +1942,7 @@ export function extractMarkdownLinks(markdown) {
   }
 
   const lines = masked.split('\n');
+  const noCloseTitleCache = new Map();
   // CommonMark 規範：參考式連結定義 `[label]: url` 只能出現在段落起點（含清單項目起點、空白行、標題、分隔線或前一筆定義之後）。
   let canOpenRefDef = true;
 
@@ -1897,17 +1964,29 @@ export function extractMarkdownLinks(markdown) {
       if (refMatch) {
         const sameLineRest = refMatch[2];
         if (sameLineRest.trim() !== '') {
-          const parsedSame = parseRefDefinitionLine(sameLineRest);
+          const parsedSame = parseRefDefinitionWithLines(
+            lines,
+            lineIdx,
+            sameLineRest,
+            containers.quoteDepth,
+            noCloseTitleCache,
+          );
           if (parsedSame !== null) {
             results.push({ line: lineNumber, rawTarget: parsedSame.target });
+            lineIdx = parsedSame.endLineIdx;
             if (!parsedSame.hasInlineTitle && lineIdx + 1 < lines.length) {
-              const nextTitleInfo = inspectLineContainers(lines[lineIdx + 1]);
-              if (
-                nextTitleInfo.quoteDepth === containers.quoteDepth
-                && nextTitleInfo.listMarkerLen === 0
-                && isStandaloneCommonMarkTitle(nextTitleInfo.afterContainers)
-              ) {
-                lineIdx += 1;
+              const nextCand = isPermittedTitleContinuationLine(lines[lineIdx + 1], containers.quoteDepth);
+              if (nextCand !== null) {
+                const nextTitleRes = resolveMultilineCommonMarkTitle(
+                  lines,
+                  lineIdx + 1,
+                  nextCand,
+                  containers.quoteDepth,
+                  noCloseTitleCache,
+                );
+                if (nextTitleRes.ok) {
+                  lineIdx = nextTitleRes.endLineIdx;
+                }
               }
             }
             canOpenRefDef = true;
@@ -1915,7 +1994,7 @@ export function extractMarkdownLinks(markdown) {
             canOpenRefDef = false;
           }
         } else if (lineIdx + 1 < lines.length) {
-          // CommonMark §4.7：同行冒號後為空時（如 `[ref]:\n  missing.md`），檢查相同 blockquote 層級的下一行目的地。
+          // CommonMark §4.7：同行冒號後為空時（如 `[ref]:\n  missing.md`），檢查相同 blockquote 層級的下一行目的地與跨行標題。
           const nextInfo = inspectLineContainers(lines[lineIdx + 1]);
           const nextCand = nextInfo.afterContainers;
           if (
@@ -1926,18 +2005,29 @@ export function extractMarkdownLinks(markdown) {
             && !/^ {0,3}(?:[-*_][ \t]*){3,}$/.test(nextCand)
             && !/^ {0,3}(?:=+|-+)[ \t]*$/.test(nextCand)
           ) {
-            const parsedNext = parseRefDefinitionLine(nextCand);
+            const parsedNext = parseRefDefinitionWithLines(
+              lines,
+              lineIdx + 1,
+              nextCand,
+              containers.quoteDepth,
+              noCloseTitleCache,
+            );
             if (parsedNext !== null) {
               results.push({ line: lineNumber, rawTarget: parsedNext.target });
-              lineIdx += 1;
+              lineIdx = parsedNext.endLineIdx;
               if (!parsedNext.hasInlineTitle && lineIdx + 1 < lines.length) {
-                const nextTitleInfo = inspectLineContainers(lines[lineIdx + 1]);
-                if (
-                  nextTitleInfo.quoteDepth === containers.quoteDepth
-                  && nextTitleInfo.listMarkerLen === 0
-                  && isStandaloneCommonMarkTitle(nextTitleInfo.afterContainers)
-                ) {
-                  lineIdx += 1;
+                const nextTitleCand = isPermittedTitleContinuationLine(lines[lineIdx + 1], containers.quoteDepth);
+                if (nextTitleCand !== null) {
+                  const nextTitleRes = resolveMultilineCommonMarkTitle(
+                    lines,
+                    lineIdx + 1,
+                    nextTitleCand,
+                    containers.quoteDepth,
+                    noCloseTitleCache,
+                  );
+                  if (nextTitleRes.ok) {
+                    lineIdx = nextTitleRes.endLineIdx;
+                  }
                 }
               }
               canOpenRefDef = true;
@@ -2933,8 +3023,10 @@ function tokenizeShellArgs(text) {
   return tokens;
 }
 
-function isShellCommentBoundary(text, i, lastEndedCmdSubAt = -2) {
+function isShellCommentBoundary(text, i, lastEndedCmdSubAt = -2, lastEscapedAt = -2) {
   if (i === 0) return true;
+  // 被反斜線跳脫的字元（如 `\ `）屬於目前 shell 權杖字面，不可視為後方 `#` 註解的起始邊界。
+  if (lastEscapedAt === i - 1) return false;
   const prev = text[i - 1];
   return (
     prev === ' '
@@ -2952,11 +3044,12 @@ function isShellCommentBoundary(text, i, lastEndedCmdSubAt = -2) {
 }
 
 function splitShellCommandStrings(text) {
-  // 以單趟線性 O(n) 緩衝堆疊區分未加引號的命令替換 `$(...)` 與子 shell `(...)`：
+  // 以單趟線性 O(n) 緩衝堆疊區分命令替換 `$(...)`（含雙引號內可執行替換）與子 shell `(...)`：
   // `$(...)` 於外層填入 `__CMD_SUB__` 佔位權杖以保留後方外部旗標，同時將內部指令作為獨立區段送出檢查。
   const segments = [];
   const stack = [{ kind: 'root', chunks: [], quote: null }];
   let lastEndedCmdSubAt = -2;
+  let lastEscapedAt = -2;
 
   const flushFrame = (frame) => {
     if (frame.chunks.length === 0) return;
@@ -2978,7 +3071,16 @@ function splitShellCommandStrings(text) {
     }
     if (top.quote === '"') {
       if (ch === '\\' && i + 1 < text.length) {
+        if (text[i + 1] === '\n') {
+          i += 1;
+          continue;
+        }
         top.chunks.push(ch, text[i + 1]);
+        i += 1;
+      } else if (ch === '$' && i + 1 < text.length && text[i + 1] === '(') {
+        // 雙引號內的未跳脫 `$(...)` 在 POSIX shell 仍會實際執行，須切出獨立區段檢查。
+        top.chunks.push('__CMD_SUB__');
+        stack.push({ kind: 'cmdsub', chunks: [], quote: null });
         i += 1;
       } else {
         top.chunks.push(ch);
@@ -2989,10 +3091,12 @@ function splitShellCommandStrings(text) {
 
     if (ch === '\\' && i + 1 < text.length) {
       if (text[i + 1] === '\n') {
-        top.chunks.push(' ');
-      } else {
-        top.chunks.push(ch, text[i + 1]);
+        // POSIX `\<newline>` 續行直接移除而不補入空白，也不標記為跳脫字元。
+        i += 1;
+        continue;
       }
+      top.chunks.push(ch, text[i + 1]);
+      lastEscapedAt = i + 1;
       i += 1;
       continue;
     }
@@ -3002,7 +3106,7 @@ function splitShellCommandStrings(text) {
       continue;
     }
     if (ch === '#') {
-      if (isShellCommentBoundary(text, i, lastEndedCmdSubAt)) {
+      if (isShellCommentBoundary(text, i, lastEndedCmdSubAt, lastEscapedAt)) {
         flushFrame(top);
         const nl = text.indexOf('\n', i + 1);
         if (nl === -1) {
@@ -3133,7 +3237,8 @@ function parseYamlSingleLineRun(rawRest) {
       if (trimmed[i] === '"') {
         const tail = trimmed.slice(i + 1);
         if (/^[ \t]*(?:#.*)?$/.test(tail)) {
-          return body.trim();
+          // 雙引號 YAML 純量解碼後可能含 `\<newline>`，須先依引號感知移除 POSIX 續行再送交指令與 `#` 註解切分。
+          return normalizeShellContinuations(body).trim();
         }
         break;
       }
@@ -3346,6 +3451,14 @@ function joinShellContinuationItems(items, requireBlockMatch = false) {
     logical.push({ line: startLine, text: pieces.join('') });
   }
   return logical;
+}
+
+function normalizeShellContinuations(text) {
+  if (!text.includes('\\\n')) return text;
+  const lines = text.split('\n').map((line, idx) => ({ line: idx + 1, text: line }));
+  return joinShellContinuationItems(lines, false)
+    .map((item) => item.text)
+    .join('\n');
 }
 
 export function extractCommandContexts(rawText, isMarkdown, precomputedArtifacts = null) {

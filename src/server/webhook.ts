@@ -102,6 +102,8 @@ export type EnqueueDirtyOptions = {
   readonly onlyIfActiveMergeGroup?: boolean;
   // 為 true 時不讀寫 24h deliveries 去重快取（供內部定期 reconcileOpenPulls 使用），避免大量開放 PR 耗盡 65,536 筆外部 Webhook 容量。
   readonly ephemeralDelivery?: boolean;
+  // 預設 true；為 false 時跳過 24h deliveries 快取讀寫但仍強制遞增 dirtySeq，避免內部扇出與遲到寫入修復耗盡外部 Webhook 去重容量或因滿載拋錯。
+  readonly recordDelivery?: boolean;
 };
 
 export type EnqueueDirtyResult = {
@@ -363,20 +365,22 @@ function buildNextEnqueuedItem(
   const taskKind: OutboxTaskKind = target.taskKind ?? existing?.taskKind ?? 'evaluate_head';
   const incomingTargetKind: DirtyTargetKind = target.targetKind ?? 'pull_request_head';
   const isKnownMergeGroup = activeMergeGroup !== null || existing?.targetKind === 'merge_group';
-  // 當外部 CI check_run / check_suite / status 在 merge_group ackComplete 刪除項目後才抵達，
-  // 透過獨立持久化的 activeMergeGroup 還原 targetKind: 'merge_group' 與關聯 PR 清單，避免誤判為孤兒 commit_head。
-  const targetKind: DirtyTargetKind =
-    isKnownMergeGroup && (incomingTargetKind === 'commit_head' || incomingTargetKind === 'merge_group')
-      ? 'merge_group'
-      : incomingTargetKind;
+  // 只要此 headSha 仍屬於佇列中或 state.mergeGroups 內的活躍 merge_group，任何共用該 headSha 的後續事件（含外部 CI 或誘餌 PR 的 pull_request_head）
+  // 均不得把 targetKind 降級為 pull_request_head，並保留原始關聯 PR、expectedBase 與已釘選 PR SHA，防止遮蔽受阻擋的佇列 PR。
+  const targetKind: DirtyTargetKind = isKnownMergeGroup ? 'merge_group' : incomingTargetKind;
   const basePrNumbers = mergePrNumbers(existing?.prNumbers ?? [], activeMergeGroup?.prNumbers, undefined);
   const prNumbers = mergePrNumbers(basePrNumbers, target.prNumbers, target.prNumber);
   const firstPr = prNumbers[0] ?? target.prNumber ?? existing?.prNumber;
-  const basePair = mergeExpectedBasePair(existing, activeMergeGroup ?? undefined, target);
+  const acceptIncomingMergeGroupMeta = !isKnownMergeGroup || incomingTargetKind === 'merge_group';
+  const basePair = mergeExpectedBasePair(
+    existing,
+    activeMergeGroup ?? undefined,
+    acceptIncomingMergeGroupMeta ? target : undefined,
+  );
   const pinnedPrShas = mergePinnedPrShas(
     existing?.pinnedPrShas,
     activeMergeGroup?.pinnedPrShas,
-    target.pinnedPrShas,
+    acceptIncomingMergeGroupMeta ? target.pinnedPrShas : undefined,
   );
   const includeBaseFields =
     targetKind === 'merge_group'
@@ -485,6 +489,7 @@ export class InMemoryOutboxStore implements OutboxStore {
     const taskKind = target.taskKind ?? 'evaluate_head';
     const key = makeTargetKey(target.repository, target.headSha, taskKind, target.prNumber);
     const ephemeral = options?.ephemeralDelivery === true;
+    const shouldRecordDelivery = !ephemeral && options?.recordDelivery !== false;
 
     if (ephemeral) {
       // 定期對帳不佔用外部 Webhook 24h 去重快取，改以現有開放佇列項目與 PR 清單避免無謂重排。
@@ -492,7 +497,7 @@ export class InMemoryOutboxStore implements OutboxStore {
       if (hasAllIncomingPrs(existingOpen, target, taskKind)) {
         return { deduplicated: true, dirtySeq: existingOpen!.dirtySeq, key, invalidatedMergeGroups: [] };
       }
-    } else {
+    } else if (shouldRecordDelivery) {
       if (this.deliveries.has(normDeliveryId)) {
         const existing = this.items.get(key);
         return { deduplicated: true, dirtySeq: existing?.dirtySeq ?? 0, key, invalidatedMergeGroups: [] };
@@ -574,7 +579,7 @@ export class InMemoryOutboxStore implements OutboxStore {
     for (const mgItem of crossUpdatedItems) {
       this.items.set(mgItem.key, mgItem);
     }
-    if (!ephemeral) {
+    if (shouldRecordDelivery) {
       this.deliveries.set(normDeliveryId, nowMs);
     }
     return { deduplicated: false, dirtySeq: item.dirtySeq, key, invalidatedMergeGroups };
@@ -1005,12 +1010,13 @@ export class FileOutboxStore implements OutboxStore {
       const taskKind = target.taskKind ?? 'evaluate_head';
       const key = makeTargetKey(target.repository, target.headSha, taskKind, target.prNumber);
       const ephemeral = options?.ephemeralDelivery === true;
+      const shouldRecordDelivery = !ephemeral && options?.recordDelivery !== false;
       if (ephemeral) {
         const existingOpen = state.items[key];
         if (hasAllIncomingPrs(existingOpen, target, taskKind)) {
           return { deduplicated: true, dirtySeq: existingOpen!.dirtySeq, key, invalidatedMergeGroups: [] };
         }
-      } else {
+      } else if (shouldRecordDelivery) {
         if (Object.hasOwn(state.deliveries, normDeliveryId)) {
           return { deduplicated: true, dirtySeq: state.items[key]?.dirtySeq ?? 0, key, invalidatedMergeGroups: [] };
         }
@@ -1089,7 +1095,7 @@ export class FileOutboxStore implements OutboxStore {
       for (const mgItem of crossUpdatedItems) {
         state.items[mgItem.key] = mgItem;
       }
-      if (!ephemeral) {
+      if (shouldRecordDelivery) {
         state.deliveries[normDeliveryId] = nowMs;
       }
       this.saveState(state);

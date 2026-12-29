@@ -139,10 +139,19 @@ export function startServerFromEnv(overrides: StartServerDependencies = {}): { c
 
   const schedule = overrides.scheduleInterval ?? defaultScheduleInterval;
 
+  let workerInFlight = false;
   const stopWorkerTimer = schedule(() => {
-    void app.processNextOutboxItem().catch(() => {
-      // Worker 失敗已由 Outbox 租約與重試接手，此處不印出敏感環境資訊。
-    });
+    // 單飛防護避免慢速 API 呼叫期間每秒重入堆疊多個併發 Worker。
+    if (workerInFlight) return;
+    workerInFlight = true;
+    void app
+      .processNextOutboxItem()
+      .catch(() => {
+        // Worker 失敗已由 Outbox 租約與重試接手，此處不印出敏感環境資訊。
+      })
+      .finally(() => {
+        workerInFlight = false;
+      });
   }, 1_000);
 
   let recoveryInFlight = false;

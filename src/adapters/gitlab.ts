@@ -1,5 +1,6 @@
 // 檔案用途：提供 GitLab 唯讀證據蒐集（AsyncForgeReader）與 head 鎖定合併（AsyncForgeAdapter）；所在層：平台配接器層（不匯入至 src/index.ts）；主要關聯：src/adapters/contract.ts、src/adapters/http.ts、docs/rfc-gitlab-gitea-adapter.md。
 import {
+  ForgeContractError,
   normalizeAllowedHost,
   validateRepositoryPath,
   type AsyncForgeAdapter,
@@ -8,6 +9,8 @@ import {
   type RevisionIdentity,
   type SnapshotCollectOptions,
 } from './contract.ts';
+
+export { ForgeContractError };
 import { StrictHttpClient, type HttpResponse } from './http.ts';
 import { OperationError } from '../github.ts';
 import {
@@ -357,20 +360,22 @@ export class GitLabForgeReader implements AsyncForgeReader {
     }
 
     const approvalObj = object(approvalRes.data, 'approvals');
-    if (Array.isArray(approvalObj.approved_by)) {
-      for (const rawEntry of approvalObj.approved_by) {
-        const entry = object(rawEntry, 'approved_by');
-        const user = object(entry.user, 'approved_by.user');
-        const login = assertAsciiLogin(user.username, 'approved_by.username');
-        // 若 GitLab 版本未回傳 commit_id（或無該欄位），必須標記 UNKNOWN_COMMIT_SHA 使其 fail closed，不可假設覆蓋目前 head。
-        const commit = typeof entry.commit_id === 'string' && /^[a-f0-9]{40}$/.test(entry.commit_id)
-          ? entry.commit_id
-          : UNKNOWN_COMMIT_SHA;
-        const at = typeof entry.created_at === 'string' && entry.created_at.length
-          ? entry.created_at
-          : nonBlankString(mr.updated_at ?? mr.created_at, 'mr.updated_at');
-        reviews.push({ login, state: 'APPROVED', commit, body: '', at });
-      }
+    if (!Array.isArray(approvalObj.approved_by)) {
+      // GitLab CE 或異常代理未回傳 approved_by 陣列時必須以契約錯誤 fail closed，不得靜默視為無核准紀錄。
+      throw new ForgeContractError('gitlab', 'approvals.approved_by');
+    }
+    for (const rawEntry of approvalObj.approved_by) {
+      const entry = object(rawEntry, 'approved_by');
+      const user = object(entry.user, 'approved_by.user');
+      const login = assertAsciiLogin(user.username, 'approved_by.username');
+      // 若 GitLab 版本未回傳 commit_id（或無該欄位），必須標記 UNKNOWN_COMMIT_SHA 使其 fail closed，不可假設覆蓋目前 head。
+      const commit = typeof entry.commit_id === 'string' && /^[a-f0-9]{40}$/.test(entry.commit_id)
+        ? entry.commit_id
+        : UNKNOWN_COMMIT_SHA;
+      const at = typeof entry.created_at === 'string' && entry.created_at.length
+        ? entry.created_at
+        : nonBlankString(mr.updated_at ?? mr.created_at, 'mr.updated_at');
+      reviews.push({ login, state: 'APPROVED', commit, body: '', at });
     }
 
     let lastBaseChange: string | null = null;

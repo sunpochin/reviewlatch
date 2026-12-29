@@ -3024,4 +3024,439 @@ describe('Server-Gate Webhook, Outbox, Two-Phase Fencing, GraphQL Threads & Poli
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test('never downgrades active merge_group to pull_request_head on decoy PR #99 webhooks (queued and post-ackComplete), skips delivery cache for fanout/late_write_repair, isolates post-complete ack errors, and guards workerInFlight', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'rl-mg-decoy-pr99-'));
+    try {
+      const policyB64 = Buffer.from(
+        JSON.stringify({
+          schemaVersion: 1,
+          baseBranches: ['main'],
+          releaseBranches: [],
+          requiredChecks: [{ name: 'ci/test', appId: 15368 }],
+          review: { kind: 'approval', logins: ['alice'], minimum: 1 },
+          mergeMethod: 'squash',
+        }),
+        'utf8',
+      ).toString('base64');
+
+      const checkRunHeads = new Map<number, string>();
+      const checkPatches: Array<{ headSha: string; conclusion: string; summary: string }> = [];
+      let nextCheckId = 12_000;
+
+      const client = new GitHubAppClient({
+        appId: OWN_APP_ID,
+        privateKeyPem: TEST_PEM,
+        transport: async ({ method, path, body }) => {
+          if (method === 'POST' && path === '/app/installations/9001/access_tokens') {
+            return { status: 201, headers: {}, body: JSON.stringify({ token: 'ghs_decoy99' }) };
+          }
+          if (method === 'POST' && path === '/repos/acme-corp/checkout-svc/check-runs') {
+            const parsed = object(parseStrictJson(body ?? '{}'));
+            nextCheckId += 1;
+            checkRunHeads.set(nextCheckId, String(parsed.head_sha));
+            return { status: 201, headers: {}, body: JSON.stringify({ id: nextCheckId }) };
+          }
+          if (method === 'PATCH' && path.startsWith('/repos/acme-corp/checkout-svc/check-runs/')) {
+            const id = Number(path.split('/').pop());
+            const parsed = object(parseStrictJson(body ?? '{}'));
+            const out = isPlainObject(parsed.output) ? parsed.output : {};
+            checkPatches.push({
+              headSha: checkRunHeads.get(id) ?? '',
+              conclusion: String(parsed.conclusion),
+              summary: String(out.summary ?? ''),
+            });
+            return { status: 200, headers: {}, body: '{}' };
+          }
+          if (method === 'GET' && path === '/repos/acme-corp/checkout-svc') {
+            return { status: 200, headers: {}, body: JSON.stringify({ default_branch: 'main' }) };
+          }
+          if (method === 'GET' && path === '/repos/acme-corp/checkout-svc/contents/reviewlatch.json?ref=main') {
+            return { status: 200, headers: {}, body: JSON.stringify({ encoding: 'base64', content: policyB64 }) };
+          }
+          if (method === 'GET' && path.startsWith(`/repos/acme-corp/checkout-svc/commits/${MERGE_GROUP_SHA}/pulls`)) {
+            // 誘餌開放 PR #99 的 head.sha 直接指向合成 MERGE_GROUP_SHA
+            return {
+              status: 200,
+              headers: {},
+              body: JSON.stringify([{ number: 99, state: 'open', head: { sha: MERGE_GROUP_SHA } }]),
+            };
+          }
+          if (method === 'GET' && path === `/repos/acme-corp/checkout-svc/commits/${MERGE_GROUP_SHA}`) {
+            return {
+              status: 200,
+              headers: {},
+              body: JSON.stringify({
+                sha: MERGE_GROUP_SHA,
+                parents: [{ sha: BASE_SHA }, { sha: HEAD_SHA }],
+              }),
+            };
+          }
+          if (method === 'GET' && path === '/repos/acme-corp/checkout-svc/pulls/10') {
+            return {
+              status: 200,
+              headers: {},
+              body: JSON.stringify({
+                number: 10,
+                state: 'open',
+                merged: false,
+                draft: false,
+                mergeable: true,
+                mergeable_state: 'clean',
+                user: { login: 'bob-author' },
+                head: { sha: HEAD_SHA, ref: 'feat/queued-pr10', repo: { full_name: 'acme-corp/checkout-svc' } },
+                base: { sha: BASE_SHA, ref: 'main', repo: { full_name: 'acme-corp/checkout-svc' } },
+              }),
+            };
+          }
+          if (method === 'GET' && path === '/repos/acme-corp/checkout-svc/pulls/99') {
+            return {
+              status: 200,
+              headers: {},
+              body: JSON.stringify({
+                number: 99,
+                state: 'open',
+                merged: false,
+                draft: false,
+                mergeable: true,
+                mergeable_state: 'clean',
+                user: { login: 'mallory-author' },
+                head: { sha: MERGE_GROUP_SHA, ref: 'feat/decoy-pr99', repo: { full_name: 'acme-corp/checkout-svc' } },
+                base: { sha: BASE_SHA, ref: 'main', repo: { full_name: 'acme-corp/checkout-svc' } },
+              }),
+            };
+          }
+          if (method === 'GET' && path.startsWith('/repos/acme-corp/checkout-svc/pulls/10/reviews')) {
+            // 佇列中的真實目標 PR #10 被 CHANGES_REQUESTED 阻擋
+            return {
+              status: 200,
+              headers: {},
+              body: JSON.stringify([
+                {
+                  id: 1001,
+                  user: { login: 'alice' },
+                  state: 'CHANGES_REQUESTED',
+                  commit_id: HEAD_SHA,
+                  body: 'Blocking issue on PR #10',
+                  submitted_at: '2026-12-28T11:00:00Z',
+                },
+              ]),
+            };
+          }
+          if (method === 'GET' && path.startsWith('/repos/acme-corp/checkout-svc/pulls/99/reviews')) {
+            // 誘餌 PR #99 擁有完整 APPROVED
+            return {
+              status: 200,
+              headers: {},
+              body: JSON.stringify([
+                {
+                  id: 9901,
+                  user: { login: 'alice' },
+                  state: 'APPROVED',
+                  commit_id: MERGE_GROUP_SHA,
+                  body: 'LGTM decoy',
+                  submitted_at: '2026-12-28T11:00:00Z',
+                },
+              ]),
+            };
+          }
+          if (method === 'GET' && path.startsWith('/repos/acme-corp/checkout-svc/pulls?state=open')) {
+            return {
+              status: 200,
+              headers: {},
+              body: JSON.stringify([{ number: 10, head: { sha: HEAD_SHA } }]),
+            };
+          }
+          if (method === 'GET' && path.includes('/check-runs?')) {
+            return {
+              status: 200,
+              headers: {},
+              body: JSON.stringify({
+                total_count: 1,
+                check_runs: [{ name: 'ci/test', status: 'completed', conclusion: 'success', app: { id: 15368 } }],
+              }),
+            };
+          }
+          if (method === 'GET' && path.includes('/status?')) {
+            return { status: 200, headers: {}, body: JSON.stringify({ total_count: 0, statuses: [] }) };
+          }
+          if (method === 'POST' && path === '/graphql') {
+            const parsed = object(parseStrictJson(body ?? '{}'));
+            const vars = isPlainObject(parsed.variables) ? parsed.variables : {};
+            const prNum = typeof vars.pr === 'number' ? vars.pr : 10;
+            return { status: 200, headers: {}, body: makeGraphqlThreadsResponse([], false, null, prNum) };
+          }
+          return { status: 200, headers: {}, body: '[]' };
+        },
+      });
+
+      const mgBody = Buffer.from(
+        JSON.stringify({
+          action: 'checks_requested',
+          installation: { id: 9001 },
+          repository: { full_name: 'acme-corp/checkout-svc' },
+          merge_group: {
+            head_sha: MERGE_GROUP_SHA,
+            base_sha: BASE_SHA,
+            head_ref: `refs/heads/gh-readonly-queue/main/pr-10-${BASE_SHA}`,
+            base_ref: 'refs/heads/main',
+          },
+        }),
+        'utf8',
+      );
+      const decoyPrBody = makePrWebhookBody(MERGE_GROUP_SHA, 99);
+      const decoyReviewBody = Buffer.from(
+        JSON.stringify({
+          action: 'submitted',
+          installation: { id: 9001 },
+          repository: { full_name: 'acme-corp/checkout-svc' },
+          pull_request: {
+            number: 99,
+            head: { sha: MERGE_GROUP_SHA, repo: { id: 100 } },
+            base: { ref: 'main', repo: { id: 100 } },
+          },
+          review: { id: 9902, state: 'approved', user: { login: 'alice' } },
+        }),
+        'utf8',
+      );
+
+      for (const [idx, store] of [
+        [0, new InMemoryOutboxStore()],
+        [1, new FileOutboxStore(join(dir, 'mg-decoy.json'))],
+      ] as const) {
+        let clock = 1_700_300_000_000 + idx * 100_000;
+        const app = new ServerGateApp({ store, client, webhookSecret: SECRET, nowMs: () => clock });
+
+        // (A) merge_group 仍在佇列尚未 ackComplete 時，誘餌 PR #99 的 pull_request 與 pull_request_review 先後抵達
+        expect(
+          (
+            await app.handleHttpWebhook(mgBody, {
+              'x-github-event': 'merge_group',
+              'x-github-delivery': `f1111111-1111-4111-8111-11111111110${idx}`,
+              'x-hub-signature-256': signBody(mgBody),
+            })
+          ).status,
+        ).toBe(202);
+        expect(
+          (
+            await app.handleHttpWebhook(decoyPrBody, {
+              'x-github-event': 'pull_request',
+              'x-github-delivery': `f1111111-1111-4111-8111-22222222220${idx}`,
+              'x-hub-signature-256': signBody(decoyPrBody),
+            })
+          ).status,
+        ).toBe(202);
+        expect(
+          (
+            await app.handleHttpWebhook(decoyReviewBody, {
+              'x-github-event': 'pull_request_review',
+              'x-github-delivery': `f1111111-1111-4111-8111-33333333330${idx}`,
+              'x-hub-signature-256': signBody(decoyReviewBody),
+            })
+          ).status,
+        ).toBe(202);
+
+        const peekedQueued = await store.claimNext(clock, 1_000);
+        expect(peekedQueued?.targetKind).toBe('merge_group');
+        expect(peekedQueued?.prNumbers).toEqual([10, 99]);
+        expect(peekedQueued?.expectedBaseSha).toBe(BASE_SHA);
+        clock += 2_000;
+
+        checkPatches.length = 0;
+        const evalWhileQueued = await app.processNextOutboxItem();
+        expect(evalWhileQueued.conclusion).toBe('failure');
+        expect(checkPatches.at(-1)?.conclusion).toBe('failure');
+
+        // (B) ackComplete 已刪除佇列項目、但 state.mergeGroups 仍活躍時，誘餌 PR #99 事件再次抵達
+        expect(await store.getDirtySeq(`acme-corp/checkout-svc#${MERGE_GROUP_SHA}`)).toBeNull();
+        expect(await store.getActiveMergeGroup('acme-corp/checkout-svc', MERGE_GROUP_SHA, clock)).not.toBeNull();
+
+        expect(
+          (
+            await app.handleHttpWebhook(decoyPrBody, {
+              'x-github-event': 'pull_request',
+              'x-github-delivery': `f1111111-1111-4111-8111-44444444440${idx}`,
+              'x-hub-signature-256': signBody(decoyPrBody),
+            })
+          ).status,
+        ).toBe(202);
+        expect(
+          (
+            await app.handleHttpWebhook(decoyReviewBody, {
+              'x-github-event': 'pull_request_review',
+              'x-github-delivery': `f1111111-1111-4111-8111-55555555550${idx}`,
+              'x-hub-signature-256': signBody(decoyReviewBody),
+            })
+          ).status,
+        ).toBe(202);
+
+        const peekedPostAck = await store.claimNext(clock, 1_000);
+        expect(peekedPostAck?.targetKind).toBe('merge_group');
+        expect(peekedPostAck?.prNumbers).toEqual([10, 99]);
+        expect(peekedPostAck?.expectedBaseSha).toBe(BASE_SHA);
+        clock += 2_000;
+
+        checkPatches.length = 0;
+        const evalPostAck = await app.processNextOutboxItem();
+        expect(evalPostAck.conclusion).toBe('failure');
+        expect(checkPatches.at(-1)?.conclusion).toBe('failure');
+      }
+
+      // (C) recordDelivery: false 必須在 deliveries 容量已滿（maxDeliveries = 1）時仍允許 repo_fanout 與 late_write_repair 推進 dirtySeq 且不寫入 deliveries
+      for (const [idx, cappedStore] of [
+        [0, new InMemoryOutboxStore(86_400_000, 1)],
+        [1, new FileOutboxStore(join(dir, `capped-rec-${1}.json`), 86_400_000, 1)],
+      ] as const) {
+        const pushPolicyBody = Buffer.from(
+          JSON.stringify({
+            ref: 'refs/heads/main',
+            after: BASE_SHA,
+            forced: false,
+            commits: [{ added: [], modified: ['reviewlatch.json'], removed: [] }],
+            installation: { id: 9001 },
+            repository: { full_name: 'acme-corp/checkout-svc', default_branch: 'main' },
+          }),
+          'utf8',
+        );
+        const externalDeliveryId = `f2222222-2222-4222-8222-11111111110${idx}`;
+        const cappedApp = new ServerGateApp({
+          store: cappedStore,
+          client,
+          webhookSecret: SECRET,
+          nowMs: () => 5_000,
+        });
+        await cappedStore.registerMergeGroup(
+          {
+            repository: 'acme-corp/checkout-svc',
+            installationId: 9001,
+            headSha: MERGE_GROUP_SHA,
+            prNumbers: [10],
+            baseBranch: 'main',
+            expectedBaseSha: BASE_SHA,
+            expectedBaseShaPrefix: BASE_SHA,
+            updatedAtMs: 4_000,
+          },
+          4_000,
+        );
+        expect(
+          (
+            await cappedApp.handleHttpWebhook(pushPolicyBody, {
+              'x-github-event': 'push',
+              'x-github-delivery': externalDeliveryId,
+              'x-hub-signature-256': signBody(pushPolicyBody),
+            })
+          ).status,
+        ).toBe(202);
+        // deliveries 快取已滿（1/1），但執行 repo_fanout（並自動鏈式處理下一個項目）仍須成功寫入且不佔用 deliveries
+        const fanoutRes = await cappedApp.processNextOutboxItem();
+        expect(fanoutRes.processed).toBe(true);
+        // recordDelivery: false 與 ephemeralDelivery 不同：再次以 recordDelivery: false 入列必須遞增 dirtySeq
+        const seqBefore = await cappedStore.getDirtySeq(`acme-corp/checkout-svc#${HEAD_SHA}`);
+        const bumped = await cappedStore.enqueueDirty(
+          {
+            taskKind: 'evaluate_head',
+            targetKind: 'pull_request_head',
+            installationId: 9001,
+            repository: 'acme-corp/checkout-svc',
+            headSha: HEAD_SHA,
+            prNumber: 10,
+            prNumbers: [10],
+            event: 'late_write_repair',
+          },
+          `f2222222-2222-4222-8222-99999999990${idx}`,
+          5_000,
+          { recordDelivery: false },
+        );
+        expect(bumped.deduplicated).toBe(false);
+        expect(bumped.dirtySeq).toBe((seqBefore ?? 0) + 1);
+        expect([...(await cappedStore.getKnownDeliveryIds(5_000))]).toEqual([externalDeliveryId]);
+      }
+
+      // (D) Phase 3 completeCheckRun 成功後若 ackComplete 拋錯，不得被吞入 handleTransientSnapshotFailure 重送 PATCH 或呼叫 releaseWithRetry
+      const backing = new InMemoryOutboxStore();
+      let releaseRetryCalls = 0;
+      const throwingAckStore: OutboxStore = {
+        enqueueDirty: (t, d, n, o) => backing.enqueueDirty(t, d, n, o),
+        claimNext: (n, l) => backing.claimNext(n, l),
+        getDirtySeq: (k) => backing.getDirtySeq(k),
+        ackComplete: async () => {
+          throw new Error('disk_io_failure_after_patch');
+        },
+        releaseWithRetry: async () => {
+          releaseRetryCalls += 1;
+        },
+        recordInProgress: (k, lt, id, seq, n) => backing.recordInProgress(k, lt, id, seq, n),
+        verifyFenceBeforeComplete: (k, lt, seq, id, n) => backing.verifyFenceBeforeComplete(k, lt, seq, id, n),
+      };
+      await backing.enqueueDirty(
+        {
+          taskKind: 'evaluate_head',
+          targetKind: 'pull_request_head',
+          installationId: 9001,
+          repository: 'acme-corp/checkout-svc',
+          headSha: HEAD_SHA,
+          prNumber: 10,
+          prNumbers: [10],
+          event: 'pull_request',
+        },
+        'f3333333-3333-4333-8333-111111111111',
+        1_000,
+      );
+      const throwingAckApp = new ServerGateApp({
+        store: throwingAckStore,
+        client,
+        webhookSecret: SECRET,
+        maxAttempts: 1,
+        nowMs: () => 2_000,
+      });
+      checkPatches.length = 0;
+      await expect(throwingAckApp.processNextOutboxItem()).rejects.toThrow('disk_io_failure_after_patch');
+      expect(releaseRetryCalls).toBe(0);
+      expect(checkPatches.length).toBe(1);
+
+      // (E) startServerFromEnv 的 stopWorkerTimer 必須具 workerInFlight 單飛鎖，防止重疊 tick 併發堆疊
+      const scheduledCallbacks: Array<() => void> = [];
+      let releaseWorkerGate: (() => void) | null = null;
+      let activeWorkerCalls = 0;
+      let totalWorkerCalls = 0;
+      const srv = startServerFromEnv({
+        env: {},
+        client,
+        app: {
+          handleHttpWebhook: async () => ({ status: 202, body: { ok: true } }),
+          processNextOutboxItem: async () => {
+            totalWorkerCalls += 1;
+            activeWorkerCalls += 1;
+            await new Promise<void>((resolve) => {
+              releaseWorkerGate = resolve;
+            });
+            activeWorkerCalls -= 1;
+            return { processed: false };
+          },
+          pollAndRedeliverFailedWebhooks: async () => 0,
+          reconcileOpenPulls: async () => 0,
+        },
+        server: { listen: () => {}, close: () => {} },
+        scheduleInterval: (cb) => {
+          scheduledCallbacks.push(cb);
+          return () => {};
+        },
+        log: () => {},
+      });
+      scheduledCallbacks[0]!();
+      scheduledCallbacks[0]!();
+      expect(totalWorkerCalls).toBe(1);
+      expect(activeWorkerCalls).toBe(1);
+      const finishFirst: (() => void) | null = releaseWorkerGate;
+      if (finishFirst) finishFirst();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      scheduledCallbacks[0]!();
+      expect(totalWorkerCalls).toBe(2);
+      const finishSecond: (() => void) | null = releaseWorkerGate;
+      if (finishSecond) finishSecond();
+      srv.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

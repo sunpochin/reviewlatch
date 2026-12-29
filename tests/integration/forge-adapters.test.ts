@@ -299,6 +299,62 @@ describe('GitLab ForgeReader & ForgeAdapter', () => {
     await expect(
       raceReader.collectSnapshot('acme-corp/billing-api', 5, null, { includeDependents: false }),
     ).rejects.toMatchObject({ name: 'OperationError', code: 'changed' });
+
+    // GitLab /approvals 缺少 approved_by 或型別非陣列時必須拋出 ForgeContractError('gitlab', 'approvals.approved_by')
+    for (const badApprovals of [{}, { approved_by: null }, { approved_by: 'alice' }]) {
+      const badApprovalsReader = new GitLabForgeReader({
+        host: 'gitlab.corp.example',
+        allowedHosts: ['gitlab.corp.example'],
+        transport: async ({ method, path }) => {
+          if (method === 'GET' && path === '/api/v4/projects/acme-corp%2Fbilling-api') {
+            return {
+              status: 200,
+              headers: {},
+              body: JSON.stringify({
+                path_with_namespace: 'acme-corp/billing-api',
+                web_url: 'https://gitlab.corp.example/acme-corp/billing-api',
+              }),
+            };
+          }
+          if (method === 'GET' && path === '/api/v4/projects/acme-corp%2Fbilling-api/merge_requests/5') {
+            return {
+              status: 200,
+              headers: {},
+              body: JSON.stringify({
+                iid: 5,
+                state: 'opened',
+                draft: false,
+                sha: HEAD_SHA,
+                diff_refs: { head_sha: HEAD_SHA, base_sha: BASE_SHA },
+                source_branch: 'feat/gl',
+                target_branch: 'main',
+                source_project_id: 10,
+                target_project_id: 10,
+                has_conflicts: false,
+                detailed_merge_status: 'mergeable',
+                merge_commit_sha: null,
+                web_url: 'https://gitlab.corp.example/acme-corp/billing-api/-/merge_requests/5',
+                author: { username: 'bob-author' },
+                updated_at: '2026-12-28T10:00:00Z',
+                reviewers: [],
+              }),
+            };
+          }
+          if (method === 'GET' && path.includes('/approvals')) {
+            return { status: 200, headers: {}, body: JSON.stringify(badApprovals) };
+          }
+          return { status: 200, headers: { 'x-next-page': '' }, body: '[]' };
+        },
+      });
+
+      await expect(
+        badApprovalsReader.collectSnapshot('acme-corp/billing-api', 5, null, { includeDependents: false }),
+      ).rejects.toMatchObject({
+        name: 'ForgeContractError',
+        forge: 'gitlab',
+        field: 'approvals.approved_by',
+      });
+    }
   });
 });
 

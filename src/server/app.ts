@@ -164,7 +164,9 @@ export class ServerGateApp {
       },
       repairUuid,
       now,
-      item.targetKind === 'merge_group' ? { onlyIfActiveMergeGroup: true } : undefined,
+      item.targetKind === 'merge_group'
+        ? { recordDelivery: false, onlyIfActiveMergeGroup: true }
+        : { recordDelivery: false },
     );
     return false;
   }
@@ -288,6 +290,7 @@ export class ServerGateApp {
           },
           syntheticId,
           now,
+          { recordDelivery: false },
         );
       }
       let dirtiedMergeGroups = 0;
@@ -315,7 +318,7 @@ export class ServerGateApp {
             },
             mgSyntheticId,
             now,
-            { onlyIfActiveMergeGroup: true },
+            { recordDelivery: false, onlyIfActiveMergeGroup: true },
           );
           dirtiedMergeGroups += 1;
         }
@@ -423,6 +426,7 @@ export class ServerGateApp {
     }
 
     // 階段 3：透過唯讀 AsyncForgeReader 抓取最新 PR 快照並執行純核心 evaluate()，完成前必須通過雙階段租約圍欄檢查。
+    let resolvedConclusion: 'success' | 'failure' = 'failure';
     try {
       const reader: AsyncForgeReader = this.client.createReadOnlyForgeReader(token);
       const prNumbers = await this.client.listOpenPullNumbersForHead(item.repository, item.headSha, token);
@@ -560,6 +564,7 @@ export class ServerGateApp {
           failureTitle: gateFailureTitle ?? 'ReviewLatch gate failed closed',
           failureSummary: gateFailureSummary,
         });
+        resolvedConclusion = 'failure';
       } else if (finalDecision !== null) {
         await this.client.completeCheckRun({
           repo: item.repository,
@@ -567,23 +572,25 @@ export class ServerGateApp {
           checkRunId,
           decision: finalDecision,
         });
+        resolvedConclusion = finalDecision.ready ? 'success' : 'failure';
       }
-
-      const completed = await this.ackOrEnqueueLateWriteRepair(item, leaseToken);
-      if (!completed) {
-        // ackOrEnqueueLateWriteRepair 已確保 store 內保留或補入 needsInvalidation = true 的重評項目，交由下一位持有租約者發送 in_progress。
-        return { processed: true, key: item.key, conclusion: 'requeued', checkRunId };
-      }
-
-      return {
-        processed: true,
-        key: item.key,
-        conclusion: finalDecision !== null && finalDecision.ready ? 'success' : 'failure',
-        checkRunId,
-      };
     } catch {
       return await this.handleTransientSnapshotFailure(item, leaseToken, token, checkRunId);
     }
+
+    // 在 completeCheckRun 成功落地並離開快照讀取 try/catch 後才執行 ack / 遲到寫入修復，避免 Outbox 確認異常被誤吞入快照重試。
+    const completed = await this.ackOrEnqueueLateWriteRepair(item, leaseToken);
+    if (!completed) {
+      // ackOrEnqueueLateWriteRepair 已確保 store 內保留或補入 needsInvalidation = true 的重評項目，交由下一位持有租約者發送 in_progress。
+      return { processed: true, key: item.key, conclusion: 'requeued', checkRunId };
+    }
+
+    return {
+      processed: true,
+      key: item.key,
+      conclusion: resolvedConclusion,
+      checkRunId,
+    };
   }
 
   private async handleTransientSnapshotFailure(

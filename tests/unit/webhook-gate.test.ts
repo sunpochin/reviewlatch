@@ -831,6 +831,58 @@ describe('durable dirty outbox, pre-read invalidation retries, rate-limit headro
       }),
     ).toThrow(InputError);
   });
+
+  test('never downgrades merge_group targetKind or drops queued PR/base/pins when decoy pull_request_head shares merge_group headSha', () => {
+    const mgSha = '9999999999999999999999999999999999999999';
+    const initialMg = upsertDirtyTarget(null, {
+      deliveryId: DELIVERY_1,
+      nowMs: 1_000,
+      target: {
+        targetKind: 'merge_group',
+        installationId: 9001,
+        repository: 'acme-corp/billing-api',
+        headSha: mgSha,
+        prNumbers: [10],
+        expectedBaseSha: PREV_SHA,
+        expectedBaseShaPrefix: PREV_SHA,
+        pinnedPrShas: { 10: HEAD_SHA },
+        supersededHeadSha: null,
+        baseBranch: 'main',
+        actorLogin: 'github-merge-queue[bot]',
+        isFork: false,
+      },
+    });
+    expect(initialMg.state.targetKind).toBe('merge_group');
+
+    // 共用同一 headSha 的誘餌開放 PR #99 送出 pull_request / pull_request_review 事件時，不得降級為 pull_request_head 或遺失 PR #10
+    const afterDecoyPr = upsertDirtyTarget(initialMg.state, {
+      deliveryId: DELIVERY_2,
+      nowMs: 2_000,
+      target: {
+        targetKind: 'pull_request_head',
+        installationId: 9001,
+        repository: 'acme-corp/billing-api',
+        headSha: mgSha,
+        prNumbers: [99],
+        expectedBaseSha: HEAD_SHA,
+        expectedBaseShaPrefix: HEAD_SHA.slice(0, 12),
+        pinnedPrShas: { 99: mgSha },
+        supersededHeadSha: null,
+        baseBranch: 'main',
+        actorLogin: 'mallory',
+        isFork: true,
+      },
+    });
+
+    expect(afterDecoyPr.duplicateDelivery).toBe(false);
+    expect(afterDecoyPr.state.targetKind).toBe('merge_group');
+    expect(afterDecoyPr.state.prNumbers).toEqual([10, 99]);
+    expect(afterDecoyPr.state.expectedBaseSha).toBe(PREV_SHA);
+    expect(afterDecoyPr.state.expectedBaseShaPrefix).toBe(PREV_SHA);
+    expect(afterDecoyPr.state.pinnedPrShas).toEqual({ 10: HEAD_SHA });
+    expect(afterDecoyPr.state.dirtySeq).toBe(2);
+    expect(afterDecoyPr.state.needsInvalidation).toBe(true);
+  });
 });
 
 describe('planWebhookDeliveryRecovery', () => {

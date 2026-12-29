@@ -1222,17 +1222,21 @@ export function upsertDirtyTarget(
   const hadExpiredLease = previous.status === 'leased' && nowMs >= previous.leaseExpiresAtMs;
   const requiresFreshInvalidation =
     previous.needsInvalidation || previous.activeInProgressCheckRunId === null || hadExpiredLease;
+  // 一旦紀錄屬於 merge_group，後續共用同一 headSha 的任何事件（含 commit_head 或誘餌 PR 的 pull_request_head）均不得降級 targetKind 或污染基準雜湊。
   const mergedTargetKind: DirtyTargetKind =
-    previous.targetKind === 'merge_group' && target.targetKind === 'commit_head'
-      ? 'merge_group'
-      : target.targetKind;
+    previous.targetKind === 'merge_group' ? 'merge_group' : target.targetKind;
+  const acceptIncomingMergeGroupMeta =
+    previous.targetKind !== 'merge_group' || target.targetKind === 'merge_group';
   const mergedBasePair = mergeExpectedBasePair(
     previous.expectedBaseSha,
     previous.expectedBaseShaPrefix,
-    target.expectedBaseSha,
-    target.expectedBaseShaPrefix,
+    acceptIncomingMergeGroupMeta ? target.expectedBaseSha : null,
+    acceptIncomingMergeGroupMeta ? target.expectedBaseShaPrefix : null,
   );
-  const mergedPinnedPrShas = mergePinnedPrShasRecord(previous.pinnedPrShas, target.pinnedPrShas);
+  const mergedPinnedPrShas = mergePinnedPrShasRecord(
+    previous.pinnedPrShas,
+    acceptIncomingMergeGroupMeta ? target.pinnedPrShas : undefined,
+  );
   const includeBaseFields =
     mergedTargetKind === 'merge_group'
     || mergedBasePair.expectedBaseSha !== null

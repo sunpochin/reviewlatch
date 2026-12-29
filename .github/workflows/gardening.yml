@@ -48,7 +48,13 @@ jobs:
               try {
                 if (reportPath && fs.existsSync(reportPath)) {
                   const parsed = JSON.parse(fs.readFileSync(reportPath, "utf8"));
-                  if (parsed && typeof parsed === "object" && parsed.checked && Array.isArray(parsed.findings)) {
+                  if (
+                    parsed
+                    && typeof parsed === "object"
+                    && parsed.checked
+                    && typeof parsed.checked === "object"
+                    && Array.isArray(parsed.findings)
+                  ) {
                     report = parsed;
                   }
                 }
@@ -68,16 +74,26 @@ jobs:
               md.push(`## Documentation Gardening — ${statusBadge}`);
               md.push("");
               md.push(`- **Files scanned**: \`${c.filesScanned}\` (\`${c.markdownFiles}\` Markdown docs, \`${c.headerFilesChecked}\` navigation headers, \`${c.linksChecked}\` relative links)`);
-              // 僅在無 incompleteLatestWave 漂移且基準總數 > 0 時顯示 N/N 通過比率，避免在 380/382 失敗表格上方誤導顯示 382/382。
-              const hasIncompleteWave = report.findings.some((f) => f && f.messageKey === "incompleteLatestWave");
-              if (typeof c.authoritativeBenchmarkTotal === "number" && c.authoritativeBenchmarkTotal > 0 && !hasIncompleteWave) {
+              // 僅在無基準完整性漂移且基準總數 > 0 時顯示 N/N 通過比率，避免在空測試集或波次不一致的失敗表格上方誤導顯示 N/N。
+              const benchInvalidKeys = new Set([
+                "incompleteLatestWave",
+                "emptyBenchTestSuite",
+                "missingBenchTestFile",
+                "verificationCiteDrift",
+                "missingBenchWaveResult",
+              ]);
+              const hasInvalidBench = report.findings.some(
+                (f) => f && typeof f === "object" && benchInvalidKeys.has(f.messageKey),
+              );
+              if (typeof c.authoritativeBenchmarkTotal === "number" && c.authoritativeBenchmarkTotal > 0 && !hasInvalidBench) {
                 md.push(`- **Authoritative adversarial benchmark**: \`${c.authoritativeBenchmarkTotal}/${c.authoritativeBenchmarkTotal}\``);
               }
               if (!report.ok) {
                 md.push("");
                 md.push("| Code | Location | Message | Remediation |");
                 md.push("| --- | --- | --- | --- |");
-                for (const f of report.findings) {
+                for (const rawFinding of report.findings) {
+                  const f = rawFinding && typeof rawFinding === "object" ? rawFinding : {};
                   md.push(`| \`${String(f.code ?? "").replace(/[`|\r\n]/g, "")}\` | <code>${esc(f.path)}:${esc(f.line)}</code> | ${esc(f.message)} | ${esc(f.remediation)} |`);
                 }
               }

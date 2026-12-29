@@ -1,19 +1,19 @@
-<!-- 檔案用途：記錄 150 個公開開源倉庫（目標 3,000、實測 2,980 筆已合併 PR）之匿名實證審計、異常案例與 API 邊界發現；所在層：實證分析文件；主要關聯：TECHNICAL.md、docs/empirical-oss-audit.md、docs/data/empirical-150-summary.json、docs/empirical-150-chart.html、scripts/empirical-audit-runner.mjs、scripts/empirical-audit-analyze.mjs。 -->
+<!-- 檔案用途：記錄 150 個公開開源倉庫（目標 3,000、實測 2,980 筆已合併 PR）之匿名實證審計靜態摘要；所在層：實證分析文件；主要關聯：TECHNICAL.md、README.md。 -->
 # Empirical OSS Audit Report (150 Repositories, 2,980 Audited Merged PRs)
 
-This report extends the earlier [25-repo / 500-PR baseline study](empirical-oss-audit.md) to **150 distinct public open-source GitHub organizations** across **8 major ecosystems** (targeting 20 most recently merged PRs per repository = 3,000 PRs; sampled on 2026-12-28 with `node dist/cli.mjs audit-history --repo <OWNER/REPO> --limit 20 --json`).
+This static report summarizes an anonymized read-only audit of **150 distinct public open-source GitHub organizations** across **8 major ecosystems** (targeting 20 most recently merged PRs per repository = 3,000 PRs; sampled on 2026-12-28 with `node dist/cli.mjs audit-history --repo <OWNER/REPO> --limit 20 --json`).
 
 - **Completed**: **149 / 150 repositories (2,980 merged PRs)** in strictly read-only, anonymized baseline mode.
-- **Fail-closed API edge case**: **1 / 150 (`repo-092`, `devops-cloud`)** exited `2` due to `review.user: null` (deleted GitHub account on a `COMMENTED` review). It is preserved honestly in the denominator rather than silently replaced.
-- **Interactive explorer & dataset**:
-  - Offline interactive dashboard (zero external CDN requests): [empirical-150-chart.html](empirical-150-chart.html)
-  - Anonymized JSON dataset: [data/empirical-150-summary.json](data/empirical-150-summary.json)
+- **Fail-closed API edge case**: **1 / 150 (`repo-092`, `devops-cloud`)** exited `2` due to `review.user: null` (deleted GitHub account on a `COMMENTED` review; subsequently fixed on `main`). It is preserved honestly in the denominator rather than silently replaced.
+
+> [!NOTE]
+> The one-off batch scraping scripts and generated HTML/JSON explorer files were removed during the P0 anti-bloat cleanup (`#57`). This static summary is preserved as historical context for why `reviewlatch` exists.
 
 No individual repository names, PR numbers, author logins, commit SHAs, or raw check names are disclosed, and **zero** GitHub mutations, comments, or merge actions were performed.
 
 ## 1. Methodology & Cohort Design
 
-- **Sampling criteria**: Public, non-archived, non-disabled, non-fork repositories pushed after `2026-06-01`, excluding pure list/tutorial repos (e.g., awesome lists, roadmaps, interview collections), **150 unique `owner.login` values**, and verified `>= 25` total merged PRs via batched GraphQL before scanning. The raw manifest and checkpoint cache stay strictly local inside gitignored `.audit-cache/`.
+- **Sampling criteria**: Public, non-archived, non-disabled, non-fork repositories pushed after `2026-06-01`, excluding pure list/tutorial repos (e.g., awesome lists, roadmaps, interview collections), **150 unique `owner.login` values**, and verified `>= 25` total merged PRs via batched GraphQL before scanning.
 - **Ecosystem cohorts** (150 targeted / 149 completed):
   - `systems-rust-go`: 25 / 25 repos (500 PRs)
   - `typescript-js`: 25 / 25 repos (500 PRs)
@@ -23,12 +23,12 @@ No individual repository names, PR numbers, author logins, commit SHAs, or raw c
   - `data-db-infra`: 15 / 15 repos (300 PRs)
   - `jvm-dotnet-web`: 15 / 15 repos (300 PRs)
   - `security-mobile-dev`: 10 / 10 repos (200 PRs)
-- **Mode & fail-closed baseline rules**: Same baseline mode (no `--config`) as the 25-repo study:
+- **Mode & fail-closed baseline rules**:
   - Requires at least one formal GitHub `APPROVED` review from a non-author on the exact merged `head` commit (after the latest `BaseRefChangedEvent`, if any). Unauthenticated `COMMENTED` markers are ignored.
   - Flags outstanding `CHANGES_REQUESTED` reviews and unresolved `PullRequestReviewThread` items.
   - Treats any non-`SUCCESS` check (including `SKIPPED`, `NEUTRAL`, `PENDING`, `CANCELLED`, `ACTION_REQUIRED`) as `checkFailed`, and zero non-`reviewlatch/` checks as `checkMissing`.
   - Reports classic unpinned commit statuses (`appId === null`, excluding `reviewlatch/`) as provenance telemetry only.
-- **Anonymization & leak guard**: `scripts/empirical-audit-analyze.mjs` exports only positional IDs (`repo-001`..`repo-150`, `repo-XXX#pr-YY`), cohort labels, coarse check-name buckets, and aggregate counts. It fails closed via `assertNoIdentityLeak` if any forbidden key (`repo`, `repository`, `author`, `reviewers`, `head`, `pullRequests`, `stderrSummary`, `prNumber`), raw `owner/repo` string, 40-character commit SHA, or unexpected `github.com/` URL appears in the exported JSON or HTML.
+- **Anonymization & leak guard**: Only positional IDs (`repo-001`..`repo-150`, `repo-XXX#pr-YY`), cohort labels, coarse check-name buckets, and aggregate counts were retained; raw `owner/repo` strings, 40-character commit SHAs, and external `github.com/` URLs were excluded.
 - **Known measurement limitations**:
   - GitHub GraphQL `PullRequestReviewThread` does not expose `resolvedAt`, so thread resolution reflects current state rather than exact merge-time state.
   - Baseline JSON records non-`SUCCESS` check names without raw conclusion strings (`SKIPPED` vs `FAILURE` vs `CANCELLED`); baseline check-gap totals therefore overestimate true CI failures until scoped by a per-repo `reviewlatch.json`.
@@ -102,8 +102,6 @@ Notable cross-ecosystem contrasts at `n = 2,980`:
 
 ## 4. Anonymized Anomaly Case Analysis
 
-Full filterable anomaly records are embedded in [empirical-150-chart.html](empirical-150-chart.html) and [data/empirical-150-summary.json](data/empirical-150-summary.json).
-
 | Anomaly Category | Total Count | Representative Anonymized Cases |
 | --- | ---: | --- |
 | Unresolved thread storms (`>= 5` threads/PR) | 40 PRs | `repo-080#pr-05` (`systems-rust-go`): **51** unresolved threads without fresh approval; `repo-115#pr-14` (`jvm-dotnet-web`): **34** unresolved threads; `repo-073#pr-07` (`systems-rust-go`): **15** unresolved threads. |
@@ -120,14 +118,14 @@ Full filterable anomaly records are embedded in [empirical-150-chart.html](empir
 
 1. **Deleted-account ghost review (`review.user: null`) on `repo-092`**:
    - Read-only diagnostic verified `1 / 20` sampled merged PRs contained a `COMMENTED` review whose REST API payload had `user: null` (deleted GitHub account). `src/github.ts` (`object(r.user, 'review.user')`) failed closed with `invalid: review.user`.
-   - **Why no patch is bundled in this PR**: Per `AGENTS.md`, review-trust changes require independent review and an isolated PR. Importantly, a naive fix mapping `user: null` to a shared `'ghost'` login string would introduce a subtle bug in `hasOutstandingChangesRequested` (`src/history.ts`): two *different* deleted accounts could collide under the same `'ghost'` key, letting a later `APPROVED`/`DISMISSED` from one deleted user accidentally clear another deleted user's `CHANGES_REQUESTED`. A dedicated follow-up PR should key `null`-user reviews uniquely (e.g., by immutable `review.id`) while excluding them from trusted reviewer coverage.
+   - Fixed in a follow-up PR by keying `null`-user reviews uniquely by immutable `review.id` (or index fallback) while excluding them from trusted reviewer coverage.
 2. **Stale/divergent `GET /rate_limit` under sustained GraphQL batch scanning**:
    - After ~47 repos in Pass 1, `GET /rate_limit` continued reporting `graphql.remaining: 4,361` (`used: 639`, `reset: 1798480406`), while actual `POST /graphql` calls returned `X-Ratelimit-Remaining: 0`, `X-Ratelimit-Used: 5,000`, `X-Ratelimit-Reset: 1798478601` (`graphql_rate_limit`).
-   - `scripts/empirical-audit-runner.mjs` was updated to probe `POST /graphql -i` HTTP response headers directly and take `min(headerRemaining, restRemaining)`, which accurately paused `778s` until reset before completing Pass 2 cleanly.
+   - Probing `POST /graphql -i` HTTP response headers directly and taking `min(headerRemaining, restRemaining)` accurately paused `778s` until reset before completing Pass 2 cleanly.
 3. **CLI `--json` error masking on `stdout`**:
-   - `dist/cli.mjs audit-history --json` emits `{"schemaVersion":1,"error":"github"}` on `stdout` with empty `stderr`, hiding whether `gh` failed due to a transient network/secondary-limit blip vs a permanent schema error. The batch runner now inspects both `stdout` JSON and `stderr`, retrying `github_operation_error` with bounded exponential backoff (recovering 4 transient failures in Pass 2: `repo-056`, `repo-057`, `repo-058`, `repo-060`).
+   - `dist/cli.mjs audit-history --json` emitted `{"schemaVersion":1,"error":"github"}` on `stdout` with empty `stderr`, hiding whether `gh` failed due to a transient network/secondary-limit blip vs a permanent schema error (tracked for Agent-First remediation JSON in `#59`).
 
-## 6. Latency, Quota & Reproducible Runner Usage
+## 6. Latency & Quota Observations
 
 | Metric | Value |
 | --- | ---: |
@@ -137,26 +135,10 @@ Full filterable anomaly records are embedded in [empirical-150-chart.html](empir
 | Total wall-clock elapsed (Pass 1 + quota wait + Pass 2 `--retry-errors`, `concurrency=3`) | `6,580 s` (`109.7 min`) |
 | Effective GraphQL cost per 20-PR repo | ~`85–105` GraphQL pts (requiring ~2 hourly windows for 150 repos) |
 
-### Running Locally With Your Own Manifest
-
-```sh
-bun run build
-node scripts/empirical-audit-runner.mjs \
-  --manifest /path/to/private-manifest.json \
-  --cache-dir .audit-cache/empirical-150 \
-  --limit 20 --concurrency 3 --min-core 300 --min-graphql 400 --retry-errors
-
-node scripts/empirical-audit-analyze.mjs \
-  --cache-dir .audit-cache/empirical-150 \
-  --json-out docs/data/empirical-150-summary.json \
-  --html-out docs/empirical-150-chart.html \
-  --target-repos 150
-```
-
 ## 7. Architectural Takeaways
 
 1. **Unresolved review threads slip past fresh approvals at scale**: `126 / 298` (`42.3%`) unresolved-thread PRs across 8 ecosystems already had a fresh formal `APPROVED` review on `head`, confirming that deterministic thread-resolution checks complement GitHub approvals.
 2. **Stale approvals affect more than a quarter of OSS repos**: `41 / 149` (`27.5%`) repos merged at least one PR with a stale approval (`127` PRs total; up to `10/20` in one repo). Exact `HEAD` SHA binding remains essential in any high-velocity workflow.
 3. **Classic unpinned statuses are endemic**: `36.8%` of PRs (`67 / 149` repos; `46` exclusively unpinned) lacked a GitHub App ID on at least one check status, validating ReviewLatch's choice to report provenance separately while encouraging App-pinned `requiredChecks`.
 4. **Policy scoping cuts baseline noise without hiding real defects**: `898 / 2,980` (`30.1%`) PRs were flagged solely for baseline non-`SUCCESS` checks (max `198` checks on a single PR), whereas `1,720 / 2,980` (`57.7%`) still carried human-gate gaps.
-5. **Large-scale read-only audits require header-authoritative quota guards**: Relying solely on `GET /rate_limit` fails under sustained GraphQL load; future batch tooling and CLI telemetry should respect live `X-Ratelimit-*` HTTP headers directly.
+5. **Large-scale read-only audits require header-authoritative quota guards**: Relying solely on `GET /rate_limit` fails under sustained GraphQL load; future telemetry should respect live `X-Ratelimit-*` HTTP headers directly.

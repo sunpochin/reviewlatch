@@ -1,8 +1,9 @@
 /* 檔案用途：驗證放行與失效邊界；所在層：單元測試；主要關聯：gate.ts。 */
 import { describe, expect, test } from 'bun:test';
+import { latestChecksByName } from '../../src/checks.ts';
 import { completedCodexSummary, evaluate, isCleanGeminiReview, isGeminiFailure, isGeminiReview, reviewedCommit } from '../../src/gate.ts';
 import { parsePolicy } from '../../src/policy.ts';
-import { parseSnapshot } from '../../src/model.ts';
+import { parseSnapshot, parseStrictJson } from '../../src/model.ts';
 import { HEAD, policy, snapshot } from '../fixtures.ts';
 
 describe('review evidence', () => {
@@ -272,5 +273,67 @@ describe('input boundary', () => {
   test('does not treat missing evidence as an empty successful response', () => {
     expect(() => parseSnapshot({ ...snapshot(), threads: undefined })).toThrow();
     expect(() => parseSnapshot({ ...snapshot(), head: 'aaaaaaa' })).toThrow();
+  });
+});
+
+describe('fail-closed invariants', () => {
+  test('parseStrictJson rejects duplicate JSON keys and own __proto__', () => {
+    expect(() => parseStrictJson('{"a":1,"a":2}')).toThrow();
+    expect(() => parseStrictJson('{"__proto__":{"polluted":true}}')).toThrow();
+    expect(parseStrictJson('{"a":1,"b":"ok"}')).toEqual({ a: 1, b: 'ok' });
+  });
+
+  test('parseSnapshot and parsePolicy reject sparse arrays, unknown keys, own __proto__, calendar rollover, and 24:00:00Z', () => {
+    const sparseChecks = new Array(1);
+    expect(() => parseSnapshot({ ...snapshot(), checks: sparseChecks })).toThrow();
+    expect(() => parseSnapshot({ ...snapshot(), extraField: true })).toThrow();
+    const withProto = JSON.parse('{"schemaVersion":1,"__proto__":{"x":1}}') as Record<string, unknown>;
+    expect(() => parsePolicy({ ...policy(), ...withProto })).toThrow();
+    const rollover = snapshot();
+    rollover.lastBaseChange = '2026-02-30T00:00:00Z';
+    expect(() => parseSnapshot(rollover)).toThrow();
+    const hour24 = snapshot();
+    hour24.lastBaseChange = '2026-01-02T24:00:00Z';
+    expect(() => parseSnapshot(hour24)).toThrow();
+  });
+
+  test('equal-timestamp review tie-breaking fails closed and PENDING/lowercase cannot clear CHANGES_REQUESTED', () => {
+    const sameTime = '2026-01-02T00:00:00.000Z';
+    const tie = snapshot();
+    tie.reviews = [
+      { login: 'reviewer-example', state: 'APPROVED', commit: HEAD, body: '', at: sameTime },
+      { login: 'reviewer-example', state: 'DISMISSED', commit: HEAD, body: '', at: sameTime },
+      { login: 'reviewer-example', state: 'CHANGES_REQUESTED', commit: HEAD, body: '', at: sameTime },
+    ];
+    const tieReasons = evaluate(tie, policy()).reasons.map((r) => r.code);
+    expect(tieReasons).toContain('changesRequested');
+    expect(tieReasons).toContain('reviewMissing');
+
+    const dismissedTie = snapshot();
+    dismissedTie.reviews = [
+      { login: 'reviewer-example', state: 'APPROVED', commit: HEAD, body: '', at: sameTime },
+      { login: 'reviewer-example', state: 'DISMISSED', commit: HEAD, body: '', at: sameTime },
+    ];
+    expect(evaluate(dismissedTie, policy()).reasons.map((r) => r.code)).toContain('reviewMissing');
+
+    const nonClearing = snapshot();
+    nonClearing.reviews = [
+      { login: 'reviewer-example', state: 'CHANGES_REQUESTED', commit: HEAD, body: '', at: '2026-01-02T00:00:00.000Z' },
+      { login: 'reviewer-example', state: 'PENDING', commit: HEAD, body: '', at: '2026-01-02T00:01:00.000Z' },
+      { login: 'reviewer-example', state: 'approved', commit: HEAD, body: '', at: '2026-01-02T00:02:00.000Z' },
+    ];
+    expect(evaluate(nonClearing, policy()).reasons.map((r) => r.code)).toContain('changesRequested');
+  });
+
+  test('latestChecksByName rejects non-zero sub-millisecond timestamps and ambiguous null startedAt duplicates', () => {
+    expect(() =>
+      latestChecksByName([{ name: 'test', startedAt: '2026-01-02T00:00:00.1234Z' }]),
+    ).toThrow(RangeError);
+    expect(() =>
+      latestChecksByName([
+        { name: 'test', startedAt: '2026-01-02T00:00:00.000Z' },
+        { name: 'test', startedAt: null },
+      ]),
+    ).toThrow('ambiguous-check-timestamps');
   });
 });

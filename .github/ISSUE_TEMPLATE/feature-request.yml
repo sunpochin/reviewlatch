@@ -1,0 +1,24 @@
+# 檔案用途：精簡功能提案 Issue 模板（含防膨脹確認）；所在層：GitHub 模板；主要關聯：AGENTS.md、CONTRIBUTING.md。
+name: Feature Request
+description: Propose a change that fits ReviewLatch's read-only, deterministic PR delivery latch scope.
+title: "[Feature] <short summary>"
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem & Minimal Proposal
+      description: What delivery-gate problem does this solve, and what is the smallest change needed?
+    validations:
+      required: true
+  - type: checkboxes
+    id: constitution
+    attributes:
+      label: Anti-Bloat Constitution Check (see AGENTS.md)
+      options:
+        - label: Strictly read-only (no GitHub mutations or host-state writes)
+          required: true
+        - label: Uses structured signals (no unstructured AI bot prose regexes or Markdown parsers)
+          required: true
+        - label: English-only CLI runtime, zero IDE/host coupling, zero new dependencies
+          required: true

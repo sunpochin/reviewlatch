@@ -1,4 +1,4 @@
-# 檔案用途：消費端可複製的手動審查檢查；所在層：範例，非自動啟用；主要關聯：action.yml、docs/security.md。
+# 檔案用途：消費端可複製的唯讀手動審查檢查；所在層：範例，非自動啟用；主要關聯：action.yml、docs/security.md。
 name: ReviewLatch manual review check
 on:
   workflow_dispatch:
@@ -7,7 +7,7 @@ on:
         description: Pull request number to inspect
         required: true
         type: string
-# 為什麼使用手動入口：不把 PR 提供的程式碼放進持有寫入 token 的執行環境。
+# 為什麼使用手動入口：不把 PR 提供的程式碼放進不信任的執行環境，且嚴守唯讀權限。
 permissions:
   contents: read
   pull-requests: read
@@ -27,8 +27,6 @@ jobs:
           repository: ${{ github.repository }}
           pull-request: ${{ inputs.pull_request }}
           config: .github/reviewlatch.json
-          publish: 'false'
         env:
           GH_TOKEN: ${{ github.token }}
-# To opt into status publication, change statuses to write and publish to 'true'.
-# Configure .github/reviewlatch.json on the default branch before running this.
+# ReviewLatch is strictly read-only. Configure .github/reviewlatch.json on the default branch before running this.

@@ -28,16 +28,16 @@ test('zero-dependency Node ESM bundle runs CLI and pure API without Bun runtime'
     });
     expect(buildLib.status).toBe(0);
 
-    // 驗證三語說明皆可由純 Node.js 執行，不應觸發 __require.main 或 Bun.* 例外。
-    for (const locale of ['en', 'zh', 'id'] as const) {
-      const help = spawnSync('node', [cliOut, '--help', '--locale', locale], {
-        cwd: ROOT,
-        encoding: 'utf8',
-      });
-      expect(help.status).toBe(0);
-      expect(help.stderr).toBe('');
-      expect(help.stdout).toContain('audit-history');
-    }
+    // 驗證純英文說明可由純 Node.js 執行，且不包含已移除的寫入與多語系旗標。
+    const help = spawnSync('node', [cliOut, '--help'], {
+      cwd: ROOT,
+      encoding: 'utf8',
+    });
+    expect(help.status).toBe(0);
+    expect(help.stderr).toBe('');
+    expect(help.stdout).toContain('audit-history');
+    expect(help.stdout).not.toContain('--locale');
+    expect(help.stdout).not.toContain('review-post');
 
     const ready = spawnSync('node', [cliOut, 'check', '--config', 'examples/reviewlatch.json', '--snapshot', 'examples/ready.json'], {
       cwd: ROOT,

@@ -1,7 +1,7 @@
-# 檔案用途：唯讀為預設的 GitHub Actions 轉接；所在層：公開 action；主要關聯：examples/review-gate.yml、docs/security.md。
+# 檔案用途：唯讀的 GitHub Actions 轉接；所在層：公開 action；主要關聯：examples/review-gate.yml、docs/security.md。
 name: ReviewLatch
 author: sunpochin
-description: Check current PR review evidence using trusted code and policy.
+description: Check current PR review evidence using trusted code and policy (read-only).
 branding:
   icon: shield
   color: blue
@@ -15,12 +15,6 @@ inputs:
   config:
     description: Trusted policy file path in the runner workspace
     required: true
-  publish:
-    description: Explicitly publish a per-PR commit status (requires statuses write)
-    default: 'false'
-  locale:
-    description: Human-readable output language (en, zh, id, ja, ko, es)
-    default: en
 runs:
   using: composite
   steps:
@@ -34,63 +28,21 @@ runs:
         REVIEWLATCH_REPOSITORY: ${{ inputs.repository }}
         REVIEWLATCH_PR: ${{ inputs.pull-request }}
         REVIEWLATCH_CONFIG: ${{ inputs.config }}
-        REVIEWLATCH_PUBLISH: ${{ inputs.publish }}
-        REVIEWLATCH_LOCALE: ${{ inputs.locale }}
       run: |
         set -euo pipefail
-        locale="${REVIEWLATCH_LOCALE:-en}"
-        case "$locale" in
-          en|zh|id|ja|ko|es) ;;
-          *)
-            echo "Invalid locale input / 不支援的語系參數 / Masukan bahasa tidak valid / 無効なロケール / 잘못된 로케일 입력 / Idioma no válido" >&2
-            exit 2
-            ;;
-        esac
-        fail_input() {
-          local kind="$1"
-          case "$locale:$kind" in
-            zh:pr) echo "輸入格式不正確: pull-request" >&2 ;;
-            id:pr) echo "Masukan tidak valid: pull-request" >&2 ;;
-            ja:pr) echo "入力が不正です: pull-request" >&2 ;;
-            ko:pr) echo "잘못된 입력입니다: pull-request" >&2 ;;
-            es:pr) echo "Entrada no válida: pull-request" >&2 ;;
-            *:pr) echo "Invalid input: pull-request" >&2 ;;
-            zh:repo) echo "輸入格式不正確: repository" >&2 ;;
-            id:repo) echo "Masukan tidak valid: repository" >&2 ;;
-            ja:repo) echo "入力が不正です: repository" >&2 ;;
-            ko:repo) echo "잘못된 입력입니다: repository" >&2 ;;
-            es:repo) echo "Entrada no válida: repository" >&2 ;;
-            *:repo) echo "Invalid input: repository" >&2 ;;
-            zh:config) echo "輸入格式不正確: config" >&2 ;;
-            id:config) echo "Masukan tidak valid: config" >&2 ;;
-            ja:config) echo "入力が不正です: config" >&2 ;;
-            ko:config) echo "잘못된 입력입니다: config" >&2 ;;
-            es:config) echo "Entrada no válida: config" >&2 ;;
-            *:config) echo "Invalid input: config" >&2 ;;
-            zh:publish) echo "輸入格式不正確: publish" >&2 ;;
-            id:publish) echo "Masukan tidak valid: publish" >&2 ;;
-            ja:publish) echo "入力が不正です: publish" >&2 ;;
-            ko:publish) echo "잘못된 입력입니다: publish" >&2 ;;
-            es:publish) echo "Entrada no válida: publish" >&2 ;;
-            *:publish) echo "Invalid input: publish" >&2 ;;
-          esac
-          exit 2
-        }
-        # 驗證 PR 編號與非空旗標，避免輸入夾帶 --json/--publish 造成 argv 注入，並維持六語錯誤訊息一致。
+        # 驗證 PR 編號與非空旗標，避免輸入夾帶 --json 等旗標造成 argv 注入。
         if [[ ! "$REVIEWLATCH_PR" =~ ^[1-9][0-9]*$ ]]; then
-          fail_input pr
+          echo "Invalid input: pull-request" >&2
+          exit 2
         fi
         if [[ -z "$REVIEWLATCH_REPOSITORY" || "$REVIEWLATCH_REPOSITORY" == -* ]]; then
-          fail_input repo
+          echo "Invalid input: repository" >&2
+          exit 2
         fi
         if [[ -z "$REVIEWLATCH_CONFIG" || "$REVIEWLATCH_CONFIG" == -* ]]; then
-          fail_input config
+          echo "Invalid input: config" >&2
+          exit 2
         fi
         # 輸入經環境變數與 argv 傳入，不能當 shell 程式碼插值。
-        args=(gate "$REVIEWLATCH_PR" --repo "$REVIEWLATCH_REPOSITORY" --config "$REVIEWLATCH_CONFIG" --locale "$locale")
-        case "$REVIEWLATCH_PUBLISH" in
-          true) args+=(--publish) ;;
-          false) ;;
-          *) fail_input publish ;;
-        esac
+        args=(gate "$REVIEWLATCH_PR" --repo "$REVIEWLATCH_REPOSITORY" --config "$REVIEWLATCH_CONFIG")
         bun --no-env-file "$REVIEWLATCH_ACTION_PATH/src/cli.ts" "${args[@]}"

@@ -68,8 +68,9 @@ test('node dynamically imports dist/index.mjs and evaluates snapshots accurately
 test('npm pack --dry-run succeeds cleanly and includes dist artifacts', () => {
   const pack = spawnSync('npm', ['pack', '--dry-run', '--json'], { encoding: 'utf8' });
   expect(pack.status).toBe(0);
-  const parsed = JSON.parse(pack.stdout) as Array<{ files: Array<{ path: string }> }>;
-  const paths = new Set(parsed[0]!.files.map((f) => f.path));
+  const parsed = JSON.parse(pack.stdout) as Array<{ files: Array<{ path: string }> }> | Record<string, { files: Array<{ path: string }> }>;
+  const first = Array.isArray(parsed) ? parsed[0] : Object.values(parsed)[0];
+  const paths = new Set(first!.files.map((f) => f.path));
   expect(paths.has('dist/cli.mjs')).toBe(true);
   expect(paths.has('dist/index.mjs')).toBe(true);
 });

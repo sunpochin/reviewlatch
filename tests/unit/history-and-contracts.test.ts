@@ -850,9 +850,10 @@ test('collectMergedHistory fails closed on repo mismatch, duplicate PRs, bad dat
   }, 'example/project')).toThrow(OperationError);
 });
 
-test.each(['en', 'zh', 'id', 'ja', 'ko', 'es'] as const)('CLI audit-history runs offline in baseline and policy modes in %s', (locale) => {
+test('CLI audit-history runs offline in baseline and policy modes in English', () => {
   const baseOut: string[] = [];
-  expect(main(['audit-history', '--snapshots', 'examples/history.json', '--locale', locale], () => { throw new Error('network'); }, (l) => baseOut.push(l))).toBe(1);
+  expect(main(['audit-history', '--snapshots', 'examples/history.json'], () => { throw new Error('network'); }, (l) => baseOut.push(l))).toBe(1);
+  expect(baseOut.join('\n')).toContain('baseline audit');
   expect(baseOut.join('\n')).not.toContain('undefined');
   expect(baseOut.join('\n')).toContain('#103');
   expect(baseOut.join('\n')).toContain('#102');
@@ -883,9 +884,9 @@ test('CLI audit-history returns 0 when all merged PRs are clean and rejects inva
     const emptyFile = join(dir, 'empty.json');
     writeFileSync(emptyFile, JSON.stringify({ schemaVersion: 1, snapshots: [] }));
     const emptyOut: string[] = [];
-    expect(main(['audit-history', '--snapshots', emptyFile, '--locale', 'zh'], () => { throw new Error('network'); }, (l) => emptyOut.push(l))).toBe(0);
-    expect(emptyOut[0]).toBe('(基線審計)');
-    expect(emptyOut[2]).toContain('沒有找到可審計的已合併 PR');
+    expect(main(['audit-history', '--snapshots', emptyFile], () => { throw new Error('network'); }, (l) => emptyOut.push(l))).toBe(0);
+    expect(emptyOut[0]).toBe('(baseline audit)');
+    expect(emptyOut[2]).toContain('No merged pull requests found to audit.');
 
     const badInvocations = [
       ['audit-history', '--snapshots', cleanFile, '--repo', 'example/project'],
@@ -894,6 +895,8 @@ test('CLI audit-history returns 0 when all merged PRs are clean and rejects inva
       ['audit-history', '--repo', 'example/project', '--limit', '0'],
       ['audit-history', '--repo', 'example/project', '--limit', '51'],
       ['audit-history', '--repo', 'example/project', '--limit', 'abc'],
+      ['audit-history', '--repo', 'example/project', '--locale', 'zh'],
+      ['audit-history', '--snapshots', cleanFile, '--format', 'sarif'],
       ['audit-history', '--repo', 'example/project', '--execute'],
       ['audit-history', '--repo', 'example/project', '--publish'],
       ['audit-history', '--repo', 'example/project', '--release'],
@@ -912,7 +915,7 @@ test('CLI audit-history returns 0 when all merged PRs are clean and rejects inva
 });
 
 test('architectural contract: pure core modules reachable from src/index.ts perform zero I/O', () => {
-  const pureFiles = ['index.ts', 'model.ts', 'policy.ts', 'checks.ts', 'readiness.ts', 'gate.ts', 'review-loop.ts', 'history.ts'];
+  const pureFiles = ['index.ts', 'model.ts', 'policy.ts', 'checks.ts', 'readiness.ts', 'gate.ts', 'history.ts'];
   const allowedTargets = new Set(pureFiles.map((f) => `./${f}`));
 
   for (const file of pureFiles) {
@@ -926,6 +929,17 @@ test('architectural contract: pure core modules reachable from src/index.ts perf
     expect(codeOnly).not.toMatch(/\bprocess\./);
     expect(codeOnly).not.toMatch(/\bfetch\s*\(/);
     expect(codeOnly).not.toMatch(/\bspawnSync\b/);
+  }
+});
+
+test('architectural contract: src/ is strictly read-only (no GitHub mutations or file writes)', () => {
+  const srcFiles = readdirSync('src').filter((f) => f.endsWith('.ts'));
+  for (const file of srcFiles) {
+    const codeOnly = stripTsComments(readFileSync(join('src', file), 'utf8'));
+    expect(codeOnly).not.toContain('--method');
+    expect(codeOnly).not.toMatch(/['"](?:PUT|POST|PATCH|DELETE)['"]/);
+    expect(codeOnly).not.toMatch(/\bmutation\s*\(/);
+    expect(codeOnly).not.toMatch(/\b(?:writeFileSync|appendFileSync|openSync|unlinkSync|rmSync|mkdirSync|mkdtempSync)\b/);
   }
 });
 
@@ -972,11 +986,16 @@ test('executable documentation contract: README offline commands run and match d
   expect(main(toArgv(pkg.scripts['demo:audit']!), () => { throw new Error('network'); }, () => {})).toBe(1);
 });
 
-test('action.yml contract: accepts ja/ko/es, emits localized fail_input, and rejects invalid locale', () => {
+test('action.yml contract: strictly read-only English-only validation', () => {
   const yaml = readFileSync('action.yml', 'utf8');
+  expect(yaml).not.toContain('REVIEWLATCH_LOCALE');
+  expect(yaml).not.toContain('REVIEWLATCH_PUBLISH');
+  expect(yaml).not.toContain('--locale');
+  expect(yaml).not.toContain('--publish');
+
   const runIdx = yaml.indexOf('run: |');
   expect(runIdx).toBeGreaterThan(0);
-  // 移除 bun 執行行，僅離線驗證 shell 的語系白名單與錯誤文案。
+  // 移除 bun 執行行，僅離線驗證 shell 的輸入驗證與純英文錯誤文案。
   const script = yaml
     .slice(runIdx + 'run: |'.length)
     .split('\n')
@@ -987,29 +1006,13 @@ test('action.yml contract: accepts ja/ko/es, emits localized fail_input, and rej
   const runAction = (env: Record<string, string>) =>
     spawnSync('bash', ['-c', script], { encoding: 'utf8', env: { PATH: process.env.PATH ?? '/usr/bin:/bin', ...env } });
 
-  for (const [locale, expected] of [
-    ['ja', '入力が不正です: pull-request'],
-    ['ko', '잘못된 입력입니다: pull-request'],
-    ['es', 'Entrada no válida: pull-request'],
+  for (const [env, expected] of [
+    [{ REVIEWLATCH_PR: 'abc', REVIEWLATCH_REPOSITORY: 'example/project', REVIEWLATCH_CONFIG: 'examples/reviewlatch.json' }, 'Invalid input: pull-request'],
+    [{ REVIEWLATCH_PR: '1', REVIEWLATCH_REPOSITORY: '--json', REVIEWLATCH_CONFIG: 'examples/reviewlatch.json' }, 'Invalid input: repository'],
+    [{ REVIEWLATCH_PR: '1', REVIEWLATCH_REPOSITORY: 'example/project', REVIEWLATCH_CONFIG: '' }, 'Invalid input: config'],
   ] as const) {
-    const res = runAction({
-      REVIEWLATCH_LOCALE: locale,
-      REVIEWLATCH_PR: 'abc',
-      REVIEWLATCH_REPOSITORY: 'example/project',
-      REVIEWLATCH_CONFIG: 'examples/reviewlatch.json',
-      REVIEWLATCH_PUBLISH: 'false',
-    });
+    const res = runAction(env);
     expect(res.status).toBe(2);
     expect(res.stderr).toContain(expected);
   }
-
-  const badLocale = runAction({
-    REVIEWLATCH_LOCALE: 'fr',
-    REVIEWLATCH_PR: '1',
-    REVIEWLATCH_REPOSITORY: 'example/project',
-    REVIEWLATCH_CONFIG: 'examples/reviewlatch.json',
-    REVIEWLATCH_PUBLISH: 'false',
-  });
-  expect(badLocale.status).toBe(2);
-  expect(badLocale.stderr).toContain('Invalid locale input');
 });

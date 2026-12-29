@@ -29,7 +29,7 @@
       "default": "./dist/index.mjs"
     }
   },
-  "files": ["dist", "src", "examples", "assets", "docs", "integrations", "action.yml", "AGENTS.md", "TECHNICAL.md", "CHANGELOG.md", "README.md", "README.zh-TW.md", "CONTRIBUTING.md", "LICENSE", "NOTICE.md"],
+  "files": ["dist", "src", "examples", "assets", "docs", "action.yml", "AGENTS.md", "TECHNICAL.md", "CHANGELOG.md", "README.md", "README.zh-TW.md", "CONTRIBUTING.md", "LICENSE", "NOTICE.md"],
   "engines": { "node": ">=18.0.0", "bun": ">=1.4.2" },
   "scripts": {
     "build": "node scripts/build-npm.mjs",

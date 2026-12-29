@@ -1,31 +1,24 @@
 /*
 檔案用途：透過既有 gh 登入取得完整 GitHub 證據；所在層：外部 API adapter。
-主要關聯：model.ts、gate.ts、delivery.ts；固定 github.com 並以 argv 呼叫，避免 shell 注入。
+主要關聯：model.ts、gate.ts、history.ts；固定 github.com 並以 argv 呼叫，避免 shell 注入。
 */
 import { spawnSync } from 'node:child_process';
 import { array, ASCII_LOGIN_RE, boolean, InputError, integer, isPlainObject, nonBlankString, object, parseIsoInstant, parseSnapshot, repository, sha, UNKNOWN_COMMIT_SHA, type Snapshot } from './model.ts';
 import { completedCodexSummary, isBotFailureForKind, isCodexSummary, isInlineCountReviewKind, reviewedCommit, sameRevision } from './gate.ts';
 import { DEFAULT_HISTORY_LIMIT, MAX_HISTORY_LIMIT } from './history.ts';
 import { parsePolicy, type Policy } from './policy.ts';
-import { parseReviewIssueComments, type ReviewIssueComment } from './review-loop.ts';
 
 export type Runner = (args: string[]) => unknown;
 export class OperationError extends Error {
   // 改用顯式欄位宣告而非 parameter property，確保 Node.js >= 22.6 strip-types 模式不需額外轉譯即可載入。
-  public code: 'github' | 'changed' | 'publicationUnknown' | 'blocked' | 'expectedHead';
-  public readonly invalidLine: boolean;
-  constructor(
-    code: 'github' | 'changed' | 'publicationUnknown' | 'blocked' | 'expectedHead',
-    options: { invalidLine?: boolean } = {},
-  ) {
+  public code: 'github' | 'changed';
+  constructor(code: 'github' | 'changed') {
     super(code);
     this.name = 'OperationError';
     this.code = code;
-    this.invalidLine = options.invalidLine === true;
   }
 }
 
-const INVALID_LINE_FIELDS = new Set(['line', 'side', 'start_line', 'start_side', 'position']);
 const REST_CHECK_PENDING_STATUSES = new Set(['QUEUED', 'IN_PROGRESS', 'WAITING', 'REQUESTED', 'PENDING']);
 
 function asciiStateUpper(value: unknown): string {
@@ -34,54 +27,12 @@ function asciiStateUpper(value: unknown): string {
   return value.toUpperCase();
 }
 
-// 僅在 GitHub REST 明確因 HTTP 422 行號／diff hunk 驗證失敗拒收時，才允許退回檔案層級 thread；
-// HTTP 422 狀態必須由 output（runGh 的 stderr）確立，結構化 errors[].field JSON 則可來自 gh api 寫入的 stdout responseBody。
-export function isInvalidLineRejection(output: string, responseBody = ''): boolean {
-  if (typeof output !== 'string' || !output.length) return false;
-  // 若標頭行已指出非 422 狀態碼（如 HTTP 500/502），即使回應本文夾帶 "422" 也不可誤判為 422。
-  const headerStatuses = [...output.matchAll(/(?:^|\n)\s*(?:gh:\s*.*?\(HTTP (\d{3})\)|HTTP\/[0-9.]+\s+(\d{3})\b)/gm)]
-    .map((m) => m[1] ?? m[2]);
-  if (headerStatuses.some((code) => code !== '422')) return false;
-  const hasHttp422 =
-    headerStatuses.includes('422') ||
-    /"status"\s*:\s*"?422"?(?=[,}\s]|$)/.test(output);
-  if (!hasHttp422) return false;
-  const combined = typeof responseBody === 'string' && responseBody.length ? `${output}\n${responseBody}` : output;
-  // 若回應含結構化 errors 陣列或 field 欄位，只認明確指向 line/side/position 的欄位錯誤，避免 body/commit_id 的文字提到 diff_hunk 被誤判。
-  if (/"errors"\s*:/.test(combined) || /"field"\s*:/.test(combined)) {
-    const jsonCandidates = [
-      ...(typeof responseBody === 'string' && responseBody.trim() ? [responseBody.trim()] : []),
-      ...(combined.match(/\{[\s\S]*\}/) ?? []),
-    ];
-    for (const candidate of jsonCandidates) {
-      try {
-        const parsed = JSON.parse(candidate) as { errors?: unknown };
-        if (Array.isArray(parsed.errors)) {
-          return parsed.errors.some((entry) =>
-            entry !== null && typeof entry === 'object'
-            && typeof (entry as { field?: unknown }).field === 'string'
-            && INVALID_LINE_FIELDS.has((entry as { field: string }).field),
-          );
-        }
-      } catch {
-        // 非完整 JSON 時繼續嘗試下一個候選或退回嚴格 field 鍵比對，不掃描自由文字 message。
-      }
-    }
-    return /"field"\s*:\s*"(?:line|side|start_line|start_side|position)"/.test(combined);
-  }
-  return /\b(?:diff_hunk|diff hunk|pull_request_review_comment\.(?:line|side|start_line|start_side|position))\b/i.test(combined);
-}
-
 export function runGh(args: string[]): unknown {
   const result = spawnSync('gh', ['api', '--hostname', 'github.com', ...args], {
     encoding: 'utf8', timeout: 60_000, maxBuffer: 32 * 1024 * 1024,
     env: { ...process.env, GH_PROMPT_DISABLED: '1', GH_PAGER: 'cat' },
   });
-  // HTTP 422 狀態僅信賴 stderr，避免非 422 錯誤的 stdout 偽造狀態碼；確認為 422 後一併解析 gh api 印在 stdout 的結構化欄位 JSON。
-  if (result.error) throw new OperationError('github');
-  if (result.status !== 0) {
-    throw new OperationError('github', { invalidLine: isInvalidLineRejection(result.stderr ?? '', result.stdout ?? '') });
-  }
+  if (result.error || result.status !== 0) throw new OperationError('github');
   try { return JSON.parse(result.stdout); } catch { throw new OperationError('github'); }
 }
 const PR_FIELDS = 'number author { login } state isDraft isCrossRepository headRefOid headRefName baseRefOid baseRefName mergeable mergeStateStatus mergeCommit { oid }';
@@ -221,15 +172,6 @@ function dedupClassicStatuses(
   return [...byContext.entries()].map(([name, info]) => ({
     name, state: info.conflicted ? 'FAILURE' : info.state, appId: null,
   }));
-}
-function truncateCodePoints(value: string, maxUtf16Len: number): string {
-  // 依 Unicode code point 截斷，避免將 emoji surrogate pair 切半成孤立代理項。
-  let result = '';
-  for (const ch of value) {
-    if (result.length + ch.length > maxUtf16Len) break;
-    result += ch;
-  }
-  return result;
 }
 function parseOptionalGitHubInstant(raw: unknown): number | null {
   if (raw === undefined || raw === null) return null;
@@ -573,56 +515,6 @@ export function collectSnapshot(run: Runner, repo: string, number: number, polic
   return collectSnapshotInternal(run, repo, number, policy, { includeDependents: true });
 }
 
-export function collectOptionalPolicySnapshot(
-  run: Runner,
-  repo: string,
-  number: number,
-  policy: Policy | null = null,
-): Snapshot {
-  const validatedPolicy = policy === null ? null : parsePolicy(policy);
-  return collectSnapshotInternal(run, repo, number, validatedPolicy, { includeDependents: true });
-}
-
-export function collectPrIssueComments(run: Runner, repo: string, number: number): ReviewIssueComment[] {
-  const endpoint = `repos/${repository(repo)}/issues/${integer(number, 'number')}/comments?per_page=100`;
-  const rawComments = restPages(run, endpoint);
-  const items = rawComments.map((comment) => {
-    let login = 'ghost';
-    let authorAssociation = 'NONE';
-    if (comment.user !== null) {
-      try {
-        login = nonBlankString(object(comment.user, 'comment.user').login, 'comment.user.login');
-        authorAssociation = nonBlankString(comment.author_association, 'comment.author_association');
-      } catch {
-        throw new OperationError('github');
-      }
-    }
-    if (comment.body !== null && comment.body !== undefined && typeof comment.body !== 'string') {
-      throw new OperationError('github');
-    }
-    const body = typeof comment.body === 'string' ? comment.body : '';
-    const updatedInstant = parseOptionalGitHubInstant(comment.updated_at);
-    const createdInstant = parseOptionalGitHubInstant(comment.created_at);
-    // 不可變收據一律依 created_at 排序，避免事後編輯舊留言使 updated_at 超前而蓋過較晚輪次的停損結論。
-    if (createdInstant === null) throw new OperationError('github');
-    if (typeof comment.html_url !== 'string' || !comment.html_url.trim()) throw new OperationError('github');
-    const edited = updatedInstant !== null && updatedInstant > createdInstant;
-    return {
-      login,
-      authorAssociation,
-      body,
-      url: comment.html_url,
-      at: new Date(createdInstant).toISOString(),
-      edited,
-    };
-  });
-  try {
-    return parseReviewIssueComments(items);
-  } catch {
-    throw new OperationError('github');
-  }
-}
-
 const MERGED_PRS_PAGE_SIZE = 100;
 const MAX_MERGED_PR_PAGES = 20;
 const MERGED_UPDATED_SKEW_MS = 60_000;
@@ -722,14 +614,6 @@ export function collectMergedHistory(
     snapshots.push(snap);
   }
   return snapshots;
-}
-
-export function publishStatus(run: Runner, snapshot: Pick<Snapshot, 'repository' | 'head' | 'number'>, state: 'pending' | 'success' | 'failure' | 'error', description: string): void {
-  const prNumber = integer(snapshot.number, 'number');
-  if (!['pending', 'success', 'failure', 'error'].includes(state)) throw new InputError('state');
-  // 每張 PR 一個 context，避免兩張同 head、不同 base 的 PR 互相蓋過結果。
-  run([`repos/${repository(snapshot.repository)}/statuses/${sha(snapshot.head, 'head')}`, '--method', 'POST',
-    '-f', `state=${state}`, '-f', `context=reviewlatch/pr-${prNumber}`, '-f', `description=${truncateCodePoints(description, 140)}`]);
 }
 
 export { sameRevision };

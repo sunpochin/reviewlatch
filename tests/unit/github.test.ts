@@ -1,7 +1,7 @@
 /* 檔案用途：驗證分頁、來源與競態；所在層：adapter 測試；主要關聯：github.ts。 */
 import { expect, test } from 'bun:test';
 import { evaluate } from '../../src/gate.ts';
-import { collectSnapshot, isInvalidLineRejection, publishStatus, type Runner } from '../../src/github.ts';
+import { collectSnapshot, OperationError, type Runner } from '../../src/github.ts';
 import { auditHistory } from '../../src/history.ts';
 import { parsePolicy } from '../../src/policy.ts';
 import { object, UNKNOWN_COMMIT_SHA } from '../../src/model.ts';
@@ -83,11 +83,6 @@ test('collects completed codex v1 summary comment matching head without extra co
   };
   expect(collectSnapshot(run, 'example/project', 7, p).reviews).toHaveLength(1);
 });
-test('publication is explicitly scoped to this PR and head', () => {
-  const fake = fakeGitHub(); publishStatus(fake.run, snapshot(), 'pending', 'Waiting');
-  expect(fake.calls[0]).toContain(`repos/example/project/statuses/${HEAD}`);
-  expect(fake.calls[0]).toContain('context=reviewlatch/pr-7');
-});
 test('a fork main branch does not make all target-main PRs dependents', () => {
   const s = snapshot(); s.headBranch = 'main'; s.dependents = [7, 8];
   const fake = fakeGitHub(s);
@@ -105,12 +100,6 @@ test('a fork main branch does not make all target-main PRs dependents', () => {
 test('same-repository dependent detection excludes the PR itself', () => {
   const s = snapshot(); s.dependents = [7, 8];
   expect(collectSnapshot(fakeGitHub(s).run, 'example/project', 7, policy()).dependents).toEqual([8]);
-});
-test('isInvalidLineRejection accepts HTTP 422 line/diff_hunk errors and rejects 500 or body 422s', () => {
-  expect(isInvalidLineRejection('gh: Unprocessable Entity (HTTP 422)\n{"errors":[{"field":"line"}]}')).toBe(true);
-  expect(isInvalidLineRejection('gh: Unprocessable Entity (HTTP 422)\ndiff_hunk mismatch')).toBe(true);
-  expect(isInvalidLineRejection('gh: Bad Gateway (HTTP 502) request 422 bytes on command line')).toBe(false);
-  expect(isInvalidLineRejection('gh: Unprocessable Entity (HTTP 422)\n{"errors":[{"field":"body"}]}')).toBe(false);
 });
 test('null review commit_id fails closed across APPROVED, CHANGES_REQUESTED, and DISMISSED while rejecting empty string or zero head', () => {
   // 1. commit_id: null 的 APPROVED 不可視為覆蓋 head，在 baseline 歷史審計中記為 staleReview。
@@ -340,3 +329,86 @@ test('deleted GitHub accounts (review.user: null and comment.user: null) fail cl
   };
   expect(evaluate(collectSnapshot(runCodex, 'example/project', 7, codexPolicy), codexPolicy).ready).toBe(true);
 });
+
+test('GraphQL response with own errors: null fails closed with OperationError(github)', () => {
+  const fake = fakeGitHub();
+  const run: Runner = (args) => {
+    const resp = fake.run(args) as Record<string, unknown>;
+    if (args[0] === 'graphql') return { ...resp, errors: null };
+    return resp;
+  };
+  expect(() => collectSnapshot(run, 'example/project', 7, policy())).toThrow(OperationError);
+});
+
+test('duplicate node IDs across paginated reviewThreads fail closed', () => {
+  const fake = fakeGitHub();
+  let page = 0;
+  const run: Runner = (args) => {
+    if (args.some((a) => a.includes('reviewThreads('))) {
+      page++;
+      return {
+        data: {
+          repository: {
+            pullRequest: {
+              reviewThreads: {
+                nodes: [{ id: 'dup-thread', isResolved: true, path: 'src/a.ts' }],
+                pageInfo: { hasNextPage: page === 1, endCursor: page === 1 ? 'cursor-1' : null },
+              },
+            },
+          },
+        },
+      };
+    }
+    return fake.run(args);
+  };
+  expect(() => collectSnapshot(run, 'example/project', 7, policy())).toThrow(OperationError);
+});
+
+test('mismatched nameWithOwner, mismatched check_runs head_sha, or short total_count fails closed', () => {
+  const fakeRepo = fakeGitHub();
+  const wrongRepo: Runner = (args) => {
+    const resp = fakeRepo.run(args);
+    if (args.some((a) => a.includes('nameWithOwner'))) {
+      const data = object(object(resp).data);
+      object(data.repository).nameWithOwner = 'other/repo';
+    }
+    return resp;
+  };
+  expect(() => collectSnapshot(wrongRepo, 'example/project', 7, policy())).toThrow(OperationError);
+
+  const fakeSha = fakeGitHub();
+  const wrongCheckSha: Runner = (args) =>
+    args[0]?.includes('/check-runs?')
+      ? [{ check_runs: [{ name: 'test', head_sha: 'c'.repeat(40), status: 'completed', conclusion: 'success', app: { id: 15368 } }] }]
+      : fakeSha.run(args);
+  expect(() => collectSnapshot(wrongCheckSha, 'example/project', 7, policy())).toThrow(OperationError);
+
+  const fakeShort = fakeGitHub();
+  const shortChecks: Runner = (args) =>
+    args[0]?.includes('/check-runs?')
+      ? [{ total_count: 2, check_runs: [{ name: 'test', status: 'completed', conclusion: 'success', app: { id: 15368 } }] }]
+      : fakeShort.run(args);
+  expect(() => collectSnapshot(shortChecks, 'example/project', 7, policy())).toThrow(OperationError);
+});
+
+test.each(['base', 'baseBranch', 'draft', 'state'] as const)(
+  'drift in %s between first and final readRevision throws OperationError(changed)',
+  (field) => {
+    const s = snapshot();
+    const fake = fakeGitHub(s);
+    let revisions = 0;
+    const run: Runner = (args) => {
+      if (args.some((a) => a.includes('nameWithOwner'))) {
+        revisions++;
+        if (revisions === 2) {
+          if (field === 'base') s.base = 'd'.repeat(40);
+          if (field === 'baseBranch') s.baseBranch = 'develop';
+          if (field === 'draft') s.draft = true;
+          if (field === 'state') s.state = 'CLOSED';
+        }
+      }
+      return fake.run(args);
+    };
+    expect(() => collectSnapshot(run, 'example/project', 7, policy())).toThrow('changed');
+  },
+);

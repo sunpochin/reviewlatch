@@ -1,9 +1,12 @@
-# 檔案用途：Issue 表單設定與貢獻導流連結；所在層：GitHub 模板；主要關聯：CONTRIBUTING.md、docs/security.md。
+# 檔案用途：Issue 表單設定與貢獻導流連結；所在層：GitHub 模板；主要關聯：CONTRIBUTING.md、AGENTS.md、docs/security.md。
 blank_issues_enabled: true
 contact_links:
-  - name: Contributor Quick Start (15-min setup, zero token)
+  - name: Contributor Quick Start
     url: https://github.com/sunpochin/reviewlatch/blob/main/CONTRIBUTING.md
-    about: Architecture layers, local test commands, and good first contribution tracks.
+    about: Two-layer read-only architecture, local test commands, and contribution guidelines.
+  - name: Anti-Bloat Constitution
+    url: https://github.com/sunpochin/reviewlatch/blob/main/AGENTS.md
+    about: Read the non-goals and pre-change review checklist before proposing new features.
   - name: Security Boundaries & Limitations
     url: https://github.com/sunpochin/reviewlatch/blob/main/docs/security.md
-    about: Read the threat model before reporting a vulnerability or bypass.
+    about: Read the threat model before reporting a security issue.

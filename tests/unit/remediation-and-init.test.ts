@@ -709,6 +709,9 @@ test('CLI init --suggest defaults to stdout, guards --write/--force and symlinks
 });
 
 test('dist/cli.mjs end-to-end emits remediation envelope and supports init --suggest', () => {
+  // CI 在全新 checkout 執行 bun run test 時尚未產生 dist/，須先自行建置以維持測試獨立性並避免測到過期產物。
+  const buildRes = spawnSync('bun', ['run', 'build'], { encoding: 'utf8' });
+  expect(buildRes.status).toBe(0);
   const cliPath = resolve('dist/cli.mjs');
   expect(existsSync(cliPath)).toBe(true);
 

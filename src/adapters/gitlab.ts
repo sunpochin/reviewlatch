@@ -416,30 +416,42 @@ export class GitLabForgeReader implements AsyncForgeReader {
       recordCandidateNote(n);
     }
 
-    // 驗證 MR 本體 reviewers 欄位未遭竄改或畸形，並從專屬 /reviewers 端點讀取即時 requested_changes 狀態。
+    // 驗證 MR 本體 reviewers 欄位未遭竄改或畸形，並合併專屬 /reviewers 端點與 MR 本體（若有）之即時 requested_changes 狀態。
     if (mr.reviewers !== undefined && !Array.isArray(mr.reviewers)) {
       throw new ForgeContractError('gitlab', 'mr.reviewers');
     }
     const requestedChangeLogins = new Set<string>();
     const mrFallbackAt = mr.updated_at ?? mr.created_at;
-    for (const rawRev of reviewerRows) {
-      const r = object(rawRev, 'reviewer');
-      if (r.state === 'requested_changes') {
-        const rawLogin = isPlainObject(r.user) ? r.user.username : r.username;
-        const login = assertAsciiLogin(rawLogin, 'reviewer.username');
-        const rawAt = r.created_at ?? mrFallbackAt;
-        const at = nonBlankString(rawAt, 'reviewer.created_at');
-        if (parseIsoInstant(at, { allowSubMsNonZero: true }) === null) {
-          throw new OperationError('github');
+    const recordRequestedChange = (rawRev: unknown, source: 'reviewers' | 'mr') => {
+      const r = object(rawRev, source === 'mr' ? 'mr.reviewer' : 'reviewer');
+      if (r.state !== 'requested_changes') return;
+      const rawLogin = isPlainObject(r.user) ? r.user.username : r.username;
+      const login = assertAsciiLogin(rawLogin, 'reviewer.username');
+      const usingMrFallback = r.created_at === undefined || r.created_at === null;
+      const rawAt = usingMrFallback ? mrFallbackAt : r.created_at;
+      const at = nonBlankString(rawAt, usingMrFallback ? 'mr.updated_at' : 'reviewer.created_at');
+      if (parseIsoInstant(at, { allowSubMsNonZero: true }) === null) {
+        if (usingMrFallback) {
+          throw new ForgeContractError('gitlab', 'mr.updated_at');
         }
-        requestedChangeLogins.add(login);
-        reviews.push({
-          login,
-          state: 'CHANGES_REQUESTED',
-          commit: rev1.head,
-          body: '',
-          at,
-        });
+        throw new OperationError('github');
+      }
+      if (requestedChangeLogins.has(login)) return;
+      requestedChangeLogins.add(login);
+      reviews.push({
+        login,
+        state: 'CHANGES_REQUESTED',
+        commit: rev1.head,
+        body: '',
+        at,
+      });
+    };
+    for (const rawRev of reviewerRows) {
+      recordRequestedChange(rawRev, 'reviewers');
+    }
+    if (Array.isArray(mr.reviewers)) {
+      for (const rawRev of mr.reviewers) {
+        recordRequestedChange(rawRev, 'mr');
       }
     }
 

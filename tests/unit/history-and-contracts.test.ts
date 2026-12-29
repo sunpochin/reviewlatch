@@ -11,7 +11,7 @@ import { main } from '../../src/cli.ts';
 import { collectMergedHistory, OperationError, type Runner } from '../../src/github.ts';
 import { auditHistory, parseHistoryBundle } from '../../src/history.ts';
 import { InputError, type Snapshot } from '../../src/model.ts';
-import type { Policy } from '../../src/policy.ts';
+import { parsePolicy, type Policy } from '../../src/policy.ts';
 import { BASE, HEAD, policy, snapshot } from '../fixtures.ts';
 
 const ALT_HEAD_1 = 'c'.repeat(40);
@@ -1015,4 +1015,51 @@ test('action.yml contract: strictly read-only English-only validation', () => {
     expect(res.status).toBe(2);
     expect(res.stderr).toContain(expected);
   }
+});
+
+test('auditHistory supports solo policy (review.minimum: 0) while still flagging unresolved threads and CHANGES_REQUESTED', () => {
+  const soloPolicy = parsePolicy({
+    schemaVersion: 1,
+    baseBranches: ['main'],
+    releaseBranches: [],
+    requiredChecks: [{ name: 'test', appId: 15368 }],
+    review: { kind: 'approval', logins: [], minimum: 0 },
+    mergeMethod: 'squash',
+  });
+  const baseMerged = (num: number, overrides: Partial<Snapshot> = {}): Snapshot => ({
+    schemaVersion: 1,
+    repository: 'example/project',
+    number: num,
+    author: 'author-example',
+    state: 'MERGED',
+    draft: false,
+    head: HEAD,
+    headBranch: `feat/${num}`,
+    base: BASE,
+    baseBranch: 'main',
+    mergeable: 'UNKNOWN',
+    mergeState: 'UNKNOWN',
+    lastBaseChange: null,
+    checks: [{ name: 'test', state: 'SUCCESS', appId: 15368 }],
+    reviews: [],
+    threads: [],
+    dependents: [],
+    ...overrides,
+  });
+
+  const report = auditHistory([
+    baseMerged(201),
+    baseMerged(202, { threads: [{ id: 't1', resolved: false, path: 'src/a.ts' }] }),
+    baseMerged(203, {
+      reviews: [{ login: 'other-example', state: 'CHANGES_REQUESTED', commit: HEAD, body: '', at: '2026-01-02T00:00:00.000Z' }],
+    }),
+  ], soloPolicy);
+
+  expect(report.mode).toBe('policy');
+  expect(report.summary.cleanMerged).toBe(1);
+  expect(report.summary.riskyMerged).toBe(2);
+  expect(report.summary.unreviewedOrStale).toBe(0);
+  expect(report.pullRequests.find((p) => p.number === 201)?.clean).toBe(true);
+  expect(report.pullRequests.find((p) => p.number === 202)?.findings.map((f) => f.code)).toContain('unresolvedThreads');
+  expect(report.pullRequests.find((p) => p.number === 203)?.findings.map((f) => f.code)).toContain('changesRequested');
 });

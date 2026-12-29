@@ -11,8 +11,8 @@ import { parsePolicy, type Policy } from './policy.ts';
 export type Runner = (args: string[]) => unknown;
 export class OperationError extends Error {
   // 改用顯式欄位宣告而非 parameter property，確保 Node.js >= 22.6 strip-types 模式不需額外轉譯即可載入。
-  public code: 'github' | 'changed';
-  constructor(code: 'github' | 'changed') {
+  public code: 'github' | 'changed' | 'repoMismatch';
+  constructor(code: 'github' | 'changed' | 'repoMismatch') {
     super(code);
     this.name = 'OperationError';
     this.code = code;
@@ -37,11 +37,14 @@ export function runGh(args: string[]): unknown {
 }
 const PR_FIELDS = 'number author { login } state isDraft isCrossRepository headRefOid headRefName baseRefOid baseRefName mergeable mergeStateStatus mergeCommit { oid }';
 const PR_QUERY = `query($owner:String!,$name:String!,$number:Int!){ repository(owner:$owner,name:$name){ nameWithOwner pullRequest(number:$number){ ${PR_FIELDS} } } }`;
-function matchesRepoAscii(actual: unknown, expected: string): boolean {
-  // 防止 Kelvin 符號等 Unicode 折疊造成 nameWithOwner 誤配。
-  return typeof actual === 'string'
-    && /^[a-zA-Z0-9._/-]+$/.test(actual)
-    && actual.toLowerCase() === expected.toLowerCase();
+function assertMatchingRepo(actual: unknown, expected: string): void {
+  // 先驗證純 ASCII 格式以防 Kelvin 符號等 Unicode 折疊；格式異常仍回 github，合法但名稱不符則回報 repoMismatch（例如倉庫改名轉址）。
+  if (typeof actual !== 'string' || !/^[a-zA-Z0-9._/-]+$/.test(actual)) {
+    throw new OperationError('github');
+  }
+  if (actual.toLowerCase() !== expected.toLowerCase()) {
+    throw new OperationError('repoMismatch');
+  }
 }
 function gql(run: Runner, query: string, variables: Record<string, string | number>): Record<string, unknown> {
   const args = ['graphql', '-f', `query=${query}`];
@@ -59,7 +62,7 @@ function variables(repo: string, number: number): { owner: string; name: string;
 export function readRevision(run: Runner, repo: string, number: number): Record<string, unknown> {
   const data = gql(run, PR_QUERY, variables(repo, number));
   const result = object(data.repository, 'repository');
-  if (!matchesRepoAscii(result.nameWithOwner, repo)) throw new OperationError('github');
+  assertMatchingRepo(result.nameWithOwner, repo);
   const pr = object(result.pullRequest, 'pullRequest');
   sha(pr.headRefOid, 'headRefOid'); sha(pr.baseRefOid, 'baseRefOid');
   if (pr.number !== number) throw new OperationError('github');
@@ -101,7 +104,7 @@ function connection(run: Runner, repo: string, number: number, name: string, sel
     if (cursor) vars.cursor = cursor;
     const data = gql(run, query, vars);
     const repoObj = object(data.repository, 'repository');
-    if (repoObj.nameWithOwner !== undefined && !matchesRepoAscii(repoObj.nameWithOwner, repo)) throw new OperationError('github');
+    if (repoObj.nameWithOwner !== undefined) assertMatchingRepo(repoObj.nameWithOwner, repo);
     const pr = object(repoObj.pullRequest, 'pullRequest');
     if (pr.number !== undefined && pr.number !== number) throw new OperationError('github');
     const result = object(pr[name], name);
@@ -546,7 +549,7 @@ export function collectMergedHistory(
     if (cursor) vars.cursor = cursor;
     const data = gql(run, MERGED_PRS_QUERY, vars);
     const repoObj = object(data.repository, 'repository');
-    if (!matchesRepoAscii(repoObj.nameWithOwner, targetRepo)) throw new OperationError('github');
+    assertMatchingRepo(repoObj.nameWithOwner, targetRepo);
     const prs = object(repoObj.pullRequests, 'pullRequests');
     const nodes = array(prs.nodes, 'nodes');
     if (nodes.length > MERGED_PRS_PAGE_SIZE) throw new OperationError('github');

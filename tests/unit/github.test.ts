@@ -1,7 +1,7 @@
 /* 檔案用途：驗證分頁、來源與競態；所在層：adapter 測試；主要關聯：github.ts。 */
 import { expect, test } from 'bun:test';
 import { evaluate } from '../../src/gate.ts';
-import { collectSnapshot, OperationError, type Runner } from '../../src/github.ts';
+import { collectMergedHistory, collectSnapshot, OperationError, readRevision, type Runner } from '../../src/github.ts';
 import { auditHistory } from '../../src/history.ts';
 import { parsePolicy } from '../../src/policy.ts';
 import { InputError, object, UNKNOWN_COMMIT_SHA } from '../../src/model.ts';
@@ -363,17 +363,72 @@ test('duplicate node IDs across paginated reviewThreads fail closed', () => {
   expect(() => collectSnapshot(run, 'example/project', 7, policy())).toThrow(OperationError);
 });
 
-test('mismatched nameWithOwner, mismatched check_runs head_sha, or short total_count fails closed', () => {
+test('mismatched nameWithOwner distinguishes repoMismatch from malformed/non-ASCII github errors', () => {
+  const catchOpCode = (fn: () => unknown): string | undefined => {
+    try {
+      fn();
+    } catch (error) {
+      if (error instanceof OperationError) return error.code;
+      throw error;
+    }
+    throw new Error('expected OperationError');
+  };
+
+  // readRevision：合法 ASCII 名稱不符（如倉庫改名轉址）回報 repoMismatch。
   const fakeRepo = fakeGitHub();
   const wrongRepo: Runner = (args) => {
     const resp = fakeRepo.run(args);
     if (args.some((a) => a.includes('nameWithOwner'))) {
       const data = object(object(resp).data);
-      object(data.repository).nameWithOwner = 'other/repo';
+      object(data.repository).nameWithOwner = 'org-new/app';
     }
     return resp;
   };
-  expect(() => collectSnapshot(wrongRepo, 'example/project', 7, policy())).toThrow(OperationError);
+  expect(catchOpCode(() => readRevision(wrongRepo, 'org-old/app', 7))).toBe('repoMismatch');
+  expect(catchOpCode(() => collectSnapshot(wrongRepo, 'org-old/app', 7, policy()))).toBe('repoMismatch');
+
+  // connection：分頁回應若 canonical repo 名稱不符，亦須回報 repoMismatch。
+  const wrongConnFake = fakeGitHub();
+  const wrongConn: Runner = (args) => {
+    const query = args.find((a) => a.startsWith('query=')) ?? '';
+    if (query.includes('reviewThreads(')) {
+      return {
+        data: {
+          repository: {
+            nameWithOwner: 'org-new/app',
+            pullRequest: {
+              number: 7,
+              reviewThreads: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } },
+            },
+          },
+        },
+      };
+    }
+    return wrongConnFake.run(args);
+  };
+  expect(catchOpCode(() => collectSnapshot(wrongConn, 'org-old/app', 7, policy()))).toBe('repoMismatch');
+
+  // collectMergedHistory：列表查詢若回傳改名後的 nameWithOwner，須回報 repoMismatch。
+  const wrongHistory: Runner = () => ({
+    data: {
+      repository: {
+        nameWithOwner: 'org-new/app',
+        pullRequests: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } },
+      },
+    },
+  });
+  expect(catchOpCode(() => collectMergedHistory(wrongHistory, 'org-old/app'))).toBe('repoMismatch');
+
+  // 非 ASCII（如 Kelvin 符號折疊）或格式錯誤的 nameWithOwner 仍須維持 github 錯誤。
+  const nonAsciiRepo: Runner = (args) => {
+    const resp = fakeRepo.run(args);
+    if (args.some((a) => a.includes('nameWithOwner'))) {
+      const data = object(object(resp).data);
+      object(data.repository).nameWithOwner = 'example/\u212a-repo';
+    }
+    return resp;
+  };
+  expect(catchOpCode(() => readRevision(nonAsciiRepo, 'example/k-repo', 7))).toBe('github');
 
   const fakeSha = fakeGitHub();
   const wrongCheckSha: Runner = (args) =>

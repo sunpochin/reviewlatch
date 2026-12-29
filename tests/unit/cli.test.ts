@@ -90,3 +90,22 @@ test('rejects symlinked --config and --snapshot files and handles duplicateFlag 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('surfaces repoMismatch distinctly in both JSON and text output with exit 2', () => {
+  const renamedRunner = () => ({
+    data: {
+      repository: {
+        nameWithOwner: 'org-new/app',
+        pullRequests: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } },
+      },
+    },
+  });
+
+  const jsonOut: string[] = [];
+  expect(main(['audit-history', '--repo', 'org-old/app', '--limit', '1', '--json'], renamedRunner, (s) => jsonOut.push(s))).toBe(2);
+  expect(JSON.parse(jsonOut[0]!)).toEqual({ schemaVersion: 1, error: 'repoMismatch' });
+
+  const textOut: string[] = [];
+  expect(main(['audit-history', '--repo', 'org-old/app', '--limit', '1'], renamedRunner, (s) => textOut.push(s))).toBe(2);
+  expect(textOut.join('\n')).toContain('renamed or redirected');
+});

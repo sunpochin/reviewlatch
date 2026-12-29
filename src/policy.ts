@@ -76,7 +76,8 @@ export function parsePolicy(value: unknown): Policy {
   if (rawLogins.some((login) => !ASCII_LOGIN_RE.test(login))) throw new InputError('review.logins');
   const logins = rawLogins.map((login) => login.toLowerCase());
   if (new Set(logins).size !== logins.length) throw new InputError('review.logins');
-  const minimum = integer(r.minimum, 'review.minimum');
+  // 允許 minimum: 0（含 logins: []）支援單人開發者與純 CI check-run 工作流；CHANGES_REQUESTED、未解討論串與 requiredChecks 仍嚴格阻擋。
+  const minimum = integer(r.minimum, 'review.minimum', 0);
   if (minimum > logins.length) throw new InputError('review.minimum');
   // 不可用 String(v.mergeMethod)，否則陣列 ["squash"] 或具 toString() 的物件會被隱式轉型通過。
   const mergeMethod = parseMergeMethod(v.mergeMethod);

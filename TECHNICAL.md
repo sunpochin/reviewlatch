@@ -28,7 +28,7 @@ No runtime or development dependencies are required.
 
 ### Strictly read-only boundaries & adapter guarantees
 
-- `src/github.ts` invokes `gh api --hostname github.com` with argv arrays only (never shell strings), paginates GraphQL connections and REST endpoints completely (`--paginate --slurp`), fails closed on missing/ambiguous evidence, and checks the PR revision before and after evidence collection (`OperationError('changed')` on drift).
+- `src/github.ts` invokes `gh api --hostname github.com` with argv arrays only (never shell strings), paginates GraphQL connections and REST endpoints completely (`--paginate --slurp`), fails closed on missing/ambiguous evidence, distinguishes canonical ASCII `nameWithOwner` mismatches (e.g., renamed/redirected repos) as `OperationError('repoMismatch')` while keeping malformed/non-ASCII mismatches as `OperationError('github')`, and checks the PR revision before and after evidence collection (`OperationError('changed')` on drift).
 - A mechanical contract test in `tests/unit/history-and-contracts.test.ts` asserts that pure-core modules perform zero I/O and that **no** file in `src/` performs GitHub mutations (`--method`, `POST`/`PUT`/`PATCH`/`DELETE`, GraphQL `mutation(`) or filesystem writes.
 - Edge cases discovered during the static 150-repo empirical audit ([docs/empirical-150-audit.md](docs/empirical-150-audit.md)) remain covered:
   - Force-push GC `commit_id: null` maps strictly to `UNKNOWN_COMMIT_SHA` (`0000...0000`) so blocking reviews stay visible without satisfying coverage.
@@ -41,3 +41,5 @@ No runtime or development dependencies are required.
 - Baseline mode (no `--config`) requires formal GitHub `APPROVED` reviews from non-authors on exact `head` and treats any non-`SUCCESS` check (including `SKIPPED`, `NEUTRAL`, `PENDING`) as a gap; `--config` applies full policy rules.
 - `collectMergedHistory` queries `states:[MERGED]` ordered by `UPDATED_AT DESC` with an early-stop bound (`pageMinUpdatedAt + 60s < kthMergedAt`, capped at 20 pages / 2,000 scanned PRs) and reconstructs checks (`filter=all`), classic statuses, reviews, and threads as of `asOfInstant: mergedInstant` so post-merge reruns or approvals cannot launder merge-time gaps.
 - `unpinnedChecks` (`appId === null`, ignoring `reviewlatch/` contexts) is reported as provenance telemetry rather than failing baseline audits.
+- Solo-dev / CI-check-first policies may set `review.minimum: 0` (including `review.logins: []`) in `src/policy.ts` while preserving fail-closed enforcement of `CHANGES_REQUESTED`, unresolved review threads, `requiredChecks`, `baseBranches`, `mergeState`, and `dependents`.
+- Known GitHub Merge Queue (`on: merge_group`) limitation: baseline `audit-history` (without `--config`) flags unexpanded `SKIPPED` matrix stubs (e.g., `${{ matrix.* }}`) left on PR head SHAs as `checkFailed`; use `--config` with PR-level `requiredChecks`.

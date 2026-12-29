@@ -336,4 +336,41 @@ describe('fail-closed invariants', () => {
       ]),
     ).toThrow('ambiguous-check-timestamps');
   });
+
+  test('solo mode (review.minimum: 0) allows empty logins while enforcing checks, threads, and CHANGES_REQUESTED', () => {
+    const soloPolicy = parsePolicy({
+      ...policy(),
+      review: { kind: 'approval', logins: [], minimum: 0 },
+    });
+    expect(soloPolicy.review).toEqual({ kind: 'approval', logins: [], minimum: 0 });
+    expect(() => parsePolicy({ ...policy(), review: { kind: 'approval', logins: [], minimum: 1 } })).toThrow('review.minimum');
+    expect(() => parsePolicy({ ...policy(), review: { kind: 'approval', logins: [], minimum: -1 } })).toThrow('review.minimum');
+
+    // 無正式 APPROVED 時，只要 CI、討論串與 PR 狀態乾淨即可放行。
+    const clean = snapshot();
+    clean.reviews = [];
+    expect(evaluate(clean, soloPolicy)).toEqual({ ready: true, reasons: [], reviewers: [] });
+
+    // 帶有 logins 亦可搭配 minimum: 0。
+    const withLogin = parsePolicy({
+      ...policy(),
+      review: { kind: 'approval', logins: ['reviewer-example'], minimum: 0 },
+    });
+    expect(evaluate(clean, withLogin)).toEqual({ ready: true, reasons: [], reviewers: [] });
+
+    // 即使 minimum: 0，任何 CHANGES_REQUESTED、未解討論串或缺漏/失敗 check 仍須阻擋。
+    const withCr = snapshot();
+    withCr.reviews = [{ login: 'other-example', state: 'CHANGES_REQUESTED', commit: HEAD, body: '', at: '2026-01-02T00:00:00.000Z' }];
+    expect(evaluate(withCr, soloPolicy).reasons).toContainEqual({ code: 'changesRequested' });
+
+    const withThread = snapshot();
+    withThread.reviews = [];
+    withThread.threads = [{ id: 't1', resolved: false, path: 'src/index.ts' }];
+    expect(evaluate(withThread, soloPolicy).reasons).toContainEqual({ code: 'threads', detail: '1' });
+
+    const withFailedCheck = snapshot();
+    withFailedCheck.reviews = [];
+    withFailedCheck.checks = [{ name: 'test', state: 'FAILURE', appId: 15368 }];
+    expect(evaluate(withFailedCheck, soloPolicy).reasons).toContainEqual({ code: 'checkFailed', detail: 'test' });
+  });
 });

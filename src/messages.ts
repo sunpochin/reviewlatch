@@ -12,6 +12,7 @@ const messages = {
   error: 'Operation failed',
   github: 'GitHub could not be read. Check gh authentication, network and repository permissions.',
   changed: 'The revision changed during verification. Inspect the PR before trying again.',
+  repoMismatch: 'Repository name does not match GitHub response (the repository may have been renamed or redirected). Pass the canonical OWNER/REPO.',
   closed: 'The PR is not open.',
   draft: 'The PR is a draft.',
   base: 'The target branch is not allowed.',

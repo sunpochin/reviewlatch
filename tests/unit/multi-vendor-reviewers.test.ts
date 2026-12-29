@@ -1076,4 +1076,62 @@ describe('Round 4 hardening: list-item fence phase inversion, Type 1 multi-line 
       expect(completedReviewLatchSummary(hidden)).toBeNull();
     }
   });
+
+  test('70. masks single-line inline code spans during structured failure-prose scans while still catching real failure prose outside code', () => {
+    const p = structuredPolicy(['claude-bot[bot]'], 1);
+
+    for (const benignFooter of [
+      'Added a regression test for `timeout`.',
+      'Fixed the `Review failed` error message.',
+      'Verified `` `timeout` `` and `unresolved_findings: 2` parser cases.',
+      'Checked `Rate limit exceeded` and `Review <strong>failed</strong>` handling in `src/gate.ts`.',
+      '> Added a regression test for `timeout`.',
+    ]) {
+      const body = receiptBody({}, { footer: benignFooter });
+      expect(completedReviewLatchSummary(body)?.commit_sha).toBe(HEAD);
+      expect(completedStructuredSummary(`${codexSummary(HEAD)}\n${benignFooter}`)?.sha).toBe(HEAD);
+      const s = snapshot();
+      s.reviews = [{ login: 'claude-bot[bot]', state: 'COMMENTED', commit: HEAD, body, at: '2026-01-02T00:30:00.000Z' }];
+      expect(evaluate(s, p, { purpose: 'review' }).ready).toBe(true);
+    }
+
+    // 反引號外真正的失敗橫幅、未閉合反引號、跳脫反引號與非零程式碼計數仍須嚴格拒收
+    for (const badFooter of [
+      'Added a regression test for `timeout`.\n\n⚠️ Rate limit exceeded!',
+      'Fixed `timeout` handling — Review failed.',
+      'Fixed \\`timeout\\` handling.',
+      'Unclosed `Review failed',
+      'Unresolved findings: `2`',
+    ]) {
+      expect(completedReviewLatchSummary(receiptBody({}, { footer: badFooter }))).toBeNull();
+      expect(completedStructuredSummary(`${codexSummary(HEAD)}\n${badFooter}`)).toBeNull();
+    }
+  });
+
+  test('71. applies closing-container depth decrement and splice protection for multi-line HTML closing tags', () => {
+    const p = structuredPolicy(['claude-bot[bot]'], 1);
+    const short = HEAD.slice(0, 7);
+    const commitLine = `**Reviewed commit:** \`${short}\``;
+    const rawReceipt = receiptBody({}, { commitLine: '' });
+
+    for (const validAfterMultilineClose of [
+      `<details>\n<summary>Review scope</summary>\nChecked all files.\n</details\n>\n\n${rawReceipt}\n${commitLine}`,
+      `<details>\n<summary>Review scope</summary>\n\nChecked all files.\n\n</details\n  >\n\n${rawReceipt}\n${commitLine}`,
+      `<details>\n<summary>Review scope</summary>\nChecked all files.\n</details\n    attr\n>\n\n${rawReceipt}\n${commitLine}`,
+    ]) {
+      expect(completedReviewLatchSummary(validAfterMultilineClose)?.commit_sha).toBe(HEAD);
+      const s = snapshot();
+      s.reviews = [{ login: 'claude-bot[bot]', state: 'COMMENTED', commit: HEAD, body: validAfterMultilineClose, at: '2026-01-02T00:30:00.000Z' }];
+      expect(evaluate(s, p, { purpose: 'review' }).ready).toBe(true);
+    }
+
+    // 跨行閉合標籤不可跨空行關閉容器、不可用來拼接假標記，且巢狀雙層容器只閉合內層時外層仍須保持阻擋
+    for (const stillHidden of [
+      `<details>\n</details\n\n>\n\n${rawReceipt}\n${commitLine}`,
+      `${rawReceipt}\n**Revie<details>x</details\n>wed commit:** \`${short}\``,
+      `<details>\n<details>\nInner\n</details\n>\n\n${rawReceipt}\n${commitLine}\n\n</details>`,
+    ]) {
+      expect(completedReviewLatchSummary(stillHidden)).toBeNull();
+    }
+  });
 });

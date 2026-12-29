@@ -514,8 +514,18 @@ function scanHtmlContainers(text: string, state: HtmlContainerScannerState, coll
       if (pending.kind === 'open') {
         // 非 void 容器標籤（pre/code/details/script/style/textarea 等）依 HTML5 規範忽略自閉合斜線 `/>`。
         state.depths[pending.tag]++;
+        state.pendingTag = null;
+      } else if (pending.kind === 'close') {
+        const wasOpen = hasOpenHtmlContainer(state);
+        state.depths[pending.tag] = Math.max(0, state.depths[pending.tag] - 1);
+        state.pendingTag = null;
+        // 跨行閉合標籤歸零退出容器時，比照單行閉合插入置換字元，防止以跨行容器切割文字拼接成假標記。
+        if (collectOutside && wasOpen && !hasOpenHtmlContainer(state)) {
+          out += '\ufffd';
+        }
+      } else {
+        state.pendingTag = null;
       }
-      state.pendingTag = null;
       i = scan.endIndex + 1;
       continue;
     }
@@ -710,6 +720,7 @@ function activeMarkdownLines(
   options: {
     stripQuotesAndIndent?: boolean;
     stripInlineCode?: boolean;
+    maskAllInlineCode?: boolean;
     onlyPreHtmlBlock?: boolean;
     stripRawHtmlType1?: boolean;
     stripHtmlContainers?: boolean;
@@ -809,7 +820,7 @@ function activeMarkdownLines(
       if (IS_BLANK_LINE(line)) {
         inBlockquoteParagraph = false;
         blockquoteDepth = 0;
-        if (options.stripHtmlContainers && containerState.pendingTag?.kind === 'other') {
+        if (options.stripHtmlContainers && (containerState.pendingTag?.kind === 'other' || containerState.pendingTag?.kind === 'close')) {
           containerState.pendingTag = null;
         }
         active.push(line);
@@ -847,6 +858,21 @@ function activeMarkdownLines(
         }
         if (!closeHtmlRe.test(line)) inHtmlCodeBlock = true;
         active.push('');
+        idx++;
+        continue;
+      }
+      // 跨行容器閉合標籤（如 `</details\n>`）的延續列 `>` 或縮排列屬原始 HTML 標籤續行而非引用／縮排程式碼，
+      // 必須先交由註解與容器掃描器完成閉合與深度遞減，否則後續合法收據與 Reviewed commit 會被誤判仍在容器內。
+      if (options.stripHtmlContainers && containerState.pendingTag?.kind === 'close' && isQuoteOrIndent(line)) {
+        const commentRes = stripCommentsAndInlineCode(
+          line,
+          containerInHtmlComment,
+          false,
+          allowAbrupt,
+          containerState.pendingTag.attrState,
+        );
+        containerInHtmlComment = commentRes.inComment;
+        active.push(scanHtmlContainers(commentRes.activeText, containerState, true));
         idx++;
         continue;
       }
@@ -932,7 +958,8 @@ function activeMarkdownLines(
           continue;
         }
         const spanContent = para.slice(runEnd, closeStart);
-        const shouldReplaceSpan = spanContent.includes('\n')
+        const shouldReplaceSpan = Boolean(options.maskAllInlineCode)
+          || spanContent.includes('\n')
           || (Boolean(options.stripInlineCode) && INLINE_BOT_MARKER_RE.test(spanContent))
           || /\*\*Code Review\*\*/i.test(spanContent);
         if (shouldReplaceSpan) {
@@ -1396,7 +1423,9 @@ function extractSingleReviewLatchReceiptLine(body: string): { line: string; json
         if (rawHtmlBlock.kind === 'blank') {
           if (IS_BLANK_LINE(cur)) {
             rawHtmlBlock = null;
-            if (containerState.pendingTag?.kind === 'other') containerState.pendingTag = null;
+            if (containerState.pendingTag?.kind === 'other' || containerState.pendingTag?.kind === 'close') {
+              containerState.pendingTag = null;
+            }
             break;
           }
           const commentResult = stripCommentsAndInlineCode(
@@ -1453,7 +1482,9 @@ function extractSingleReviewLatchReceiptLine(body: string): { line: string; json
 
       if (!resumed) {
         if (IS_BLANK_LINE(cur)) {
-          if (containerState.pendingTag?.kind === 'other') containerState.pendingTag = null;
+          if (containerState.pendingTag?.kind === 'other' || containerState.pendingTag?.kind === 'close') {
+            containerState.pendingTag = null;
+          }
           break;
         }
         popDedentedListCols(cur, listContentCols);
@@ -1701,6 +1732,7 @@ function hasActiveProseFailure(body: string): boolean {
   const activeProse = activeMarkdownLines(body, {
     stripRawHtmlType1: false,
     allowAbruptHtmlCommentClose: true,
+    maskAllInlineCode: true,
   }).join('\n');
   return hasStructuredFailureMarker(activeProse);
 }

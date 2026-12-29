@@ -4,7 +4,7 @@ import { evaluate } from '../../src/gate.ts';
 import { collectSnapshot, OperationError, type Runner } from '../../src/github.ts';
 import { auditHistory } from '../../src/history.ts';
 import { parsePolicy } from '../../src/policy.ts';
-import { object, UNKNOWN_COMMIT_SHA } from '../../src/model.ts';
+import { InputError, object, UNKNOWN_COMMIT_SHA } from '../../src/model.ts';
 import { HEAD, fakeGitHub, policy, snapshot } from '../fixtures.ts';
 
 test('collects a complete API snapshot', () => {
@@ -329,7 +329,6 @@ test('deleted GitHub accounts (review.user: null and comment.user: null) fail cl
   };
   expect(evaluate(collectSnapshot(runCodex, 'example/project', 7, codexPolicy), codexPolicy).ready).toBe(true);
 });
-
 test('GraphQL response with own errors: null fails closed with OperationError(github)', () => {
   const fake = fakeGitHub();
   const run: Runner = (args) => {
@@ -412,3 +411,81 @@ test.each(['base', 'baseBranch', 'draft', 'state'] as const)(
     expect(() => collectSnapshot(run, 'example/project', 7, policy())).toThrow('changed');
   },
 );
+
+test('timelineItems filters BASE_REF_CHANGED_EVENT, sorts timestamps accurately, and still fails closed on null nodes', () => {
+  // (a) 確認送出的 timelineItems GraphQL 查詢包含 itemTypes:[BASE_REF_CHANGED_EVENT]，
+  //     (b) 確認跨頁且亂序的 BaseRefChangedEvent 時間戳仍正確排序取出最新 lastBaseChange，
+  //     (c) 確認過濾後的 timelineItems.nodes 若仍出現 null 節點，依然必須 fail closed 拋出 InputError('node')。
+  const seenQueries: string[] = [];
+  const seenCursors: Array<string | undefined> = [];
+  const baseFake = fakeGitHub();
+  let page = 0;
+  const runSorted: Runner = (args) => {
+    const query = args.find((a) => a.startsWith('query=')) ?? '';
+    if (query.includes('timelineItems(')) {
+      seenQueries.push(query);
+      seenCursors.push(args.find((a) => a.startsWith('cursor=')));
+      page++;
+      return {
+        data: {
+          repository: {
+            pullRequest: {
+              timelineItems: {
+                nodes: page === 1
+                  ? [
+                      { __typename: 'BaseRefChangedEvent', createdAt: '2026-01-03T12:00:00Z' },
+                      { __typename: 'LabeledEvent', createdAt: '2026-01-05T00:00:00Z' },
+                    ]
+                  : [
+                      { __typename: 'BaseRefChangedEvent', createdAt: '2026-01-02T08:30:00Z' },
+                      { __typename: 'BaseRefChangedEvent', createdAt: '2026-01-04T09:15:30.250Z' },
+                    ],
+                pageInfo: { hasNextPage: page === 1, endCursor: page === 1 ? 'tl-cursor-1' : null },
+              },
+            },
+          },
+        },
+      };
+    }
+    return baseFake.run(args);
+  };
+  const collected = collectSnapshot(runSorted, 'example/project', 7, policy());
+  expect(seenQueries).toHaveLength(2);
+  expect(seenCursors).toEqual([undefined, 'cursor=tl-cursor-1']);
+  for (const query of seenQueries) {
+    expect(query).toContain('timelineItems(first:100,after:$cursor,itemTypes:[BASE_REF_CHANGED_EVENT])');
+  }
+  expect(collected.lastBaseChange).toBe('2026-01-04T09:15:30.250Z');
+
+  // 即使已加上 itemTypes 過濾，意外的 null 節點仍須拋出 InputError('node')。
+  const nullQueries: string[] = [];
+  const runNullNode: Runner = (args) => {
+    const query = args.find((a) => a.startsWith('query=')) ?? '';
+    if (query.includes('timelineItems(')) {
+      nullQueries.push(query);
+      return {
+        data: {
+          repository: {
+            pullRequest: {
+              timelineItems: {
+                nodes: [null],
+                pageInfo: { hasNextPage: false, endCursor: null },
+              },
+            },
+          },
+        },
+      };
+    }
+    return baseFake.run(args);
+  };
+  let caught: unknown;
+  try {
+    collectSnapshot(runNullNode, 'example/project', 7, policy());
+  } catch (error) {
+    caught = error;
+  }
+  expect(nullQueries).toHaveLength(1);
+  expect(nullQueries[0]).toContain('timelineItems(first:100,after:$cursor,itemTypes:[BASE_REF_CHANGED_EVENT])');
+  expect(caught).toBeInstanceOf(InputError);
+  expect((caught as InputError).field).toBe('node');
+});

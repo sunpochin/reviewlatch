@@ -89,8 +89,9 @@ function restPages(run: Runner, endpoint: string, key?: string): Record<string, 
   return items;
 }
 // 每次只查一條 connection，完整分頁；缺游標、空白游標、重複游標、跨 repo/PR 或重複節點 ID 都停止。
-function connection(run: Runner, repo: string, number: number, name: string, selection: string): Record<string, unknown>[] {
-  const query = `query($owner:String!,$name:String!,$number:Int!,$cursor:String){ repository(owner:$owner,name:$name){ nameWithOwner pullRequest(number:$number){ number ${name}(first:100,after:$cursor){ nodes{ ${selection} } pageInfo{hasNextPage endCursor} } } } }`;
+// extraArgs 僅供內部呼叫端傳入固定 GraphQL 過濾參數；遇到非預期的 null 節點仍維持 fail closed（不可靜默略過）。
+function connection(run: Runner, repo: string, number: number, name: string, selection: string, extraArgs = ''): Record<string, unknown>[] {
+  const query = `query($owner:String!,$name:String!,$number:Int!,$cursor:String){ repository(owner:$owner,name:$name){ nameWithOwner pullRequest(number:$number){ number ${name}(first:100,after:$cursor${extraArgs ? `,${extraArgs}` : ''}){ nodes{ ${selection} } pageInfo{hasNextPage endCursor} } } } }`;
   let cursor: string | undefined;
   const seenCursors = new Set<string>();
   const seenIds = new Set<string>();
@@ -449,7 +450,9 @@ function collectSnapshotInternal(
         if (createdInstant === null) throw new OperationError('github');
         return createdInstant <= asOfInstant;
       });
-  const timeline = connection(run, repo, number, 'timelineItems', '__typename ... on BaseRefChangedEvent { createdAt }');
+  // 未過濾的 timelineItems 會把已遮蔽／受限的非相關事件靜默回傳為 null（實證 500-repo canary 中約 6.15% 受影響）並浪費分頁配額；
+  // 改以 itemTypes 僅抓 BaseRefChangedEvent，同時維持 connection() 對非預期 null 節點嚴格 fail closed。
+  const timeline = connection(run, repo, number, 'timelineItems', '__typename ... on BaseRefChangedEvent { createdAt }', 'itemTypes:[BASE_REF_CHANGED_EVENT]');
   const dateInstants: number[] = [];
   for (const e of timeline) {
     if (e.__typename !== 'BaseRefChangedEvent') continue;

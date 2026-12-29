@@ -33,6 +33,7 @@ No runtime or development dependencies are required.
 - Edge cases discovered during the static 150-repo empirical audit ([docs/empirical-150-audit.md](docs/empirical-150-audit.md)) remain covered:
   - Force-push GC `commit_id: null` maps strictly to `UNKNOWN_COMMIT_SHA` (`0000...0000`) so blocking reviews stay visible without satisfying coverage.
   - Deleted GitHub accounts (`review.user: null`) map to unique per-review identifiers (`deleted-user#<id>` or `deleted-user#idx-<idx>`) so they never crash scanning, satisfy trust allowlists, or collide to clear `CHANGES_REQUESTED`.
+- Filtered `timelineItems` (`itemTypes:[BASE_REF_CHANGED_EVENT]`): `src/github.ts` passes `itemTypes:[BASE_REF_CHANGED_EVENT]` via `connection()`'s internal `extraArgs` so redacted/restricted unrelated timeline events cannot return silent `null` nodes or waste pagination quota, while `connection()` still fails closed (`InputError('node')`) on any unexpected `null` node.
 - Legacy AI reviewer prose parsers (`codex`, `gemini`, `coderabbit`, `claude`, `copilot`) currently remain in `src/gate.ts` / `src/github.ts` and are **frozen pending P1 removal (#58)** in favor of strictly structured GitHub signals.
 
 ### `audit-history` design

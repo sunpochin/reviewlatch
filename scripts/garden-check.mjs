@@ -2251,7 +2251,8 @@ function checkRelativeLinksForFile({ rawRoot, rootReal, mdFile, dirEntriesCache 
     let cursorAbs = dirname(mdFile.absPath);
     let failed = false;
 
-    for (const seg of rawSegments) {
+    for (let segIdx = 0; segIdx < rawSegments.length; segIdx += 1) {
+      const seg = rawSegments[segIdx];
       if (seg === '' || seg === '.') continue;
       if (seg === '..') {
         const parentAbs = dirname(cursorAbs);
@@ -2310,6 +2311,19 @@ function checkRelativeLinksForFile({ rawRoot, rootReal, mdFile, dirEntriesCache 
         pushFinding(findings, {
           code: targetEscapes ? 'LINK_PATH_TRAVERSAL' : 'BROKEN_RELATIVE_LINK',
           messageKey: targetEscapes ? 'symlinkEscapesRoot' : 'symlinkLinkBlocked',
+          path: mdFile.relPath,
+          line: item.line,
+          params: { target: rawTarget },
+        }, locale);
+        failed = true;
+        break;
+      }
+
+      // 若非末段（後方仍有 `/`、`..` 或尾端斜線）但目標不是目錄，在 POSIX 上會發生 ENOTDIR。
+      if (segIdx < rawSegments.length - 1 && !st.isDirectory()) {
+        pushFinding(findings, {
+          code: 'BROKEN_RELATIVE_LINK',
+          messageKey: 'missingLinkTarget',
           path: mdFile.relPath,
           line: item.line,
           params: { target: rawTarget },
@@ -2897,102 +2911,106 @@ function isRfcDocPath(relPath) {
   return base.startsWith('rfc-') && base.endsWith('.md');
 }
 
-function extractYamlFlowMapKeys(flowLines) {
-  // 解析單行或多行 YAML flow mapping `with: { k1: v1, "k2": { inner: 1 }, 'k3': [a, b] }` 的第一層鍵名與行號。
-  const keys = [];
-  let braceDepth = 0;
-  let bracketDepth = 0;
-  let quote = null;
-  let expectingKey = false;
+function createYamlFlowMapState() {
+  return {
+    keys: [],
+    braceDepth: 0,
+    bracketDepth: 0,
+    quote: null,
+    expectingKey: false,
+    closed: false,
+  };
+}
 
-  for (const item of flowLines) {
-    const text = item.text;
-    const lineNum = item.line;
-    let i = 0;
-    while (i < text.length) {
-      const ch = text[i];
-      if (quote === '\'') {
-        if (ch === '\'' && i + 1 < text.length && text[i + 1] === '\'') {
-          i += 2;
-          continue;
-        }
-        if (ch === '\'') quote = null;
+function advanceYamlFlowMapState(state, text, lineNum) {
+  // 增量單趟解析單行或多行 YAML flow mapping `with: { k1: v1, "k2":"v2", 'k3' : [a, b] }` 的第一層鍵名與行號，避免多行區塊退化為 O(M^2)。
+  let i = 0;
+  while (i < text.length && !state.closed) {
+    const ch = text[i];
+    if (state.quote === '\'') {
+      if (ch === '\'' && i + 1 < text.length && text[i + 1] === '\'') {
+        i += 2;
+        continue;
+      }
+      if (ch === '\'') state.quote = null;
+      i += 1;
+      continue;
+    }
+    if (state.quote === '"') {
+      if (ch === '\\' && i + 1 < text.length) {
+        i += 2;
+        continue;
+      }
+      if (ch === '"') state.quote = null;
+      i += 1;
+      continue;
+    }
+    if (ch === '#' && (i === 0 || text[i - 1] === ' ' || text[i - 1] === '\t')) {
+      break;
+    }
+    if (state.braceDepth === 1 && state.bracketDepth === 0 && state.expectingKey) {
+      if (ch === ' ' || ch === '\t') {
         i += 1;
         continue;
       }
-      if (quote === '"') {
-        if (ch === '\\' && i + 1 < text.length) {
-          i += 2;
-          continue;
-        }
-        if (ch === '"') quote = null;
-        i += 1;
-        continue;
-      }
-      if (ch === '#' && (i === 0 || text[i - 1] === ' ' || text[i - 1] === '\t')) {
-        break;
-      }
-      if (braceDepth === 1 && bracketDepth === 0 && expectingKey) {
-        if (ch === ' ' || ch === '\t') {
-          i += 1;
-          continue;
-        }
-        if (ch === '}' || ch === ',') {
-          if (ch === '}') {
-            braceDepth = 0;
-            return { keys, closed: true };
-          }
-          i += 1;
-          continue;
-        }
-        const tail = text.slice(i);
-        const km = /^(?:([A-Za-z0-9_-]+)|"([A-Za-z0-9_-]+)"|'([A-Za-z0-9_-]+)'):(?=$|[ \t,}#])/.exec(tail);
-        if (km) {
-          keys.push({ name: km[1] ?? km[2] ?? km[3], line: lineNum });
-          expectingKey = false;
-          i += km[0].length;
-          continue;
-        }
-        expectingKey = false;
-      }
-      if (ch === '\'' || ch === '"') {
-        quote = ch;
-        i += 1;
-        continue;
-      }
-      if (ch === '{') {
-        braceDepth += 1;
-        if (braceDepth === 1) expectingKey = true;
-        i += 1;
-        continue;
-      }
-      if (ch === '}') {
-        braceDepth -= 1;
-        if (braceDepth <= 0) {
-          return { keys, closed: true };
+      if (ch === '}' || ch === ',') {
+        if (ch === '}') {
+          state.braceDepth = 0;
+          state.closed = true;
+          return;
         }
         i += 1;
         continue;
       }
-      if (ch === '[') {
-        bracketDepth += 1;
-        i += 1;
+      const tail = text.slice(i);
+      // YAML 1.2 §7.4.2：引號鍵名允許冒號前空白與緊鄰值（JSON 風格 `"k":"v"`）；裸鍵名則要求冒號後為分隔符或行尾。
+      const km = /^(?:(?:"([A-Za-z0-9_-]+)"|'([A-Za-z0-9_-]+)')[ \t]*:|([A-Za-z0-9_-]+)[ \t]*:(?=$|[ \t,}#]))/.exec(tail);
+      if (km) {
+        state.keys.push({ name: km[1] ?? km[2] ?? km[3], line: lineNum });
+        state.expectingKey = false;
+        i += km[0].length;
         continue;
       }
-      if (ch === ']' && bracketDepth > 0) {
-        bracketDepth -= 1;
-        i += 1;
-        continue;
-      }
-      if (ch === ',' && braceDepth === 1 && bracketDepth === 0) {
-        expectingKey = true;
-        i += 1;
-        continue;
+      state.expectingKey = false;
+    }
+    if (ch === '\'' || ch === '"') {
+      state.quote = ch;
+      i += 1;
+      continue;
+    }
+    if (ch === '{') {
+      state.braceDepth += 1;
+      if (state.braceDepth === 1) state.expectingKey = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '}') {
+      state.braceDepth -= 1;
+      if (state.braceDepth <= 0) {
+        state.braceDepth = 0;
+        state.closed = true;
+        return;
       }
       i += 1;
+      continue;
     }
+    if (ch === '[') {
+      state.bracketDepth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === ']' && state.bracketDepth > 0) {
+      state.bracketDepth -= 1;
+      i += 1;
+      continue;
+    }
+    if (ch === ',' && state.braceDepth === 1 && state.bracketDepth === 0) {
+      state.expectingKey = true;
+      i += 1;
+      continue;
+    }
+    i += 1;
   }
-  return { keys, closed: braceDepth <= 0 };
 }
 
 function checkActionYamlWithBlocks(entries, relPath, actionInputs, findings, locale) {
@@ -3016,23 +3034,22 @@ function checkActionYamlWithBlocks(entries, relPath, actionInputs, findings, loc
     let inWith = false;
     let withKeyIndent = -1;
     let withInputIndent = -1;
-    let flowWithLines = null;
+    let flowWithState = null;
     let inRunScalar = false;
     let runScalarIndent = -1;
 
     const flushFlowWith = () => {
-      if (!flowWithLines) return;
-      const parsedFlow = extractYamlFlowMapKeys(flowWithLines);
-      for (const fk of parsedFlow.keys) {
+      if (!flowWithState) return;
+      for (const fk of flowWithState.keys) {
         withKeys.push(fk);
       }
-      flowWithLines = null;
+      flowWithState = null;
     };
 
     const inspectStepKeyLine = (keyText, lineNumber, keyIndent) => {
-      if (flowWithLines) {
-        flowWithLines.push({ text: keyText, line: lineNumber });
-        if (extractYamlFlowMapKeys(flowWithLines).closed) {
+      if (flowWithState) {
+        advanceYamlFlowMapState(flowWithState, keyText, lineNumber);
+        if (flowWithState.closed) {
           flushFlowWith();
         }
         return;
@@ -3046,12 +3063,22 @@ function checkActionYamlWithBlocks(entries, relPath, actionInputs, findings, loc
         withInputIndent = -1;
       }
       if (inWith && keyIndent > withKeyIndent) {
-        // 僅記錄 with 底下第一層直接鍵值（支援裸鍵與單／雙引號包覆鍵名，並忽略如 config: | 多行純量內部的縮排文字）。
+        // 僅記錄 with 底下第一層直接鍵值；若下一行以 `{` 開頭則切換至增量 flow mapping 模式。
         if (withInputIndent === -1) {
           withInputIndent = keyIndent;
+          if (keyText.startsWith('{')) {
+            flowWithState = createYamlFlowMapState();
+            advanceYamlFlowMapState(flowWithState, keyText, lineNumber);
+            if (flowWithState.closed) {
+              flushFlowWith();
+            }
+            inWith = false;
+            withInputIndent = -1;
+            return;
+          }
         }
         if (keyIndent === withInputIndent) {
-          const wm = /^(?:([A-Za-z0-9_-]+)|"([A-Za-z0-9_-]+)"|'([A-Za-z0-9_-]+)'):(?=$|[ \t#])/.exec(keyText);
+          const wm = /^(?:(?:"([A-Za-z0-9_-]+)"|'([A-Za-z0-9_-]+)')[ \t]*:|([A-Za-z0-9_-]+)[ \t]*:(?=$|[ \t#]))/.exec(keyText);
           if (wm) {
             withKeys.push({ name: wm[1] ?? wm[2] ?? wm[3], line: lineNumber });
           }
@@ -3073,8 +3100,9 @@ function checkActionYamlWithBlocks(entries, relPath, actionInputs, findings, loc
       }
       const flowWithMatch = /^with:[ \t]*(\{.*)$/.exec(keyText);
       if (flowWithMatch) {
-        flowWithLines = [{ text: flowWithMatch[1], line: lineNumber }];
-        if (extractYamlFlowMapKeys(flowWithLines).closed) {
+        flowWithState = createYamlFlowMapState();
+        advanceYamlFlowMapState(flowWithState, flowWithMatch[1], lineNumber);
+        if (flowWithState.closed) {
           flushFlowWith();
         }
         return;
@@ -3303,6 +3331,10 @@ function splitShellCommandEntries(entries) {
           recordChar(top, '__CMD_SUB__', curLine);
           stack.push({ kind: 'cmdsub', chunks: [], quote: null, startLine: curLine, hasNonSpace: false });
           i += 1;
+        } else if (ch === '`') {
+          // 雙引號內的未跳脫反引號命令替換同樣會實際執行，切出獨立區段以免外部旗標或結尾反引號黏入 CLI 驗證。
+          recordChar(top, '__CMD_SUB__', curLine);
+          stack.push({ kind: 'backtick', chunks: [], quote: null, startLine: curLine, hasNonSpace: false });
         } else {
           recordChar(top, ch, curLine);
           if (ch === '"') top.quote = null;
@@ -3319,6 +3351,17 @@ function splitShellCommandEntries(entries) {
         recordChar(top, ch + text[i + 1], curLine);
         lastEscapedAt = i + 1;
         i += 1;
+        continue;
+      }
+      if (ch === '`') {
+        if (top.kind === 'backtick') {
+          flushFrame(top, curLine);
+          stack.pop();
+          lastEndedCmdSubAt = i;
+        } else {
+          recordChar(top, '__CMD_SUB__', curLine);
+          stack.push({ kind: 'backtick', chunks: [], quote: null, startLine: curLine, hasNonSpace: false });
+        }
         continue;
       }
       if (ch === '\'' || ch === '"') {
@@ -3557,6 +3600,11 @@ function advanceShellContinuationLine(state, line) {
         continue;
       }
       state.pendingDollar = ch === '$';
+      if (ch === '`') {
+        state.stack.push({ kind: 'backtick', quote: null });
+        state.canStartComment = true;
+        continue;
+      }
       if (ch === '"') {
         top.quote = null;
         state.canStartComment = false;
@@ -3569,6 +3617,18 @@ function advanceShellContinuationLine(state, line) {
       state.pendingDollar = false;
       state.canStartComment = false;
       i += 1;
+      continue;
+    }
+
+    if (ch === '`') {
+      state.pendingDollar = false;
+      if (top.kind === 'backtick') {
+        state.stack.pop();
+        state.canStartComment = false;
+      } else {
+        state.stack.push({ kind: 'backtick', quote: null });
+        state.canStartComment = true;
+      }
       continue;
     }
 
@@ -3628,10 +3688,10 @@ function advanceShellContinuationLine(state, line) {
   return false;
 }
 
-function canJoinNextShellLine(items, idx, startItem, prevLine, requireBlockMatch) {
+function canJoinNextShellLine(items, idx, startItem, prevEndLine, requireBlockMatch) {
   if (idx + 1 >= items.length) return false;
   const next = items[idx + 1];
-  if (next.line !== prevLine + 1) return false;
+  if (next.line !== prevEndLine + 1) return false;
   if (requireBlockMatch && (!next.joinable || next.blockId !== startItem.blockId)) return false;
   return true;
 }
@@ -3644,11 +3704,11 @@ function finishPhysicalShellLine(state) {
 
 function joinShellContinuationItems(items, requireBlockMatch = false, preserveBlockMeta = false) {
   // 在同一連續區塊（相同 blockId）的所有物理行之間共用單一詞法狀態 state，避免跨行單／雙引號字串在中間未帶 `\` 的行中斷後反轉後續行的引號狀態；
-  // 依 POSIX 規範僅移除有效的 `\`+`<newline>` 而不注入空白或裁切次行縮排。
+  // 依 POSIX 規範僅移除有效的 `\`+`<newline>` 而不注入空白或裁切次行縮排，並追蹤 `endLine` 以維持折疊區塊相鄰性。
   const logical = [];
   let state = createShellContinuationState();
   let activeBlockId = null;
-  let lastPhysicalLine = -1;
+  let lastPhysicalEndLine = -1;
 
   const emitItem = (line, endLine, text, joinable, blockId) => {
     if (preserveBlockMeta) {
@@ -3660,41 +3720,42 @@ function joinShellContinuationItems(items, requireBlockMatch = false, preserveBl
 
   for (let idx = 0; idx < items.length; idx += 1) {
     const cur = items[idx];
+    const curEndLine = cur.endLine ?? cur.line;
     if (requireBlockMatch && !cur.joinable) {
       state = createShellContinuationState();
       activeBlockId = null;
-      lastPhysicalLine = -1;
-      emitItem(cur.line, cur.line, cur.text, false, -1);
+      lastPhysicalEndLine = -1;
+      emitItem(cur.line, curEndLine, cur.text, false, -1);
       continue;
     }
 
     const curBlockKey = requireBlockMatch ? cur.blockId : 0;
-    if (activeBlockId !== curBlockKey || (lastPhysicalLine !== -1 && cur.line !== lastPhysicalLine + 1)) {
+    if (activeBlockId !== curBlockKey || (lastPhysicalEndLine !== -1 && cur.line !== lastPhysicalEndLine + 1)) {
       state = createShellContinuationState();
       activeBlockId = curBlockKey;
     }
 
-    const hasNextInBlock = canJoinNextShellLine(items, idx, cur, cur.line, requireBlockMatch);
+    const hasNextInBlock = canJoinNextShellLine(items, idx, cur, curEndLine, requireBlockMatch);
     const continues = advanceShellContinuationLine(state, cur.text);
-    lastPhysicalLine = cur.line;
+    lastPhysicalEndLine = curEndLine;
 
     if (!continues || !hasNextInBlock) {
       finishPhysicalShellLine(state);
-      emitItem(cur.line, cur.line, cur.text, Boolean(cur.joinable), curBlockKey);
+      emitItem(cur.line, curEndLine, cur.text, Boolean(cur.joinable), curBlockKey);
       continue;
     }
 
     const startLine = cur.line;
-    let prevLine = startLine;
+    let prevEndLine = curEndLine;
     const pieces = [cur.text.slice(0, -1)];
 
-    while (canJoinNextShellLine(items, idx, cur, prevLine, requireBlockMatch)) {
+    while (canJoinNextShellLine(items, idx, cur, prevEndLine, requireBlockMatch)) {
       idx += 1;
       const nextItem = items[idx];
-      prevLine = nextItem.line;
-      lastPhysicalLine = prevLine;
+      prevEndLine = nextItem.endLine ?? nextItem.line;
+      lastPhysicalEndLine = prevEndLine;
       const nextText = nextItem.text;
-      const nextHasMore = canJoinNextShellLine(items, idx, cur, prevLine, requireBlockMatch);
+      const nextHasMore = canJoinNextShellLine(items, idx, cur, prevEndLine, requireBlockMatch);
       const nextContinues = advanceShellContinuationLine(state, nextText);
       if (!nextContinues || !nextHasMore) {
         finishPhysicalShellLine(state);
@@ -3704,7 +3765,7 @@ function joinShellContinuationItems(items, requireBlockMatch = false, preserveBl
       pieces.push(nextText.slice(0, -1));
     }
 
-    emitItem(startLine, prevLine, pieces.join(''), Boolean(cur.joinable), curBlockKey);
+    emitItem(startLine, prevEndLine, pieces.join(''), Boolean(cur.joinable), curBlockKey);
   }
   return logical;
 }
@@ -3728,6 +3789,7 @@ function extractYamlRunCommandsFromEntries(entries, baseBlockId = 0) {
   let runBlockId = baseBlockId;
   let foldedEntry = null;
   let prevWasMoreIndented = false;
+  let prevFoldedEndWasBase = false;
 
   const flushFoldedEntry = () => {
     if (foldedEntry !== null) {
@@ -3744,11 +3806,15 @@ function extractYamlRunCommandsFromEntries(entries, baseBlockId = 0) {
       if (line.trim() === '') {
         if (blockIndent >= 0) {
           if (isFoldedRunBlock) {
-            flushFoldedEntry();
+            if (foldedEntry !== null) {
+              flushFoldedEntry();
+              prevFoldedEndWasBase = true;
+            }
             prevWasMoreIndented = false;
           }
           pendingBlankLines.push({
             line: lineNumber,
+            endLine: lineNumber,
             text: line.length > blockIndent ? line.slice(blockIndent) : '',
             joinable: true,
             blockId: runBlockId,
@@ -3766,9 +3832,19 @@ function extractYamlRunCommandsFromEntries(entries, baseBlockId = 0) {
         if (pendingBlankLines.length > 0) {
           if (isFoldedRunBlock) {
             flushFoldedEntry();
-          }
-          for (const blankEntry of pendingBlankLines) {
-            cmdLines.push(blankEntry);
+            // YAML 1.2 §8.1.3（b-l-trimmed）：兩個基準縮排折疊段落間的 K 個空行僅解碼為 K 個換行，因此吸收首個空行至前段 endLine。
+            const absorbFirstBlank = prevFoldedEndWasBase && !isMoreIndented && cmdLines.length > 0;
+            const startIdx = absorbFirstBlank ? 1 : 0;
+            if (absorbFirstBlank) {
+              cmdLines[cmdLines.length - 1].endLine = pendingBlankLines[0].line;
+            }
+            for (let b = startIdx; b < pendingBlankLines.length; b += 1) {
+              cmdLines.push(pendingBlankLines[b]);
+            }
+          } else {
+            for (const blankEntry of pendingBlankLines) {
+              cmdLines.push(blankEntry);
+            }
           }
           pendingBlankLines.length = 0;
         }
@@ -3776,11 +3852,13 @@ function extractYamlRunCommandsFromEntries(entries, baseBlockId = 0) {
           // YAML 1.2 §8.1.3：folded block scalar（`>`、`>-`、`>+`）僅以單一空白折疊相鄰同基準縮排之非空行，空行與較深縮排行前後保留換行。
           if (!isMoreIndented && !prevWasMoreIndented && foldedEntry !== null) {
             foldedEntry.text += ` ${stripped}`;
+            foldedEntry.endLine = lineNumber;
           } else {
             flushFoldedEntry();
             if (isMoreIndented) {
               cmdLines.push({
                 line: lineNumber,
+                endLine: lineNumber,
                 text: stripped,
                 joinable: true,
                 blockId: runBlockId,
@@ -3788,6 +3866,7 @@ function extractYamlRunCommandsFromEntries(entries, baseBlockId = 0) {
             } else {
               foldedEntry = {
                 line: lineNumber,
+                endLine: lineNumber,
                 text: stripped,
                 joinable: true,
                 blockId: runBlockId,
@@ -3795,9 +3874,11 @@ function extractYamlRunCommandsFromEntries(entries, baseBlockId = 0) {
             }
           }
           prevWasMoreIndented = isMoreIndented;
+          prevFoldedEndWasBase = !isMoreIndented;
         } else {
           cmdLines.push({
             line: lineNumber,
+            endLine: lineNumber,
             text: stripped,
             joinable: true,
             blockId: runBlockId,
@@ -3810,6 +3891,7 @@ function extractYamlRunCommandsFromEntries(entries, baseBlockId = 0) {
       isFoldedRunBlock = false;
       blockIndent = -1;
       prevWasMoreIndented = false;
+      prevFoldedEndWasBase = false;
       pendingBlankLines.length = 0;
     }
     if (line.trim() === '' || /^[ \t]*#/.test(line)) continue;
@@ -3824,12 +3906,13 @@ function extractYamlRunCommandsFromEntries(entries, baseBlockId = 0) {
         runIndent = rm[1].length;
         blockIndent = -1;
         prevWasMoreIndented = false;
+        prevFoldedEndWasBase = false;
         pendingBlankLines.length = 0;
         runBlockId += 1;
       } else if (rest !== '') {
         const parsedRun = parseYamlSingleLineRun(rest);
         if (parsedRun !== '') {
-          cmdLines.push({ line: lineNumber, text: parsedRun, joinable: false, blockId: -1 });
+          cmdLines.push({ line: lineNumber, endLine: lineNumber, text: parsedRun, joinable: false, blockId: -1 });
         }
       }
     }
@@ -3868,8 +3951,10 @@ function collectMarkdownCommandSnippets(normalized, collectedCodeBlocks, collect
       );
       for (const innerItem of innerSnippets) {
         const mappedLine = block[innerItem.line - 1]?.line ?? block[0].line;
+        const mappedEndLine = block[(innerItem.endLine ?? innerItem.line) - 1]?.line ?? mappedLine;
         snippets.push({
           line: mappedLine,
+          endLine: mappedEndLine,
           text: innerItem.text,
           joinable: innerItem.joinable,
           blockId: innerItem.blockId >= 0 ? nextBlockId + innerItem.blockId : -1,

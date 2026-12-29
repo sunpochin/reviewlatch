@@ -2566,3 +2566,140 @@ test('masks quoted CLI text, routes fenced block languages, folds YAML run: >, c
     rmSync(outside, { recursive: true, force: true });
   }
 });
+
+test('fixes Round 2 findings: folded endLine/blank absorption, backtick cmdsub, JSON/spaced/next-line Action flow with, and file/ traversal', () => {
+  const dir = createCleanSyntheticRepo();
+  try {
+    writeFixture(
+      dir,
+      'package.json',
+      JSON.stringify({ name: 'synthetic-r2', private: true, scripts: { test: 'bun test' } }),
+    );
+    writeFixture(
+      dir,
+      'src/cli.ts',
+      [
+        '/* 檔案用途：合成 CLI 入口；所在層：CLI；主要關聯：package.json。 */',
+        'const VALUE_FLAGS = new Set(["--repo"]);',
+        'export function parse(argv: string[]) {',
+        '  const result = { command: argv[0] ?? "" };',
+        '  if (!["status", "check"].includes(result.command)) throw new Error("cmd");',
+        '  const jsonFlag = argv.includes("--json");',
+        '  return { result, jsonFlag };',
+        '}',
+      ].join('\n'),
+    );
+    writeFixture(
+      dir,
+      'action.yml',
+      '# 檔案用途：合成 Action；所在層：根目錄；主要關聯：package.json。\ninputs:\n  repository:\n    required: true\n',
+    );
+
+    writeFixture(
+      dir,
+      'docs/round2-guards.md',
+      [
+        '<!-- 檔案用途：驗證 Round 2 審查修正項目；所在層：測試文件；主要關聯：scripts/garden-check.mjs。 -->',
+        '# Round 2 Guards',
+        '',
+        '```sh',
+        'echo `reviewlatch status 42` -n',
+        'printf \'%s\\n\' `reviewlatch status 42` --outer-flag',
+        'OUT=`reviewlatch status 42 --repo`',
+        'OUT="`reviewlatch status 42 --bad-bt-dq`"',
+        '```',
+        '',
+        '[trail-slash](security.md/)',
+        '[trail-dot](security.md/.)',
+        '[file-parent](../README.md/../docs/security.md)',
+      ].join('\n'),
+    );
+    writeFixture(dir, 'docs/security.md', '<!-- 檔案用途：合成安全文件；所在層：文件；主要關聯：README.md。 -->\n# Security\n');
+
+    writeFixture(
+      dir,
+      '.github/workflows/round2-yaml.yml',
+      [
+        '# 檔案用途：驗證 folded YAML endLine、空行吸收與 JSON/次行 flow with 掃描；所在層：測試工作流；主要關聯：scripts/garden-check.mjs。',
+        'name: Round 2 YAML',
+        'on: push',
+        'jobs:',
+        '  verify:',
+        '    runs-on: ubuntu-latest',
+        '    steps:',
+        '      - run: >',
+        '          reviewlatch status',
+        '          42 \\',
+        '            --bad-folded-more-indent',
+        '      - run: >',
+        '          reviewlatch status 42 \\',
+        '',
+        '          --bad-folded-after-blank',
+        '      - uses: sunpochin/reviewlatch@v1',
+        '        with: {"repository":"owner/repo","bogus-json":"1","bogus-arr":[1], "bogus-spaced" : 1}',
+        '      - uses: sunpochin/reviewlatch@v1',
+        '        with:',
+        '          { bogus-next-line: 1 }',
+      ].join('\n'),
+    );
+
+    const report = runGardenCheck(dir);
+    expect(report.ok).toBe(false);
+
+    const cliDrifts = report.findings
+      .filter((f: { code: string }) => f.code === 'DOC_CLI_DRIFT')
+      .map((f: { path: string; line: number; params?: { subcommand?: string; flag?: string } }) => ({
+        path: f.path,
+        line: f.line,
+        subcommand: f.params?.subcommand,
+        flag: f.params?.flag,
+      }));
+    expect(cliDrifts).toEqual([
+      { path: '.github/workflows/round2-yaml.yml', line: 9, subcommand: 'status', flag: '--bad-folded-more-indent' },
+      { path: '.github/workflows/round2-yaml.yml', line: 13, subcommand: 'status', flag: '--bad-folded-after-blank' },
+      { path: 'docs/round2-guards.md', line: 7, subcommand: 'status', flag: '--repo' },
+      { path: 'docs/round2-guards.md', line: 8, subcommand: 'status', flag: '--bad-bt-dq' },
+    ]);
+
+    const actionDrifts = report.findings
+      .filter((f: { code: string }) => f.code === 'DOC_ACTION_INPUT_DRIFT')
+      .map((f: { path: string; line: number; params?: { input?: string } }) => ({
+        path: f.path,
+        line: f.line,
+        input: f.params?.input,
+      }));
+    expect(actionDrifts).toEqual([
+      { path: '.github/workflows/round2-yaml.yml', line: 17, input: 'bogus-json' },
+      { path: '.github/workflows/round2-yaml.yml', line: 17, input: 'bogus-arr' },
+      { path: '.github/workflows/round2-yaml.yml', line: 17, input: 'bogus-spaced' },
+      { path: '.github/workflows/round2-yaml.yml', line: 20, input: 'bogus-next-line' },
+    ]);
+
+    const linkDrifts = report.findings
+      .filter((f: { code: string; path: string }) => f.code === 'BROKEN_RELATIVE_LINK' && f.path === 'docs/round2-guards.md')
+      .map((f: { line: number; params?: { target?: string } }) => ({ line: f.line, target: f.params?.target }));
+    expect(linkDrifts).toEqual([
+      { line: 11, target: 'security.md/' },
+      { line: 12, target: 'security.md/.' },
+      { line: 13, target: '../README.md/../docs/security.md' },
+    ]);
+
+    // 驗證 5,000 行未閉合 flow mapping `with: {` 維持線性 O(M) 耗時。
+    const hugeFlow = [
+      '# 檔案用途：合成效能測試；所在層：測試工作流；主要關聯：scripts/garden-check.mjs。',
+      'jobs:',
+      '  j:',
+      '    steps:',
+      '      - uses: sunpochin/reviewlatch@v1',
+      '        with: {',
+      ...Array.from({ length: 5000 }, (_, i) => `          k${i}: ${i},`),
+    ].join('\n');
+    writeFixture(dir, '.github/workflows/huge-flow.yml', hugeFlow);
+    const t0 = performance.now();
+    const perfReport = runGardenCheck(dir);
+    expect(performance.now() - t0).toBeLessThan(1000);
+    expect(perfReport.findings.filter((f: { path: string }) => f.path === '.github/workflows/huge-flow.yml').length).toBe(5000);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

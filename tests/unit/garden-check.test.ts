@@ -7,7 +7,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, w
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { expect, test } from 'bun:test';
-import { detectLocale, extractCommandContexts, main, runGardenCheck, SUPPORTED_LOCALES } from '../../scripts/garden-check.mjs';
+import { detectLocale, extractCommandContexts, main, maskMarkdownInternal, runGardenCheck, SUPPORTED_LOCALES } from '../../scripts/garden-check.mjs';
 
 const REPO_ROOT = resolve(import.meta.dir, '../..');
 const GARDEN_SCRIPT = resolve(REPO_ROOT, 'scripts/garden-check.mjs');
@@ -1485,6 +1485,376 @@ test('gardening.yml summary escapes backslash-pipes cleanly, guards truncated/no
     expect(waveRun.stdout).not.toContain('Authoritative adversarial benchmark**: `382/382`');
     expect(waveRun.stdout).toContain('<code>docs/a&#92;&#124;b.md:9</code>');
     expect(waveRun.stdout).toContain('Latest wave 380/382 on a&#92;&#124;b');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('extracts Markdown code-block bodies directly without fence delimiters, container prefixes, or HTML comment masking inside code blocks', () => {
+  // 直接驗證 maskMarkdownInternal 在 maskCodeBlocks === false 時亦不會對圍欄／縮排程式碼區塊執行行內 <!-- ... --> 遮罩。
+  const rawMd = [
+    'Prose before <!-- masked prose comment --> here.',
+    '',
+    '```sh reviewlatch status 1 --ghost-in-info-string',
+    'echo "<!-- keep fenced comment -->"',
+    'reviewlatch status 1 --repo acme/api --config c.json --fenced-bad',
+    '```',
+    '',
+    '    <!-- keep indented comment -->',
+    '    bun run indented-missing',
+  ].join('\n');
+
+  const unmaskedBlocks = maskMarkdownInternal(rawMd, { maskCodeBlocks: false, maskInlineCode: false });
+  expect(unmaskedBlocks).not.toContain('masked prose comment');
+  expect(unmaskedBlocks).toContain('<!-- keep fenced comment -->');
+  expect(unmaskedBlocks).toContain('<!-- keep indented comment -->');
+
+  const extracted = extractCommandContexts(rawMd, true);
+  expect(extracted.some((e: { text: string }) => e.text.includes('--ghost-in-info-string'))).toBe(false);
+  expect(extracted.some((e: { text: string }) => e.text.includes('--fenced-bad'))).toBe(true);
+  expect(extracted.some((e: { text: string }) => e.text === 'bun run indented-missing')).toBe(true);
+
+  const dir = createCleanSyntheticRepo();
+  try {
+    writeFixture(
+      dir,
+      'package.json',
+      JSON.stringify({ name: 'synthetic', scripts: { test: 'bun test' } }),
+    );
+    writeFixture(
+      dir,
+      'src/cli.ts',
+      [
+        '/* 檔案用途：合成 CLI 入口；所在層：CLI；主要關聯：package.json。 */',
+        'const VALUE_FLAGS = new Set(["--repo", "--config", "--reply"]);',
+        'export function parse(argv: string[]) {',
+        '  const result = { command: argv[0] ?? "" };',
+        '  if (!["status", "threads"].includes(result.command)) throw new Error("cmd");',
+        '  return result;',
+        '}',
+      ].join('\n'),
+    );
+    writeFixture(
+      dir,
+      'action.yml',
+      [
+        '# 檔案用途：合成 Action 定義；所在層：根目錄；主要關聯：README.md。',
+        'inputs:',
+        '  repository:',
+        '    required: true',
+      ].join('\n'),
+    );
+    writeFixture(
+      dir,
+      'docs/code-blocks.md',
+      [
+        '<!-- 檔案用途：驗證圍欄與縮排程式碼區塊直接抽取；所在層：測試文件；主要關聯：README.md。 -->',
+        '# Code Block Extraction',
+        '',
+        '```sh reviewlatch status 1 --info-ghost && bun run info-fake-script',
+        '# <!--',
+        'reviewlatch status 1 --repo acme/api --config c.json --inside-comment-sandwich',
+        'bun run sandwich-missing-script',
+        '# -->',
+        '```',
+        '',
+        '> ```yaml',
+        '> steps:',
+        '>   # <!--',
+        '>   - uses: sunpochin/reviewlatch@v1',
+        '>     with:',
+        '>       quoted-bad-input: true',
+        '>   # -->',
+        '> ```',
+        '',
+        '- ```sh',
+        '  reviewlatch status 1 --repo acme/api --config c.json \\',
+        '    --list-continued-bad',
+        '  ```',
+        '',
+        '```yaml',
+        '- uses: sunpochin/reviewlatch@v1',
+        '```',
+        '',
+        'Separating prose between two fenced YAML blocks.',
+        '',
+        '```yaml',
+        '  with:',
+        '    unrelated-second-block-input: true',
+        '```',
+      ].join('\n'),
+    );
+
+    const report = runGardenCheck(dir);
+    expect(report.ok).toBe(false);
+
+    const cliFlags = report.findings
+      .filter((f: { code: string }) => f.code === 'DOC_CLI_DRIFT')
+      .map((f: { params?: { flag?: string } }) => f.params?.flag);
+    expect(cliFlags).not.toContain('--info-ghost');
+    expect(cliFlags).toContain('--inside-comment-sandwich');
+    expect(cliFlags).toContain('--list-continued-bad');
+
+    const scripts = report.findings
+      .filter((f: { code: string }) => f.code === 'DOC_SCRIPT_DRIFT')
+      .map((f: { params?: { script?: string } }) => f.params?.script);
+    expect(scripts).not.toContain('info-fake-script');
+    expect(scripts).toContain('sandwich-missing-script');
+
+    const actionInputs = report.findings
+      .filter((f: { code: string }) => f.code === 'DOC_ACTION_INPUT_DRIFT')
+      .map((f: { params?: { input?: string } }) => f.params?.input);
+    expect(actionInputs).toContain('quoted-bad-input');
+    // 兩個獨立圍欄區塊不可跨越中間散文串接成同一個 step。
+    expect(actionInputs).not.toContain('unrelated-second-block-input');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('verifies CLI --help/-h scope, --flag=value and single-dash rejection, $(...) stack placeholder, YAML run: parsing, and unquoted bunRunRe', () => {
+  const dir = createCleanSyntheticRepo();
+  try {
+    writeFixture(
+      dir,
+      'package.json',
+      JSON.stringify({ name: 'synthetic', scripts: { test: 'bun test' } }),
+    );
+    writeFixture(
+      dir,
+      'src/cli.ts',
+      [
+        '/* 檔案用途：合成 CLI 入口；所在層：CLI；主要關聯：package.json。 */',
+        'const VALUE_FLAGS = new Set(["--repo", "--config", "--expect-head", "--reply", "--locale"]);',
+        'export function parseArgs(argv: string[]) {',
+        '  if (argv[0] === "--help" || argv[0] === "-h") return null;',
+        '  const result = { command: argv[0] ?? "" };',
+        '  if (!["status", "merge", "threads"].includes(result.command)) throw new Error("cmd");',
+        '  if (argv.includes("--json") || argv.includes("--execute")) return result;',
+        '  return result;',
+        '}',
+      ].join('\n'),
+    );
+    writeFixture(
+      dir,
+      '.github/workflows/verify.yml',
+      [
+        '# 檔案用途：驗證 YAML run 縮排、尾端註解與單雙引號解包；所在層：CI；主要關聯：src/cli.ts。',
+        'jobs:',
+        '  verify:',
+        '    steps:',
+        '      - run: |',
+        '          bun run test',
+        '        env:',
+        '          NOTE: bun run not-a-script-in-env',
+        '      - run: reviewlatch status 1 --repo acme/api --config c.json # trailing comment --fake-flag and bun run fake-yaml-comment',
+        "      - run: 'reviewlatch threads 1 --repo acme/api --reply ''ok --ignored'' --yaml-single-bad' # single-quoted comment",
+        '      - run: "reviewlatch threads 1 --repo acme/api --reply \\"ok --ignored a\\\\\\\\b\\" --yaml-double-bad" # double-quoted comment',
+      ].join('\n'),
+    );
+    writeFixture(
+      dir,
+      'docs/cli-and-shell.md',
+      [
+        '<!-- 檔案用途：驗證 CLI 旗標與 shell $(...) 堆疊解析；所在層：測試文件；主要關聯：src/cli.ts。 -->',
+        '# CLI & Shell Surface',
+        '',
+        '```sh',
+        '# Top-level help without subcommand stays valid:',
+        'reviewlatch --help',
+        'reviewlatch -h',
+        'reviewlatch --help --locale zh',
+        '',
+        '# Subcommand --help / -h, --flag=value, and non-numeric single-dash flags fail:',
+        'reviewlatch status 1 --repo acme/api --config c.json --help',
+        'reviewlatch status 1 --repo acme/api --config c.json -h',
+        'reviewlatch status 1 --repo=acme/api --config c.json',
+        'reviewlatch status 1 --repo acme/api --config c.json -v',
+        '',
+        '# Unquoted $(...) preserves trailing outer flags while still checking inner commands:',
+        'reviewlatch merge 42 --repo acme/api --config c.json --expect-head $(git rev-parse HEAD) --after-cmdsub-bad',
+        'reviewlatch merge $(reviewlatch bad-inner-subcmd) --repo acme/api --config c.json --expect-head $(echo $(git rev-parse HEAD)) --outer-second-bad',
+        '(reviewlatch status 1 --repo acme/api --config c.json --subshell-bad) && reviewlatch status 1 --repo acme/api --config c.json --chained-after-subshell-bad',
+        '',
+        '# bunRunRe ignores shell # comments and quoted strings, but catches active commands & $(...):',
+        '# bun run comment-only-fake',
+        'bun run test # bun run inline-comment-fake',
+        'echo "Run bun run double-quoted-fake first"',
+        "echo 'Run bun run single-quoted-fake next'",
+        'echo "bun run still-quoted-fake" && bun run real-chained-missing',
+        'out=$(bun run cmdsub-missing-script)',
+        '```',
+      ].join('\n'),
+    );
+
+    const report = runGardenCheck(dir);
+    expect(report.ok).toBe(false);
+
+    const cliFindings = report.findings.filter((f: { code: string }) => f.code === 'DOC_CLI_DRIFT');
+    const flaggedCliFlags = cliFindings
+      .filter((f: { messageKey?: string }) => f.messageKey === 'docCliFlagDrift')
+      .map((f: { params?: { flag?: string; subcommand?: string } }) => `${f.params?.subcommand}:${f.params?.flag}`);
+
+    expect(flaggedCliFlags).toContain('status:--help');
+    expect(flaggedCliFlags).toContain('status:-h');
+    expect(flaggedCliFlags).toContain('status:--repo=acme/api');
+    expect(flaggedCliFlags).toContain('status:-v');
+    expect(flaggedCliFlags).toContain('merge:--after-cmdsub-bad');
+    expect(flaggedCliFlags).toContain('merge:--outer-second-bad');
+    expect(flaggedCliFlags).toContain('status:--subshell-bad');
+    expect(flaggedCliFlags).toContain('status:--chained-after-subshell-bad');
+    expect(flaggedCliFlags).toContain('threads:--yaml-single-bad');
+    expect(flaggedCliFlags).toContain('threads:--yaml-double-bad');
+    // 頂層 --help / -h 與被引號包覆或位於 YAML # 註解內的旗標不得誤報。
+    expect(flaggedCliFlags.some((x: string) => x.startsWith('--help:') || x.startsWith('-h:'))).toBe(false);
+    expect(flaggedCliFlags.some((x: string) => x.includes('--fake-flag') || x.includes('--ignored'))).toBe(false);
+
+    const flaggedSubcmds = cliFindings
+      .filter((f: { messageKey?: string }) => f.messageKey === 'docCliSubcommandDrift')
+      .map((f: { params?: { subcommand?: string } }) => f.params?.subcommand);
+    expect(flaggedSubcmds).toContain('bad-inner-subcmd');
+
+    const flaggedScripts = report.findings
+      .filter((f: { code: string }) => f.code === 'DOC_SCRIPT_DRIFT')
+      .map((f: { params?: { script?: string } }) => f.params?.script);
+    expect(flaggedScripts).toEqual(['real-chained-missing', 'cmdsub-missing-script']);
+
+    // 驗證 2,000 組連續未加引號的 $(...) 緩衝堆疊仍以嚴格線性時間完成且保留尾端旗標。
+    const manyCmdSubs = Array.from({ length: 2000 }, (_, i) => `$(echo ${i})`).join(' ');
+    writeFixture(
+      dir,
+      'docs/cmdsub-linear.md',
+      [
+        '<!-- 檔案用途：驗證大量 $(...) 命令替換堆疊之線性耗時；所在層：效能測試；主要關聯：scripts/garden-check.mjs。 -->',
+        '# Linear $(...) Stack',
+        '',
+        '```sh',
+        `reviewlatch status 1 --repo acme/api --config c.json ${manyCmdSubs} --trailing-linear-bad`,
+        '```',
+      ].join('\n'),
+    );
+    const t0 = performance.now();
+    const linearReport = runGardenCheck(dir);
+    const elapsedMs = performance.now() - t0;
+    expect(elapsedMs).toBeLessThan(200);
+    expect(
+      linearReport.findings.some(
+        (f: { code: string; path: string; params?: { flag?: string } }) =>
+          f.code === 'DOC_CLI_DRIFT'
+          && f.path === 'docs/cmdsub-linear.md'
+          && f.params?.flag === '--trailing-linear-bad',
+      ),
+    ).toBe(true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('supports CommonMark escaped \\<!-- comments, parenthesized link titles, and multiline reference link definitions', () => {
+  const dir = createCleanSyntheticRepo();
+  try {
+    writeFixture(
+      dir,
+      'package.json',
+      JSON.stringify({ name: 'synthetic', scripts: { test: 'bun test' } }),
+    );
+    writeFixture(
+      dir,
+      'docs/escaped-and-links.md',
+      [
+        '<!-- 檔案用途：驗證 \\<!-- 跳脫、括號連結標題與跨行參考連結定義；所在層：測試文件；主要關聯：docs/security.md。 -->',
+        '# CommonMark Escapes & Link Variants',
+        '',
+        'Escaped comment opener stays active: \\<!-- [active-after-esc](missing-escaped-comment.md) and `bun run bad-escaped-comment-script` --> <!-- [real-masked](ignored-real-comment.md) -->',
+        'Even backslashes before comment still masks: \\\\<!-- [masked-after-double-slash](ignored-double-slash.md) -->',
+        '',
+        'Parenthesized titles:',
+        '- Valid: [sec-ok](security.md (Security Model))',
+        '- Missing with parenthesized title: [paren-missing](missing-paren-title.md (Missing Target))',
+        '- Escaped inner parens in title: [paren-esc](missing-escaped-inner-parens.md (Title \\(v2\\)))',
+        '- Angle dest with parenthesized title: [angle-paren](<missing angle paren.md> (Angle Title))',
+        '- Unescaped inner ( aborts inline link: [aborted-paren](missing-aborted-inner-paren.md (Bad (Nested) Title))',
+        '',
+        '[multi-ref-1]:',
+        '  missing-multi-ref-1.md',
+        '  "Optional title on third line"',
+        '[multi-ref-2]:',
+        '  missing-multi-ref-2.md (Inline Paren Title)',
+        '',
+        '> [quoted-multi-ref]:',
+        '>   missing-quoted-multi-ref.md',
+        '',
+        '- [list-multi-ref]:',
+        '    missing-list-multi-ref.md',
+        '',
+        '> [mismatched-quote-depth]:',
+        'not-in-blockquote.md',
+        '',
+        '[not-ref-before-heading]:',
+        '# Real Heading',
+        '',
+        '[not-ref-before-setext]:',
+        '---',
+      ].join('\n'),
+    );
+    writeFixture(
+      dir,
+      'README.md',
+      [
+        '<!-- 檔案用途：驗證 \\<!-- 不遮蔽過期基準宣稱；所在層：根目錄；主要關聯：docs/adversarial-benchmark.md。 -->',
+        '# Synthetic Repo',
+        '![Adversarial](https://img.shields.io/badge/adversarial%20benchmark-374%2F374%20pass%20(0%25%20FP)-10b981?style=flat-square)',
+        '## Hardened Against 374 Adversarial & Control Cases',
+        '\\<!-- Stale claim 999/999 passing adversarial cases -->',
+      ].join('\n'),
+    );
+
+    const report = runGardenCheck(dir);
+    expect(report.ok).toBe(false);
+
+    const brokenMessages = report.findings
+      .filter((f: { code: string; path: string }) => f.code === 'BROKEN_RELATIVE_LINK' && f.path === 'docs/escaped-and-links.md')
+      .map((f: { message: string }) => f.message);
+
+    for (const expectedTarget of [
+      'missing-escaped-comment.md',
+      'missing-paren-title.md',
+      'missing-escaped-inner-parens.md',
+      'missing angle paren.md',
+      'missing-multi-ref-1.md',
+      'missing-multi-ref-2.md',
+      'missing-quoted-multi-ref.md',
+      'missing-list-multi-ref.md',
+    ]) {
+      expect(brokenMessages.some((m: string) => m.includes(expectedTarget))).toBe(true);
+    }
+
+    for (const mustNotFlag of [
+      'ignored-real-comment.md',
+      'ignored-double-slash.md',
+      'security.md',
+      'missing-aborted-inner-paren.md',
+      'not-in-blockquote.md',
+      'Real',
+      '#',
+      '---',
+    ]) {
+      expect(brokenMessages.some((m: string) => m.includes(mustNotFlag))).toBe(false);
+    }
+
+    // \<!-- 後方的行內指令與 README 過期指標皆維持啟用並觸發檢查。
+    expect(
+      report.findings.some(
+        (f: { code: string; params?: { script?: string } }) =>
+          f.code === 'DOC_SCRIPT_DRIFT' && f.params?.script === 'bad-escaped-comment-script',
+      ),
+    ).toBe(true);
+    expect(
+      report.findings.some(
+        (f: { code: string; path: string }) =>
+          f.code === 'BENCHMARK_COUNT_DRIFT' && f.path === 'README.md',
+      ),
+    ).toBe(true);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

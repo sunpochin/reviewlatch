@@ -1859,3 +1859,88 @@ test('supports CommonMark escaped \\<!-- comments, parenthesized link titles, an
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('does not join shell continuation backslashes inside # comments in Markdown fences or YAML run blocks while preserving quoted/escaped # continuations', () => {
+  const dir = createCleanSyntheticRepo();
+  try {
+    writeFixture(
+      dir,
+      'package.json',
+      JSON.stringify({ name: 'synthetic-shell-cont', private: true, scripts: { test: 'bun test' } }),
+    );
+    writeFixture(
+      dir,
+      'src/cli.ts',
+      [
+        '/* 檔案用途：合成 CLI 入口；所在層：CLI；主要關聯：package.json。 */',
+        'const VALUE_FLAGS = new Set(["--repo", "--note"]);',
+        'export function parse(argv: string[]) {',
+        '  const result = { command: argv[0] ?? "" };',
+        '  if (!["status", "check"].includes(result.command)) throw new Error("cmd");',
+        '  const jsonFlag = argv.includes("--json");',
+        '  return { result, jsonFlag };',
+        '}',
+      ].join('\n'),
+    );
+    writeFixture(
+      dir,
+      'action.yml',
+      '# 檔案用途：合成 Action；所在層：根目錄；主要關聯：package.json。\ninputs:\n  repository:\n    required: true\n',
+    );
+
+    // Markdown fence 與 YAML run: | 中的 `# comment \` 不得吞沒下一行的 `reviewlatch ghost`。
+    writeFixture(
+      dir,
+      'docs/comment-backslash.md',
+      [
+        '<!-- 檔案用途：測試註解尾端反斜線不續行；所在層：測試文件；主要關聯：scripts/garden-check.mjs。 -->',
+        '# Comment Backslash',
+        '',
+        '```sh',
+        'reviewlatch status --json # explanation \\',
+        'echo next && reviewlatch ghost',
+        'reviewlatch status --note "#keep-hash" \\',
+        '  --json',
+        'reviewlatch check --note \\#escaped-hash \\',
+        '  --json',
+        '```',
+      ].join('\n'),
+    );
+
+    writeFixture(
+      dir,
+      '.github/workflows/comment-backslash.yml',
+      [
+        '# 檔案用途：測試 YAML run 區塊註解尾端反斜線不續行；所在層：測試工作流；主要關聯：scripts/garden-check.mjs。',
+        'name: Comment Backslash',
+        'on: push',
+        'jobs:',
+        '  test:',
+        '    runs-on: ubuntu-latest',
+        '    steps:',
+        '      - run: |',
+        '          reviewlatch status --json # explanation \\',
+        '          echo next && reviewlatch ghost',
+        '          reviewlatch status --note "#keep-hash" \\',
+        '            --json',
+      ].join('\n'),
+    );
+
+    const report = runGardenCheck(dir);
+    expect(report.ok).toBe(false);
+    const mdDrift = report.findings.filter(
+      (f: { code: string; path: string; line: number }) =>
+        f.code === 'DOC_CLI_DRIFT' && f.path === 'docs/comment-backslash.md',
+    );
+    const wfDrift = report.findings.filter(
+      (f: { code: string; path: string; line: number }) =>
+        f.code === 'DOC_CLI_DRIFT' && f.path === '.github/workflows/comment-backslash.yml',
+    );
+    expect(mdDrift.length).toBe(1);
+    expect(mdDrift[0].line).toBe(6);
+    expect(wfDrift.length).toBe(1);
+    expect(wfDrift[0].line).toBe(10);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

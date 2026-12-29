@@ -3544,6 +3544,68 @@ describe('Server-Gate Webhook, Outbox, Two-Phase Fencing, GraphQL Threads & Poli
       await expect(redeliverClient.redeliverAppDelivery(50)).resolves.toBeUndefined();
       redeliverBody = '{malformed';
       await expect(redeliverClient.redeliverAppDelivery(50)).rejects.toMatchObject({ name: 'OperationError' });
+
+      // (G) GitHub REST 分頁 total_count 漂移、畸形型別與跨頁重複項目必須 fail closed
+      const driftChecksClient = new GitHubAppClient({
+        appId: OWN_APP_ID,
+        privateKeyPem: TEST_PEM,
+        transport: async ({ method, path }) => {
+          if (method === 'GET' && path.includes('/check-runs') && path.includes('page=1')) {
+            const hundred = Array.from({ length: 100 }, (_, i) => ({
+              id: i + 1,
+              name: `ci-${i}`,
+              status: 'completed',
+              conclusion: 'success',
+              head_sha: HEAD_SHA,
+              app: { id: 99 },
+            }));
+            return { status: 200, headers: {}, body: JSON.stringify({ total_count: 105, check_runs: hundred }) };
+          }
+          if (method === 'GET' && path.includes('/check-runs') && path.includes('page=2')) {
+            return {
+              status: 200,
+              headers: {},
+              body: JSON.stringify({
+                total_count: 101,
+                check_runs: [{ id: 101, name: 'ci-101', status: 'completed', conclusion: 'success', head_sha: HEAD_SHA, app: { id: 99 } }],
+              }),
+            };
+          }
+          if (method === 'GET' && path.includes('/status')) {
+            return { status: 200, headers: {}, body: JSON.stringify({ total_count: 0, statuses: [] }) };
+          }
+          return { status: 404, headers: {}, body: '{}' };
+        },
+      });
+      await expect(
+        driftChecksClient.listCombinedChecksForCommit('acme-corp/billing', HEAD_SHA, 'tok'),
+      ).rejects.toMatchObject({ name: 'OperationError' });
+
+      const dupRepoClient = new GitHubAppClient({
+        appId: OWN_APP_ID,
+        privateKeyPem: TEST_PEM,
+        transport: async ({ method, path }) => {
+          if (method === 'GET' && path.startsWith('/app/installations?')) {
+            return { status: 200, headers: {}, body: JSON.stringify([{ id: 42 }]) };
+          }
+          if (method === 'POST' && path === '/app/installations/42/access_tokens') {
+            return { status: 201, headers: {}, body: JSON.stringify({ token: 'inst-tok' }) };
+          }
+          if (method === 'GET' && path.includes('/installation/repositories') && path.includes('page=1')) {
+            const hundredRepos = Array.from({ length: 100 }, (_, i) => ({ full_name: `acme-corp/repo-${i}` }));
+            return { status: 200, headers: {}, body: JSON.stringify({ total_count: 101, repositories: hundredRepos }) };
+          }
+          if (method === 'GET' && path.includes('/installation/repositories') && path.includes('page=2')) {
+            return {
+              status: 200,
+              headers: {},
+              body: JSON.stringify({ total_count: 101, repositories: [{ full_name: 'acme-corp/repo-0' }] }),
+            };
+          }
+          return { status: 404, headers: {}, body: '{}' };
+        },
+      });
+      await expect(dupRepoClient.listInstallationRepositories()).rejects.toMatchObject({ name: 'OperationError' });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

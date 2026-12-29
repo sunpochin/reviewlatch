@@ -11,7 +11,7 @@ import {
 } from './contract.ts';
 import { mergePullRequest } from '../delivery.ts';
 import { collectSnapshot, isInvalidLineRejection, OperationError, readRevision, type Runner } from '../github.ts';
-import { InputError, integer, nonBlankString, object, sha, type Snapshot } from '../model.ts';
+import { boolean, InputError, integer, nonBlankString, object, sha, type Snapshot } from '../model.ts';
 import type { Policy } from '../policy.ts';
 
 const VALUE_TAKING_GH_FLAGS = new Set([
@@ -95,12 +95,12 @@ export class GhesForgeReader implements ForgeReader {
       : object(pr.mergeCommit, 'mergeCommit');
     return {
       state: parseRevisionState(pr.state),
-      draft: pr.isDraft === true,
+      draft: boolean(pr.isDraft, 'isDraft'),
       head: sha(pr.headRefOid, 'headRefOid'),
       headBranch: nonBlankString(pr.headRefName, 'headRefName'),
       base: sha(pr.baseRefOid, 'baseRefOid'),
       baseBranch: nonBlankString(pr.baseRefName, 'baseRefName'),
-      isCrossRepo: Boolean(pr.isCrossRepository),
+      isCrossRepo: boolean(pr.isCrossRepository, 'isCrossRepository'),
       mergeable: nonBlankString(pr.mergeable, 'mergeable'),
       mergeState: nonBlankString(pr.mergeStateStatus, 'mergeStateStatus'),
       mergeCommit: mergeCommitObj ? sha(mergeCommitObj.oid, 'mergeCommit.oid') : null,

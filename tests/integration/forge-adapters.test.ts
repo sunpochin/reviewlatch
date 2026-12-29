@@ -776,4 +776,94 @@ describe('Gitea ForgeReader & ForgeAdapter', () => {
       ).rejects.toThrow(ForgeContractError);
     }
   });
+
+  test('fails closed on missing/invalid GitLab approved_by.created_at when commit_id is present and on non-boolean GHES isDraft/isCrossRepository', async () => {
+    for (const badApproval of [
+      { user: { username: 'alice-reviewer' }, commit_id: HEAD_SHA },
+      { user: { username: 'alice-reviewer' }, commit_id: HEAD_SHA, created_at: '' },
+      { user: { username: 'alice-reviewer' }, commit_id: HEAD_SHA, created_at: 'not-a-timestamp' },
+    ]) {
+      const glReader = new GitLabForgeReader({
+        host: 'gitlab.corp.example',
+        allowedHosts: ['gitlab.corp.example'],
+        transport: async ({ method, path }) => {
+          if (method === 'GET' && path.endsWith('/projects/acme-corp%2Fbilling')) {
+            return {
+              status: 200,
+              headers: {},
+              body: JSON.stringify({
+                id: 7,
+                path_with_namespace: 'acme-corp/billing',
+                web_url: 'https://gitlab.corp.example/acme-corp/billing',
+              }),
+            };
+          }
+          if (method === 'GET' && path === '/api/v4/projects/acme-corp%2Fbilling/merge_requests/5') {
+            return {
+              status: 200,
+              headers: {},
+              body: JSON.stringify({
+                iid: 5,
+                state: 'opened',
+                draft: false,
+                sha: HEAD_SHA,
+                source_branch: 'feat/x',
+                target_branch: 'main',
+                source_project_id: 7,
+                target_project_id: 7,
+                has_conflicts: false,
+                detailed_merge_status: 'mergeable',
+                merge_commit_sha: null,
+                web_url: 'https://gitlab.corp.example/acme-corp/billing/-/merge_requests/5',
+                author: { username: 'bob-author' },
+                created_at: '2026-12-28T01:00:00Z',
+                updated_at: '2026-12-28T09:00:00Z',
+                reviewers: [],
+                diff_refs: { base_sha: BASE_SHA, head_sha: HEAD_SHA },
+              }),
+            };
+          }
+          if (method === 'GET' && path.includes('/approvals')) {
+            return { status: 200, headers: {}, body: JSON.stringify({ approved_by: [badApproval] }) };
+          }
+          return { status: 200, headers: { 'x-next-page': '' }, body: '[]' };
+        },
+      });
+      await expect(
+        glReader.collectSnapshot('acme-corp/billing', 5, null, { includeDependents: false }),
+      ).rejects.toMatchObject({ name: 'ForgeContractError', field: 'approved_by.created_at' });
+    }
+
+    const { GhesForgeReader } = await import('../../src/adapters/ghes.ts');
+    for (const badPr of [
+      { isDraft: undefined, isCrossRepository: false },
+      { isDraft: 'false', isCrossRepository: false },
+      { isDraft: false, isCrossRepository: undefined },
+      { isDraft: false, isCrossRepository: 'true' },
+    ]) {
+      const ghesReader = new GhesForgeReader({
+        runner: () => ({
+          data: {
+            repository: {
+              nameWithOwner: 'acme-corp/billing',
+              pullRequest: {
+                number: 5,
+                state: 'OPEN',
+                isDraft: badPr.isDraft,
+                headRefOid: HEAD_SHA,
+                headRefName: 'feat/x',
+                baseRefOid: BASE_SHA,
+                baseRefName: 'main',
+                isCrossRepository: badPr.isCrossRepository,
+                mergeable: 'MERGEABLE',
+                mergeStateStatus: 'CLEAN',
+                mergeCommit: null,
+              },
+            },
+          },
+        }),
+      });
+      expect(() => ghesReader.readRevision('acme-corp/billing', 5)).toThrow(InputError);
+    }
+  });
 });

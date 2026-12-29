@@ -945,6 +945,47 @@ describe('planWebhookDeliveryRecovery', () => {
       skippedDeliveredGuids: [guidSucceeded, guidOutboxed],
     });
   });
+
+  test('pure lease-fencing state machine aborts stale/expired leases when nowMs >= leaseExpiresAtMs', () => {
+    const upserted = upsertDirtyTarget(null, {
+      deliveryId: DELIVERY_1,
+      target: SAMPLE_TARGET,
+      nowMs: 1_000,
+    });
+    const claimed = claimOutboxLease({
+      state: upserted.state,
+      workerId: 'worker-1',
+      nowMs: 1_000,
+      leaseTtlMs: 30_000,
+    });
+    expect(claimed.kind).toBe('claimed_for_invalidation');
+    if (claimed.kind !== 'claimed_for_invalidation') return;
+
+    const expiredPost = recordInvalidatingPostResult({
+      state: claimed.state,
+      fence: claimed.fence,
+      postResult: { ok: true, checkRunId: 777 },
+      nowMs: 31_000,
+    });
+    expect(expiredPost.kind).toBe('abort_stale_lease');
+
+    const validPost = recordInvalidatingPostResult({
+      state: claimed.state,
+      fence: claimed.fence,
+      postResult: { ok: true, checkRunId: 777 },
+      nowMs: 2_000,
+    });
+    expect(validPost.kind).toBe('proceed_to_snapshot_read');
+    if (validPost.kind !== 'proceed_to_snapshot_read') return;
+
+    const expiredComplete = prepareFencedCompletion({
+      state: validPost.state,
+      fence: validPost.fence,
+      outcome: { kind: 'evaluated', ready: true, title: 'ready', summary: 'ok' },
+      nowMs: 31_000,
+    });
+    expect(expiredComplete.kind).toBe('abort_stale_lease');
+  });
 });
 
 describe('zero-I/O & Node strip-types compatibility for src/adapters/webhook-gate.ts', () => {

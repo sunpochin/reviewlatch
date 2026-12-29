@@ -376,16 +376,18 @@ export class GitHubAppClient {
       });
       const instToken = nonBlankString(object(tokenRaw, 'installationToken').token, 'installationToken.token');
       let instCount = 0;
+      const seenInstRepos = new Set<string>();
+      const totalState: { expectedTotal: number | null; sawWithoutTotal: boolean } = {
+        expectedTotal: null,
+        sawWithoutTotal: false,
+      };
 
       for (let repoPage = 1; repoPage <= MAX_PAGINATION_PAGES; repoPage++) {
         const wrap = object(
           await this.requestJson('GET', `/installation/repositories?per_page=100&page=${repoPage}`, instToken),
           'installation.repositories',
         );
-        const totalCount =
-          typeof wrap.total_count === 'number'
-            ? integer(wrap.total_count, 'installation.repositories.total_count', 0)
-            : null;
+        trackGitHubTotalCount(wrap, totalState);
         const repoRows = array(wrap.repositories, 'installation.repositories.list');
         for (const rawRepo of repoRows) {
           const repoObj = object(rawRepo, 'installation.repository');
@@ -394,15 +396,18 @@ export class GitHubAppClient {
             repoObj.full_name,
             'installation.repository.full_name',
           );
+          const instRepoKey = repository.toLowerCase();
+          if (seenInstRepos.has(instRepoKey)) throw new OperationError('github');
+          seenInstRepos.add(instRepoKey);
           instCount += 1;
-          const pairKey = `${installationId}:${repository.toLowerCase()}`;
+          const pairKey = `${installationId}:${instRepoKey}`;
           if (!seenPairs.has(pairKey)) {
             seenPairs.add(pairKey);
             result.push({ installationId, repository });
           }
         }
         if (repoRows.length < 100) {
-          if (totalCount !== null && instCount < totalCount) {
+          if (totalState.expectedTotal !== null && instCount < totalState.expectedTotal) {
             throw new OperationError('github');
           }
           break;
@@ -704,15 +709,21 @@ export class GitHubAppClient {
 
   private async fetchCheckRunsForCommit(repo: string, headSha: string, token: string): Promise<Check[]> {
     const checks: Check[] = [];
+    const seenIds = new Set<string>();
+    const totalState: { expectedTotal: number | null; sawWithoutTotal: boolean } = {
+      expectedTotal: null,
+      sawWithoutTotal: false,
+    };
     for (let page = 1; page <= MAX_PAGINATION_PAGES; page++) {
       const wrap = object(
         await this.getRestJson(`/repos/${repo}/commits/${headSha}/check-runs?per_page=100&filter=latest&page=${page}`, token),
         'check_runs',
       );
-      const totalCount = typeof wrap.total_count === 'number' ? integer(wrap.total_count, 'check_runs.total_count', 0) : null;
+      trackGitHubTotalCount(wrap, totalState);
       const rows = array(wrap.check_runs, 'check_runs.check_runs');
       for (const rawCr of rows) {
         const cr = object(rawCr, 'check_run');
+        recordUniquePageRowId(seenIds, cr.id);
         // 對齊 src/github.ts:524，若回應帶有 head_sha 則必須與查詢之目標 commit 完全一致，防止快取錯置或異質 SHA 混入。
         if (
           cr.head_sha !== undefined
@@ -733,7 +744,9 @@ export class GitHubAppClient {
         });
       }
       if (rows.length < 100) {
-        if (totalCount !== null && checks.length < totalCount) throw new OperationError('github');
+        if (totalState.expectedTotal !== null && checks.length < totalState.expectedTotal) {
+          throw new OperationError('github');
+        }
         return checks;
       }
     }
@@ -742,15 +755,27 @@ export class GitHubAppClient {
 
   private async fetchCommitStatusesForCommit(repo: string, headSha: string, token: string): Promise<Check[]> {
     const checks: Check[] = [];
+    const seenIds = new Set<string>();
+    const totalState: { expectedTotal: number | null; sawWithoutTotal: boolean } = {
+      expectedTotal: null,
+      sawWithoutTotal: false,
+    };
     for (let page = 1; page <= MAX_PAGINATION_PAGES; page++) {
       const wrap = object(
         await this.getRestJson(`/repos/${repo}/commits/${headSha}/status?per_page=100&page=${page}`, token),
         'commit_status',
       );
-      const totalCount = typeof wrap.total_count === 'number' ? integer(wrap.total_count, 'commit_status.total_count', 0) : null;
+      if (
+        wrap.sha !== undefined
+        && (typeof wrap.sha !== 'string' || wrap.sha.toLowerCase() !== headSha.toLowerCase())
+      ) {
+        throw new OperationError('github');
+      }
+      trackGitHubTotalCount(wrap, totalState);
       const rows = array(wrap.statuses, 'commit_status.statuses');
       for (const rawSt of rows) {
         const st = object(rawSt, 'status');
+        recordUniquePageRowId(seenIds, st.id);
         checks.push({
           name: nonBlankString(st.context, 'status.context'),
           state: mapGitHubStatusState(st.state),
@@ -758,12 +783,51 @@ export class GitHubAppClient {
         });
       }
       if (rows.length < 100) {
-        if (totalCount !== null && checks.length < totalCount) throw new OperationError('github');
+        if (totalState.expectedTotal !== null && checks.length < totalState.expectedTotal) {
+          throw new OperationError('github');
+        }
         return checks;
       }
     }
     throw new OperationError('github');
   }
+}
+
+function trackGitHubTotalCount(
+  wrap: Record<string, unknown>,
+  state: { expectedTotal: number | null; sawWithoutTotal: boolean },
+): void {
+  // 嚴格驗證 GitHub 分頁回應之 total_count 型別與跨頁一致性；中途漂移、消失或遲到皆視為分頁競態並 fail closed。
+  if (Object.hasOwn(wrap, 'total_count') && wrap.total_count !== undefined) {
+    if (
+      typeof wrap.total_count !== 'number'
+      || !Number.isSafeInteger(wrap.total_count)
+      || wrap.total_count < 0
+    ) {
+      throw new OperationError('github');
+    }
+    if (state.sawWithoutTotal || (state.expectedTotal !== null && wrap.total_count !== state.expectedTotal)) {
+      throw new OperationError('github');
+    }
+    state.expectedTotal = wrap.total_count;
+  } else if (state.expectedTotal !== null) {
+    throw new OperationError('github');
+  } else {
+    state.sawWithoutTotal = true;
+  }
+}
+
+function recordUniquePageRowId(seenIds: Set<string>, idVal: unknown): void {
+  if (idVal === undefined || idVal === null) return;
+  if (
+    (typeof idVal !== 'number' || !Number.isSafeInteger(idVal) || idVal < 0)
+    && (typeof idVal !== 'string' || !idVal.trim().length)
+  ) {
+    throw new OperationError('github');
+  }
+  const key = String(idVal);
+  if (seenIds.has(key)) throw new OperationError('github');
+  seenIds.add(key);
 }
 
 class GitHubAppForgeReader implements AsyncForgeReader {
@@ -821,10 +885,15 @@ class GitHubAppForgeReader implements AsyncForgeReader {
 
   private async fetchPaginatedRestArray(restPath: string, token: string, field: string): Promise<Record<string, unknown>[]> {
     const out: Record<string, unknown>[] = [];
+    const seenIds = new Set<string>();
     const joiner = restPath.includes('?') ? '&' : '?';
     for (let page = 1; page <= MAX_PAGINATION_PAGES; page++) {
       const rows = array(await this.client.getRestJson(`${restPath}${joiner}per_page=100&page=${page}`, token), field);
-      for (const r of rows) out.push(object(r, `${field}.item`));
+      for (const r of rows) {
+        const item = object(r, `${field}.item`);
+        recordUniquePageRowId(seenIds, item.id);
+        out.push(item);
+      }
       if (rows.length < 100) return out;
     }
     throw new OperationError('github');

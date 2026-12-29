@@ -1389,6 +1389,7 @@ export function recordInvalidatingPostResult(options: {
     || state.leaseEpoch !== fence.leaseEpoch
     || state.fenceSeq !== fence.fenceSeq
     || state.leaseOwner !== fence.workerId
+    || nowMs >= state.leaseExpiresAtMs
   ) {
     return { kind: 'abort_stale_lease', state };
   }
@@ -1510,6 +1511,7 @@ export function prepareFencedCompletion(options: {
     || state.leaseEpoch !== fence.leaseEpoch
     || state.fenceSeq !== fence.fenceSeq
     || state.activeInProgressCheckRunId !== fence.checkRunId
+    || nowMs >= state.leaseExpiresAtMs
   ) {
     return { kind: 'abort_stale_lease', state };
   }

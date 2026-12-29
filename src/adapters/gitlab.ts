@@ -390,9 +390,23 @@ export class GitLabForgeReader implements AsyncForgeReader {
       const commit = typeof entry.commit_id === 'string' && /^[a-f0-9]{40}$/.test(entry.commit_id)
         ? entry.commit_id
         : UNKNOWN_COMMIT_SHA;
-      const at = typeof entry.created_at === 'string' && entry.created_at.length
-        ? entry.created_at
-        : nonBlankString(mr.updated_at ?? mr.created_at, 'mr.updated_at');
+      // 嚴禁以 mr.updated_at 偽造核准時間戳（否則改目標分支後再改標題即可把舊核准洗成新於 lastBaseChange）；
+      // 若附帶 commit_id 卻缺少合法 created_at，或 created_at 本身格式非法，直接拋出 ForgeContractError fail closed。
+      let at: string;
+      if (entry.created_at !== undefined) {
+        if (
+          typeof entry.created_at !== 'string'
+          || !entry.created_at.trim().length
+          || parseIsoInstant(entry.created_at, { allowSubMsNonZero: true }) === null
+        ) {
+          throw new ForgeContractError('gitlab', 'approved_by.created_at');
+        }
+        at = entry.created_at;
+      } else if (entry.commit_id !== undefined) {
+        throw new ForgeContractError('gitlab', 'approved_by.created_at');
+      } else {
+        at = '1970-01-01T00:00:00Z';
+      }
       reviews.push({ login, state: 'APPROVED', commit, body: '', at });
     }
 

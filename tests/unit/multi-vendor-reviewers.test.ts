@@ -7,6 +7,7 @@ import {
   completedStructuredSummary,
   currentReviewers,
   evaluate,
+  isCleanClaudeReview,
   isReviewLatchSummary,
   isStructuredSummary,
   parseClaudeReview,
@@ -16,6 +17,7 @@ import {
   type Policy,
   type Snapshot,
 } from '../../src/index.ts';
+import { completedCodexSummary } from '../../src/gate.ts';
 import { HEAD, policy, snapshot } from '../fixtures.ts';
 
 const OLD_HEAD = 'c'.repeat(40);
@@ -1548,5 +1550,176 @@ describe('Round 4 hardening: list-item fence phase inversion, Type 1 multi-line 
     expect(isStructuredSummary('<!-- claude-code-review -->\n## Summary `foo\n<!-- code-review-skipped-automatic -->\nLGTM `bar`')).toBe(true);
     expect(isStructuredSummary('<!-- claude-code-review -->\n- Checked `foo\n- <!-- rate limit exceeded --> `bar`')).toBe(true);
     expect(isStructuredSummary('<!-- claude-code-review -->\n> Quoted `foo\n<!-- rate limit exceeded -->\nDone `bar`')).toBe(true);
+  });
+
+  test('91. checks open HTML containers in O(1) time on deeply nested non-container tags', () => {
+    const validReceipt = receiptBody();
+    const nestedDivs = `${'<div>'.repeat(8_000)}\n\n${validReceipt}`;
+    const t0 = performance.now();
+    expect(completedReviewLatchSummary(nestedDivs)?.commit_sha).toBe(HEAD);
+    expect(performance.now() - t0).toBeLessThan(300);
+  });
+
+  test('92. prevents non-1. ordered-list fences (2. ```) from interrupting paragraphs while preserving fences after blank lines', () => {
+    const short = HEAD.slice(0, 7);
+    const conflictBody = `**Reviewed commit:** \`${short}\`\n2. \`\`\`text\n   **Reviewed commit:** \`ccccccc\`\n   \`\`\``;
+    expect(reviewedCommit(conflictBody)).toBeNull();
+
+    const appendedFailure = `${receiptBody()}\n2. \`\`\`text\n   Rate limit exceeded!\n   \`\`\``;
+    expect(completedReviewLatchSummary(appendedFailure)).toBeNull();
+
+    // 空行之後的合法 `2. ``` ` 清單圍欄仍正常隔離範例程式碼
+    const validAfterBlank = `${receiptBody()}\n\n2. \`\`\`text\n   Rate limit exceeded!\n   \`\`\``;
+    expect(completedReviewLatchSummary(validAfterBlank)?.commit_sha).toBe(HEAD);
+  });
+
+  test('93. skips backslash-escaped backticks and comment openers in activeHtmlCommentMarkers so duplicate Claude markers stay visible', () => {
+    const visibleDup = [
+      '<!-- bhfs:0123456789abcdef -->',
+      '<!-- bhrv:01234567 -->',
+      'All good.',
+      '<!-- bhfs:fedcba9876543210 -->',
+    ].join('\n');
+    const escapedBacktickProbe = [
+      '<!-- bhfs:0123456789abcdef -->',
+      '<!-- bhrv:01234567 -->',
+      'Note \\` <!-- bhfs:fedcba9876543210 --> `x`',
+    ].join('\n');
+    expect(parseClaudeReview(visibleDup)).toBeNull();
+    expect(parseClaudeReview(escapedBacktickProbe)).toBeNull();
+    const review = {
+      login: 'claude[bot]',
+      state: 'COMMENTED' as const,
+      commit: HEAD,
+      body: escapedBacktickProbe,
+      at: '2026-01-02T01:00:00.000Z',
+      inlineCommentCount: 0,
+    };
+    expect(isCleanClaudeReview(review)).toBe(false);
+  });
+
+  test('94. decodes HTML character references, detects vendor/linking/count failure banners, and allows clean 0-unresolved GFM tables', () => {
+    // 十進位、十六進位與實體編碼 ZWSP 的失敗橫幅皆須攔截
+    for (const encodedFailure of [
+      'Rate li&#109;it exceeded.',
+      'Rate li&#x6d;it exceeded.',
+      'Rate li&#8203;mit exceeded.',
+      'Unresolved find&#105;ngs: 2',
+      'Review: failed',
+      'REVIEW_STATE: failed',
+      '### Review limit reached',
+      'Automatic review is disabled',
+      'Findings remain unresolved.',
+      'Review is unresolved.',
+      '2 blocking issues',
+      'Actionable comments posted: 2',
+      'Open issues: 3',
+      '| Status | Unresolved findings |\n| --- | --- |\n| Completed | 2 |',
+    ]) {
+      expect(completedReviewLatchSummary(receiptBody({}, { footer: encodedFailure }))).toBeNull();
+    }
+
+    // 乾淨的 0-unresolved GFM 摘要表與否定句型不得誤拒，且程式碼／註解內編碼範例仍須排除
+    for (const benignFooter of [
+      '| Status | Unresolved findings |\n| --- | --- |\n| Completed | 0 |',
+      '| Status | Unresolved findings |\n| --- | --- |\n| Completed | none |',
+      'No findings remain unresolved.',
+      '0 issues are unresolved.',
+      'Actionable comments posted: 0',
+      'Blocking issues: 0',
+      'Checked `Rate li&#109;it exceeded.` in parser.',
+      '<!-- Rate li&#109;it exceeded. -->',
+    ]) {
+      expect(completedReviewLatchSummary(receiptBody({}, { footer: benignFooter }))?.commit_sha).toBe(HEAD);
+    }
+  });
+
+  test('95. rejects conflicting vendor failure comments on both portable and Codex receipt completion paths while keeping code examples safe', () => {
+    for (const badComment of [
+      '<!-- code-review-skipped-automatic -->',
+      '<!-- claude-code-review: in_progress -->',
+      '<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->',
+      '<!-- coderabbit-review-publication v1 batch=1/2 -->',
+    ]) {
+      expect(completedReviewLatchSummary(`${receiptBody()}\n${badComment}`)).toBeNull();
+      expect(completedStructuredSummary(`${codexSummary(HEAD)}\n${badComment}`)).toBeNull();
+    }
+
+    // 圍欄程式碼與行內程式碼範例中的衝突標記不得誤拒
+    const safeExample = '```html\n<!-- code-review-skipped-automatic -->\n```\nAlso checked `<!-- claude-code-review: in_progress -->`.';
+    expect(completedReviewLatchSummary(`${receiptBody()}\n${safeExample}`)?.commit_sha).toBe(HEAD);
+    expect(completedStructuredSummary(`${codexSummary(HEAD)}\n${safeExample}`)?.sha).toBe(HEAD);
+  });
+
+  test('96. enforces outside-container Codex Code Review row and hardened Security Review failure-row parsing in structured mode', () => {
+    const baseCodex = codexSummary(HEAD);
+    const lines = baseCodex.split('\n');
+    const codeReviewRow = lines[2]!;
+
+    // Code Review 列被包進 <details> 或 <code> 時，結構化模式必須拒收（既有 codex 模式維持獨立）
+    const inDetails = `${lines[0]}\n${lines[1]}\n<details>\n\n${codeReviewRow}\n\n</details>`;
+    const inCode = `${lines[0]}\n${lines[1]}\n<code>\n\n${codeReviewRow}\n\n</code>`;
+    expect(completedCodexSummary(inDetails)?.sha).toBe(HEAD);
+    expect(completedStructuredSummary(inDetails)).toBeNull();
+    expect(completedStructuredSummary(inCode)).toBeNull();
+
+    // Security Review 失敗列即使含前導空白、跳脫管線、隱形字元、行內 HTML 或強調格式皆須拒收
+    for (const badSecRow of [
+      '   | **Security Review** | ❌ **Failed** | `aaaaaaa` |',
+      '| 🔒 **Secu\u200brity Review** | <span>failed</span> | `aaaaaaa` |',
+      '| **Security Review** \\| note | **skipped** | `aaaaaaa` |',
+      '| **Security Review** | pe&#110;ding | `aaaaaaa` |',
+    ]) {
+      expect(completedStructuredSummary(`${baseCodex}\n${badSecRow}`)).toBeNull();
+    }
+  });
+
+  test('97. blocks inline HTML and emphasis bypasses on negation guard before **Reviewed commit:**', () => {
+    const short = HEAD.slice(0, 7);
+    for (const negated of [
+      `Not <span>**Reviewed commit:** \`${short}\`</span>`,
+      `Not<br>**Reviewed commit:** \`${short}\``,
+      `**Not** **Reviewed commit:** \`${short}\``,
+      `Incomplete<div></div> **Reviewed commit:** \`${short}\``,
+    ]) {
+      expect(reviewedCommit(negated)).toBeNull();
+      expect(completedReviewLatchSummary(receiptBody({}, { commitLine: negated }))).toBeNull();
+    }
+  });
+
+  test('98. hardens comment trails, blockquoted comments/table-scoped details, <svg id=x/>, </! bogus comments, and non-rendered HTML5 tags', () => {
+    const short = HEAD.slice(0, 7);
+    const commitLine = `**Reviewed commit:** \`${short}\``;
+    const rawReceipt = receiptBody({}, { commitLine: '' });
+
+    // `<!-- ok --> <!--` 跨空行持續隱藏後續收據與 commit
+    expect(completedReviewLatchSummary(`<!-- ok --> <!--\n\n${rawReceipt}\n${commitLine}`)).toBeNull();
+    expect(reviewedCommit(`<!-- ok --> <!--\n\n${commitLine}`)).toBeNull();
+
+    // 引用內未閉合 `> <!--` 與表格作用域 `> <table><tr><td><details>` 必須持續阻擋結構化收據；
+    // 一般引用內未閉合 `> <details>` 依 HTML5 `</blockquote>` 規則於引用結束時關閉，不誤拒後續合法收據
+    expect(completedReviewLatchSummary(`> <!--\n\n${rawReceipt}\n${commitLine}`)).toBeNull();
+    expect(completedReviewLatchSummary(`> <table><tr><td><details>\n\n${rawReceipt}\n${commitLine}`)).toBeNull();
+    expect(completedReviewLatchSummary(`> <details>quoted note\n\n${rawReceipt}\n${commitLine}`)?.commit_sha).toBe(HEAD);
+
+    // 無引號屬性 `/`（`<svg id=x/>`）不可誤判自閉合；`</! </details> >` bogus comment 不可關閉 `<details>`
+    expect(completedReviewLatchSummary(`<svg id=x/>\n\n${rawReceipt}\n${commitLine}`)).toBeNull();
+    expect(completedReviewLatchSummary(`<details>\n</! </details> >\n\n${rawReceipt}\n${commitLine}`)).toBeNull();
+
+    // HTML5 非渲染／原始文字／外來命名空間容器皆須隱藏正向收據，且 `<plaintext>` 不可被 `</plaintext>` 關閉
+    for (const tag of ['template', 'noscript', 'xmp', 'listing', 'noembed', 'noframes', 'iframe', 'title', 'svg', 'math']) {
+      expect(completedReviewLatchSummary(`<${tag}>\n\n${rawReceipt}\n${commitLine}\n</${tag}>`)).toBeNull();
+    }
+    expect(completedReviewLatchSummary(`<plaintext>\n</plaintext>\n\n${rawReceipt}\n${commitLine}`)).toBeNull();
+  });
+
+  test('99. pops empty list items on following blank lines so 5-space indented code does not open a phantom fence', () => {
+    for (const emptyItem of ['-', '1.']) {
+      const phantomFence = `${receiptBody()}\n${emptyItem}\n\n     \`\`\`\nRate limit exceeded!\n`;
+      expect(completedReviewLatchSummary(phantomFence)).toBeNull();
+    }
+    // 非空清單項的鬆散清單內 2 空白圍欄仍屬合法圍欄
+    const looseListFence = `${receiptBody()}\n- Example:\n\n  \`\`\`\n  Rate limit exceeded!\n  \`\`\``;
+    expect(completedReviewLatchSummary(looseListFence)?.commit_sha).toBe(HEAD);
   });
 });

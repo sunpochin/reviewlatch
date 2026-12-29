@@ -47,19 +47,30 @@ function leadingIndentColumns(line: string, startCol = 0): { cols: number; conte
   return { cols, contentIndex: i };
 }
 
-// 依 CommonMark § 5.2 維護巢狀清單項內容欄堆疊，使跨行清單項後續列開啟的圍欄能繼承正確的縮排與 dedent 邊界。
-function popDedentedListCols(rawLine: string, listContentCols: number[]): void {
-  if (IS_BLANK_LINE(rawLine)) return;
+type ListColEntry = { col: number; emptyFirstLine: boolean };
+
+// 依 CommonMark § 5.2 維護巢狀清單項內容欄堆疊，並追蹤首列空白之空清單項（`-`、`1.`）：
+// 空清單項緊接空白列即結束，避免 5 空白縮排程式碼誤觸清單圍欄吞噬後續失敗橫幅。
+function popDedentedListCols(rawLine: string, listContentCols: ListColEntry[]): void {
+  if (IS_BLANK_LINE(rawLine)) {
+    while (listContentCols.length > 0 && listContentCols[listContentCols.length - 1]!.emptyFirstLine) {
+      listContentCols.pop();
+    }
+    return;
+  }
   const cols = leadingIndentColumns(rawLine).cols;
-  while (listContentCols.length > 0 && cols < listContentCols[listContentCols.length - 1]!) {
+  while (listContentCols.length > 0 && cols < listContentCols[listContentCols.length - 1]!.col) {
     listContentCols.pop();
+  }
+  for (const entry of listContentCols) {
+    entry.emptyFirstLine = false;
   }
 }
 
-function pushListItemCols(rawLine: string, listContentCols: number[]): void {
+function pushListItemCols(rawLine: string, listContentCols: ListColEntry[]): void {
   if (IS_BLANK_LINE(rawLine)) return;
   let rest = rawLine;
-  let baseCol = listContentCols.length > 0 ? listContentCols[listContentCols.length - 1]! : 0;
+  let baseCol = listContentCols.length > 0 ? listContentCols[listContentCols.length - 1]!.col : 0;
   let first = true;
   while (true) {
     const ind = leadingIndentColumns(rest, first ? 0 : baseCol);
@@ -73,15 +84,16 @@ function pushListItemCols(rawLine: string, listContentCols: number[]): void {
     const remainder = markerMatch[3] ?? '';
     if (ws.length === 0) {
       baseCol = markerEndCol + 1;
-      listContentCols.push(baseCol);
+      listContentCols.push({ col: baseCol, emptyFirstLine: true });
       break;
     }
     const afterWsCol = advanceColumns(ws, markerEndCol);
     const wsCols = afterWsCol - markerEndCol;
+    const isEmptyFirstLine = IS_BLANK_LINE(remainder);
     // 依 CommonMark § 5.2：標記後 1–4 欄空白以實際內容欄為準；5 欄以上屬於清單內縮排程式碼，內容欄為標記結尾 + 1。
-    baseCol = wsCols <= 4 && !IS_BLANK_LINE(remainder) ? afterWsCol : markerEndCol + 1;
-    listContentCols.push(baseCol);
-    if (wsCols > 4 || IS_BLANK_LINE(remainder)) break;
+    baseCol = wsCols <= 4 && !isEmptyFirstLine ? afterWsCol : markerEndCol + 1;
+    listContentCols.push({ col: baseCol, emptyFirstLine: isEmptyFirstLine });
+    if (wsCols > 4 || isEmptyFirstLine) break;
     rest = remainder;
     first = false;
   }
@@ -90,6 +102,7 @@ function pushListItemCols(rawLine: string, listContentCols: number[]): void {
 function isOpeningFence(
   rawLine: string,
   baseMinCol = 0,
+  inParagraph = false,
 ): { ch: '`' | '~'; len: number; minContentCol: number; maxCloseIndent: number } | null {
   const top = leadingIndentColumns(rawLine);
   if (top.cols >= baseMinCol && top.cols - baseMinCol <= 3) {
@@ -103,15 +116,18 @@ function isOpeningFence(
       return { ch, len: marker.length, minContentCol: baseMinCol, maxCloseIndent: baseMinCol + 3 };
     }
   }
-  // 依 CommonMark § 5.2：清單標記後僅 1–4 欄空白內可啟動圍欄；5 欄以上屬於縮排程式碼區塊而非圍欄。
+  // 依 CommonMark § 5.2：清單標記後僅 1–4 欄空白內可啟動圍欄；處於進行中段落時僅無序清單或起始為 1 的有序清單可中斷段落（禁止 `2. ``` ` 截斷段落）。
   let rest = rawLine;
   let baseCol = baseMinCol;
   let first = true;
+  const listPrefixRe = inParagraph
+    ? /^([-+*]|0{0,8}1[.)])([ \t]+)(.*)$/
+    : /^([-+*]|\d{1,9}[.)])([ \t]+)(.*)$/;
   while (true) {
     const ind = leadingIndentColumns(rest, first ? 0 : baseCol);
     if (ind.cols < baseCol || ind.cols - baseCol > 3) break;
     const afterInd = rest.slice(ind.contentIndex);
-    const markerMatch = /^([-+*]|\d{1,9}[.)])([ \t]+)(.*)$/.exec(afterInd);
+    const markerMatch = listPrefixRe.exec(afterInd);
     if (!markerMatch) break;
     const markerEndCol = ind.cols + markerMatch[1]!.length;
     const afterWsCol = advanceColumns(markerMatch[2]!, markerEndCol);
@@ -148,12 +164,17 @@ function isClosingFence(
   return marker[0] === fenceChar && marker.length >= fenceLen;
 }
 
-const RAW_HTML_TYPE1_OPEN_RE = /^ {0,3}<(pre|script|style|textarea)(?=[\t\f >]|$)/i;
-const RAW_HTML_TYPE6_OPEN_RE = /^ {0,3}<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h1|h2|h3|h4|h5|h6|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?:[\t\f />]|$)/i;
+const RAW_HTML_TYPE1_OPEN_RE = /^ {0,3}<(pre|script|style|textarea|xmp|plaintext)(?=[\t\f >]|$)/i;
+const RAW_HTML_TYPE6_OPEN_RE = /^ {0,3}<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h1|h2|h3|h4|h5|h6|head|header|hr|html|iframe|legend|li|link|listing|main|menu|menuitem|nav|noembed|noframes|noscript|ol|optgroup|option|p|param|plaintext|search|section|summary|table|tbody|td|template|tfoot|th|thead|title|tr|track|ul|xmp)(?:[\t\f />]|$)/i;
 const RAW_HTML_TYPE7_OPEN_RE = /^ {0,3}(?:<[A-Za-z][A-Za-z0-9-]*(?:[ \t]+[A-Za-z_:][A-Za-z0-9_.:-]*(?:[ \t]*=[ \t]*(?:[^\s"'=<>`]+|'[^']*'|"[^"]*"))?)*[ \t]*\/?>|<\/[A-Za-z][A-Za-z0-9-]*[ \t]*>)[ \t]*$/;
-// 依 HTML5 § 13.2.5.8 納入 \f（U+000C）作為標籤名稱後合法分隔空白字元，防止 `<details\f>` 或 `<strong\f>` 繞過掃描。
-const HTML_TAG_START_RE = /^<(\/?)([A-Za-z][A-Za-z0-9-]*)(?=[\t\n\f />]|$)/;
-const BLOCK_HTML_TAG_RE = /^(?:br|p|div|li|ul|ol|tr|td|th|table|thead|tbody|tfoot|dt|dd|dl|h[1-6]|section|article|header|footer|aside|blockquote|hr|summary|details|pre)$/i;
+// 依 HTML5 § 13.2.5.8 納入 \f（U+000C）作為標籤名稱後合法分隔空白字元，並使用 sticky regex 避免 `text.slice(i)` 在長單行大量標籤上退化成 O(N^2)。
+const HTML_TAG_START_Y_RE = /<(\/?)([A-Za-z][A-Za-z0-9-]*)(?=[\t\n\f />]|$)/y;
+
+function matchHtmlTagStartAt(text: string, index: number): RegExpExecArray | null {
+  HTML_TAG_START_Y_RE.lastIndex = index;
+  return HTML_TAG_START_Y_RE.exec(text);
+}
+const BLOCK_HTML_TAG_RE = /^(?:address|article|aside|blockquote|br|caption|colgroup|dd|details|dialog|div|dl|dt|fieldset|figcaption|figure|footer|form|h[1-6]|header|hgroup|hr|legend|li|main|menu|nav|noscript|ol|p|pre|search|section|summary|table|tbody|td|tfoot|th|thead|tr|ul)$/i;
 
 type RawHtmlBlockState =
   | { kind: 'marker'; closeRe: RegExp; closedOnSameLine: boolean }
@@ -168,7 +189,7 @@ type HtmlTagAttrState =
   | 'doubleQuoted'
   | 'singleQuoted';
 
-// 納入 GitHub GFM 允許的隱藏／引用／程式碼語意容器（blockquote、display:none 之 rp，以及 samp/kbd/tt）。
+// 納入 GitHub GFM 允許的隱藏／引用／程式碼語意容器，以及 HTML5 非渲染／原始文字／異質命名空間元素，防止於容器內偷渡正向收據。
 const HTML_CONTAINER_TAGS = [
   'pre',
   'code',
@@ -181,6 +202,17 @@ const HTML_CONTAINER_TAGS = [
   'samp',
   'kbd',
   'tt',
+  'template',
+  'noscript',
+  'xmp',
+  'listing',
+  'plaintext',
+  'noembed',
+  'noframes',
+  'iframe',
+  'title',
+  'svg',
+  'math',
 ] as const;
 type HtmlContainerTag = (typeof HTML_CONTAINER_TAGS)[number];
 
@@ -274,6 +306,9 @@ type PendingHtmlTag =
 
 type HtmlContainerScannerState = {
   openStack: string[];
+  // 增量追蹤堆疊內開啟中的容器與 `<p>` 數量，使 hasOpenHtmlContainer() 與 `HTML_CLOSES_P_TAGS` 在大量 `<div>` 上維持真正 O(1)／O(N)。
+  openContainerCount: number;
+  openPCount: number;
   pendingTag: PendingHtmlTag | null;
 };
 
@@ -291,6 +326,17 @@ function parseHtmlContainerTag(name: string): HtmlContainerTag | null {
     case 'samp': return 'samp';
     case 'kbd': return 'kbd';
     case 'tt': return 'tt';
+    case 'template': return 'template';
+    case 'noscript': return 'noscript';
+    case 'xmp': return 'xmp';
+    case 'listing': return 'listing';
+    case 'plaintext': return 'plaintext';
+    case 'noembed': return 'noembed';
+    case 'noframes': return 'noframes';
+    case 'iframe': return 'iframe';
+    case 'title': return 'title';
+    case 'svg': return 'svg';
+    case 'math': return 'math';
     default: return null;
   }
 }
@@ -302,19 +348,44 @@ function isTrackedStackTag(tag: string): boolean {
 function createHtmlContainerScannerState(): HtmlContainerScannerState {
   return {
     openStack: [],
+    openContainerCount: 0,
+    openPCount: 0,
     pendingTag: null,
   };
+}
+
+function pushOpenStackTag(state: HtmlContainerScannerState, tag: string): void {
+  state.openStack.push(tag);
+  if (parseHtmlContainerTag(tag) !== null) state.openContainerCount++;
+  if (tag === 'p') state.openPCount++;
+}
+
+function spliceOpenStack(
+  state: HtmlContainerScannerState,
+  start: number,
+  deleteCount: number,
+  ...insert: string[]
+): void {
+  const removed = state.openStack.splice(start, deleteCount, ...insert);
+  for (const tag of removed) {
+    if (parseHtmlContainerTag(tag) !== null) state.openContainerCount--;
+    if (tag === 'p') state.openPCount--;
+  }
+  for (const tag of insert) {
+    if (parseHtmlContainerTag(tag) !== null) state.openContainerCount++;
+    if (tag === 'p') state.openPCount++;
+  }
 }
 
 function openHtmlTagOnStack(state: HtmlContainerScannerState, rawTagName: string, isSelfClosing: boolean): void {
   const tag = rawTagName.toLowerCase();
   // 外來命名空間（svg/math）支援自閉合斜線；HTML5 容器與區塊元素一律忽略 `/>`。
   if (isSelfClosing && (tag === 'svg' || tag === 'math')) return;
-  if (HTML_CLOSES_P_TAGS.has(tag)) {
+  if (state.openPCount > 0 && HTML_CLOSES_P_TAGS.has(tag)) {
     for (let idx = state.openStack.length - 1; idx >= 0; idx--) {
       const open = state.openStack[idx]!;
       if (open === 'p') {
-        state.openStack.splice(idx, 1);
+        spliceOpenStack(state, idx, 1);
         break;
       }
       if (HTML_TABLE_SCOPE_TAGS.has(open) || parseHtmlContainerTag(open) !== null) break;
@@ -324,7 +395,7 @@ function openHtmlTagOnStack(state: HtmlContainerScannerState, rawTagName: string
     for (let idx = state.openStack.length - 1; idx >= 0; idx--) {
       const open = state.openStack[idx]!;
       if (open === 'td' || open === 'th') {
-        state.openStack.splice(idx, 1);
+        spliceOpenStack(state, idx, 1);
         break;
       }
       if (open === 'tr' || open === 'table' || parseHtmlContainerTag(open) !== null) break;
@@ -334,28 +405,47 @@ function openHtmlTagOnStack(state: HtmlContainerScannerState, rawTagName: string
       const open = state.openStack[idx]!;
       if (open === 'tr') {
         const tail = state.openStack.slice(idx + 1).filter((t) => parseHtmlContainerTag(t) !== null);
-        state.openStack.splice(idx, state.openStack.length - idx, ...tail);
+        spliceOpenStack(state, idx, state.openStack.length - idx, ...tail);
         break;
       }
       if (open === 'table' || open === 'tbody' || open === 'thead' || open === 'tfoot') break;
     }
   }
   if (isTrackedStackTag(tag)) {
-    state.openStack.push(tag);
+    pushOpenStackTag(state, tag);
   }
 }
 
-function pushTransientMarker(state: HtmlContainerScannerState, marker: '__md_table' | '__md_p' | '__md_li'): void {
-  state.openStack.push(marker);
+function pushTransientMarker(
+  state: HtmlContainerScannerState,
+  marker: '__md_table' | '__md_p' | '__md_li' | '__md_bq',
+): void {
+  pushOpenStackTag(state, marker);
 }
 
 // 僅彈出最頂端對應的暫態 Markdown 作用域標記，保留在其內部開啟而未閉合的任何 HTML 容器（fail closed）。
-function popTransientMarker(state: HtmlContainerScannerState, marker: '__md_table' | '__md_p' | '__md_li'): void {
+function popTransientMarker(
+  state: HtmlContainerScannerState,
+  marker: '__md_table' | '__md_p' | '__md_li' | '__md_bq',
+): void {
   for (let idx = state.openStack.length - 1; idx >= 0; idx--) {
     if (state.openStack[idx] === marker) {
-      state.openStack.splice(idx, 1);
+      spliceOpenStack(state, idx, 1);
       return;
     }
+  }
+}
+
+// 依 HTML5 `</blockquote>` 關閉規則結束 Markdown 引用容器作用域：
+// 若上方未跨越表格／異質作用域（如 `<table>`、`<td>`），則一併釋放引用內未閉合之非表格容器；若跨過表格作用域（如 `> <table><tr><td><details>`），則 `</blockquote>` 無效而保留內層容器開啟。
+function closeBlockquoteContainerScope(state: HtmlContainerScannerState): void {
+  for (let idx = state.openStack.length - 1; idx >= 0; idx--) {
+    const open = state.openStack[idx]!;
+    if (open === '__md_bq') {
+      spliceOpenStack(state, idx, state.openStack.length - idx);
+      return;
+    }
+    if (HTML_TABLE_SCOPE_TAGS.has(open) || open === 'plaintext') return;
   }
 }
 
@@ -378,11 +468,13 @@ function closeHtmlTagOnStack(state: HtmlContainerScannerState, rawTagName: strin
   const tag = rawTagName.toLowerCase();
   const containerTag = parseHtmlContainerTag(tag);
   if (containerTag !== null) {
+    // HTML5 `<plaintext>` 進入後直達 EOF，任何 `</plaintext>` 皆不可關閉。
+    if (containerTag === 'plaintext') return;
     for (let idx = state.openStack.length - 1; idx >= 0; idx--) {
       const open = state.openStack[idx]!;
       if (open === containerTag) {
         // 目標容器上方皆為可隨容器一併結束的非容器、非表格邊界特殊元素，整段彈出避免殘留元素干擾後續判定。
-        state.openStack.splice(idx);
+        spliceOpenStack(state, idx, state.openStack.length - idx);
         return;
       }
       if (HTML_TABLE_SCOPE_TAGS.has(open)) return;
@@ -400,7 +492,7 @@ function closeHtmlTagOnStack(state: HtmlContainerScannerState, rawTagName: strin
       const open = state.openStack[idx]!;
       if (open === tag) {
         const tail = state.openStack.slice(idx + 1).filter((t) => parseHtmlContainerTag(t) !== null);
-        state.openStack.splice(idx, state.openStack.length - idx, ...tail);
+        spliceOpenStack(state, idx, state.openStack.length - idx, ...tail);
         return;
       }
       if (open === 'table' && tag !== 'table') return;
@@ -411,7 +503,7 @@ function closeHtmlTagOnStack(state: HtmlContainerScannerState, rawTagName: strin
     for (let idx = state.openStack.length - 1; idx >= 0; idx--) {
       const open = state.openStack[idx]!;
       if (open === tag) {
-        state.openStack.splice(idx, 1);
+        spliceOpenStack(state, idx, 1);
         return;
       }
       if (HTML_TABLE_SCOPE_TAGS.has(open)) return;
@@ -429,45 +521,53 @@ function findHtmlCommentClose(text: string, fromIndex: number, allowAbruptClose:
 }
 
 // 依 HTML5 §13.2.5 屬性狀態機掃描標籤結尾 `>`：區分雙引號、單引號與無引號屬性值，
-// 既避免引號內 `</details>`／`<!--`／`>` 提前閉合，也避免無引號屬性值中的孤立引號（如 `data-x=a"b>`）吞掉後續容器標籤。
+// 並嚴格依 §13.2.5.40 僅於屬性值外部緊鄰 `>` 的 `/` 回報 selfClosing=true（防止 `<svg id=x/>` 誤判為自閉合）。
 function scanHtmlTagEnd(
   text: string,
   startIndex: number,
   initialAttrState: HtmlTagAttrState = 'beforeAttrName',
-): { endIndex: number; attrState: HtmlTagAttrState } {
+): { endIndex: number; attrState: HtmlTagAttrState; selfClosing: boolean } {
   let state: HtmlTagAttrState = initialAttrState;
+  let sawSelfClosingSlash = false;
   for (let i = startIndex; i < text.length; i++) {
     const ch = text[i]!;
     const isWs = ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f';
+    if (sawSelfClosingSlash) {
+      if (ch === '>') return { endIndex: i, attrState: 'beforeAttrName', selfClosing: true };
+      // 非 `>` 時依 HTML5 §13.2.5.40 退回 beforeAttrName 重新消費該字元。
+      sawSelfClosingSlash = false;
+      state = 'beforeAttrName';
+    }
     switch (state) {
       case 'beforeAttrName':
-        if (isWs || ch === '/') continue;
-        if (ch === '>') return { endIndex: i, attrState: 'beforeAttrName' };
+        if (isWs) continue;
+        if (ch === '/') { sawSelfClosingSlash = true; continue; }
+        if (ch === '>') return { endIndex: i, attrState: 'beforeAttrName', selfClosing: false };
         state = 'attrName';
         break;
       case 'attrName':
         if (isWs) state = 'afterAttrName';
         else if (ch === '=') state = 'beforeAttrValue';
-        else if (ch === '/') state = 'beforeAttrName';
-        else if (ch === '>') return { endIndex: i, attrState: 'beforeAttrName' };
+        else if (ch === '/') { sawSelfClosingSlash = true; state = 'beforeAttrName'; }
+        else if (ch === '>') return { endIndex: i, attrState: 'beforeAttrName', selfClosing: false };
         break;
       case 'afterAttrName':
         if (isWs) continue;
         if (ch === '=') state = 'beforeAttrValue';
-        else if (ch === '/') state = 'beforeAttrName';
-        else if (ch === '>') return { endIndex: i, attrState: 'beforeAttrName' };
+        else if (ch === '/') { sawSelfClosingSlash = true; state = 'beforeAttrName'; }
+        else if (ch === '>') return { endIndex: i, attrState: 'beforeAttrName', selfClosing: false };
         else state = 'attrName';
         break;
       case 'beforeAttrValue':
         if (isWs) continue;
         if (ch === '"') state = 'doubleQuoted';
         else if (ch === "'") state = 'singleQuoted';
-        else if (ch === '>') return { endIndex: i, attrState: 'beforeAttrName' };
+        else if (ch === '>') return { endIndex: i, attrState: 'beforeAttrName', selfClosing: false };
         else state = 'unquotedValue';
         break;
       case 'unquotedValue':
         if (isWs) state = 'beforeAttrName';
-        else if (ch === '>') return { endIndex: i, attrState: 'beforeAttrName' };
+        else if (ch === '>') return { endIndex: i, attrState: 'beforeAttrName', selfClosing: false };
         break;
       case 'doubleQuoted':
         if (ch === '"') state = 'beforeAttrName';
@@ -477,7 +577,7 @@ function scanHtmlTagEnd(
         break;
     }
   }
-  return { endIndex: -1, attrState: state };
+  return { endIndex: -1, attrState: state, selfClosing: false };
 }
 
 // 僅偵測 CommonMark § 4.6 第 3–7 類原始 HTML 區塊；第 1 類（pre/script/style/textarea）由外層 Layer 1 獨立以 HTML_TYPE1_CLOSE_RE 控制閉合，
@@ -509,14 +609,14 @@ function stripRawHtmlTagAttrs(
         pendingRef.pending = { ...p, attrState: scan.attrState };
         return out;
       }
-      const isSelfClosing = !p.isClose && scan.endIndex > i && text[scan.endIndex - 1] === '/';
+      const isSelfClosing = !p.isClose && scan.selfClosing;
       out += p.isClose ? `</${p.tag}>` : (isSelfClosing ? `<${p.tag}/>` : `<${p.tag}>`);
       pendingRef.pending = null;
       i = scan.endIndex + 1;
       continue;
     }
     if (text[i] === '<') {
-      const tagMatch = HTML_TAG_START_RE.exec(text.slice(i));
+      const tagMatch = matchHtmlTagStartAt(text, i);
       if (tagMatch) {
         const isClose = tagMatch[1] === '/';
         const tagLower = tagMatch[2]!.toLowerCase();
@@ -526,7 +626,7 @@ function stripRawHtmlTagAttrs(
           pendingRef.pending = { tag: tagLower, isClose, attrState: scan.attrState };
           return out;
         }
-        const isSelfClosing = !isClose && scan.endIndex > afterName && text[scan.endIndex - 1] === '/';
+        const isSelfClosing = !isClose && scan.selfClosing;
         out += isClose ? `</${tagLower}>` : (isSelfClosing ? `<${tagLower}/>` : `<${tagLower}>`);
         i = scan.endIndex + 1;
         continue;
@@ -596,10 +696,14 @@ function stripCommentsAndInlineCode(
       i = close.index + close.len;
       continue;
     }
-    // HTML5 bogus comment（`<?...>`、非註解 `<!...>`）：在 HTML5 解析器中一路吞噬至第一個 `>`，防止 `<? </details> ?>` 提前關閉 `<details>`。
+    // HTML5 bogus comment（`<?...>`、非註解 `<!...>`、`</!...>`／非字母閉合標籤）：在 HTML5 解析器中一路吞噬至第一個 `>`，防止 `<? </details> ?>` 或 `</! </details> >` 提前關閉容器。
     if (
       line[i] === '<'
-      && (line[i + 1] === '?' || (line[i + 1] === '!' && !line.startsWith('<!--', i)))
+      && (
+        line[i + 1] === '?'
+        || (line[i + 1] === '!' && !line.startsWith('<!--', i))
+        || (line[i + 1] === '/' && i + 2 < line.length && !/[A-Za-z>]/.test(line[i + 2]!))
+      )
       && (!isMarkdownContext || !isEscapedAt(line, i))
     ) {
       const gtIdx = line.indexOf('>', i + 2);
@@ -609,7 +713,7 @@ function stripCommentsAndInlineCode(
     }
     // 跳過一般 HTML 標籤內的引號屬性值（如 `<span title="<!--">`），避免屬性中的 `<!--` 誤啟註解狀態。
     if (line[i] === '<') {
-      const tagStart = HTML_TAG_START_RE.exec(line.slice(i));
+      const tagStart = matchHtmlTagStartAt(line, i);
       if (tagStart) {
         const afterName = i + tagStart[0]!.length;
         const tagScan = scanHtmlTagEnd(line, afterName, 'beforeAttrName');
@@ -630,6 +734,7 @@ function stripCommentsAndInlineCode(
 }
 
 function hasOpenHtmlContainer(state: HtmlContainerScannerState): boolean {
+  if (state.openContainerCount > 0) return true;
   if (state.pendingTag !== null) {
     if (state.pendingTag.kind === 'open' && parseHtmlContainerTag(state.pendingTag.tag) !== null) return true;
     // 無論 open/close/other，只要跨行停留在引號屬性值內（如 `<div title="\n<receipt>\n">` 或 `<span title="\n<receipt>\n">`），皆視為容器內部；
@@ -638,7 +743,7 @@ function hasOpenHtmlContainer(state: HtmlContainerScannerState): boolean {
       return true;
     }
   }
-  return state.openStack.some((tag) => parseHtmlContainerTag(tag) !== null);
+  return false;
 }
 
 function formatBareHtmlTag(tag: string, isClose: boolean, isSelfClosing = false): string {
@@ -707,7 +812,7 @@ function scanHtmlContainers(
       }
       if (pending.kind === 'open') {
         const wasOpen = hasOpenHtmlContainer(state);
-        const isSelfClosing = scan.endIndex > i && text[scan.endIndex - 1] === '/';
+        const isSelfClosing = scan.selfClosing;
         openHtmlTagOnStack(state, pending.tag, isSelfClosing);
         state.pendingTag = null;
         if (collectOutside && !wasOpen && parseHtmlContainerTag(pending.tag) === null) {
@@ -727,7 +832,7 @@ function scanHtmlContainers(
         }
       } else {
         const wasOpen = hasOpenHtmlContainer(state);
-        const isSelfClosing = !pending.isClose && scan.endIndex > i && text[scan.endIndex - 1] === '/';
+        const isSelfClosing = !pending.isClose && scan.selfClosing;
         state.pendingTag = null;
         if (collectOutside && !wasOpen) {
           out += formatBareHtmlTag(pending.tag, pending.isClose, isSelfClosing);
@@ -762,7 +867,21 @@ function scanHtmlContainers(
     }
 
     if (text[i] === '<') {
-      const tagMatch = HTML_TAG_START_RE.exec(text.slice(i));
+      // 在原始 HTML 語境中吞噬 HTML5 bogus comment（`<?...>`、`<!...>`、`</!...>`），防止其內部的 `</details>` 關閉外層容器。
+      if (
+        inRawHtmlBlock
+        && (
+          text[i + 1] === '?'
+          || (text[i + 1] === '!' && !text.startsWith('<!--', i))
+          || (text[i + 1] === '/' && i + 2 < text.length && !/[A-Za-z>]/.test(text[i + 2]!))
+        )
+      ) {
+        const gtIdx = text.indexOf('>', i + 2);
+        if (gtIdx === -1) return out;
+        i = gtIdx + 1;
+        continue;
+      }
+      const tagMatch = matchHtmlTagStartAt(text, i);
       if (tagMatch) {
         const isClose = tagMatch[1] === '/';
         const tagLower = tagMatch[2]!.toLowerCase();
@@ -826,14 +945,14 @@ function scanHtmlContainers(
               }
             }
           } else {
-            const isSelfClosing = scan.endIndex > afterName && text[scan.endIndex - 1] === '/';
+            const isSelfClosing = scan.selfClosing;
             openHtmlTagOnStack(state, trackedTag, isSelfClosing);
             if (collectOutside && !wasOpen && parseHtmlContainerTag(trackedTag) === null) {
               out += formatBareHtmlTag(trackedTag, false, isSelfClosing);
             }
           }
         } else if (collectOutside && !insideContainer) {
-          const isSelfClosing = !isClose && scan.endIndex > afterName && text[scan.endIndex - 1] === '/';
+          const isSelfClosing = !isClose && scan.selfClosing;
           out += formatBareHtmlTag(tagLower, isClose, isSelfClosing);
         }
         i = scan.endIndex + 1;
@@ -900,35 +1019,49 @@ const GFM_TABLE_DELIM_RE = /^ {0,3}\|?[ \t]*:?-{1,}:?[ \t]*(?:\|[ \t]*:?-{1,}:?[
 const LEADING_PIPE_LINE_RE = /^ {0,3}\|/;
 // 依 CommonMark 0.31.2 §5.2，僅非空無序清單項或起始編號為 1（含前導零、總長不超過 9 位）的非空有序清單項可中斷段落。
 const LIST_ITEM_RE = /^ {0,3}(?:[-+*]|0{0,8}1[.)])[ \t]+\S/;
-// 涵蓋 CommonMark 0.31.2 §4.6 第 1 類原始 HTML 區塊（pre/script/style/textarea）的開頭與閉合條件。
-// GFM §6.11 會轉義禁用標籤（script/style/textarea），故正向乾淨證據排除全部四者；
-// 負向阻擋／重複檢查額外以 onlyPreHtmlBlock 僅排除 <pre>，且閉合條件仍嚴格維持 CommonMark §4.6 的四者任一閉合標籤。
-const HTML_TYPE1_OPEN_RE = /^ {0,3}<(?:pre|script|style|textarea)(?:[ \t>]|$)/i;
-const HTML_PRE_OPEN_RE = /^ {0,3}<pre(?:[ \t>]|$)/i;
+// 涵蓋 CommonMark 0.31.2 §4.6 第 1 類原始 HTML 區塊（pre/script/style/textarea）與 HTML5 原始文字容器（xmp/plaintext）。
+// GFM §6.11 會轉義禁用標籤（script/style/textarea），故正向乾淨證據排除全部；
+// 負向阻擋／重複檢查額外以 onlyPreHtmlBlock 僅排除 <pre>，且閉合條件對 pre/script/style/textarea 維持 CommonMark §4.6、對 xmp 要求 </xmp>、對 plaintext 永不閉合。
+const HTML_TYPE1_OPEN_RE = /^ {0,3}<(?:pre|script|style|textarea|xmp|plaintext)(?:[\t\f >]|$)/i;
+const HTML_PRE_OPEN_RE = /^ {0,3}<pre(?:[\t\f >]|$)/i;
 const HTML_TYPE1_CLOSE_RE = /<\/(?:pre|script|style|textarea)>/i;
+const HTML_XMP_OPEN_RE = /^ {0,3}<xmp(?:[\t\f >]|$)/i;
+const HTML_XMP_CLOSE_RE = /<\/xmp>/i;
+const HTML_PLAINTEXT_OPEN_RE = /^ {0,3}<plaintext(?:[\t\f >]|$)/i;
 const HTML_DISALLOWED_TYPE1_RE = /<(?:script|style|textarea)(?:[ \t>]|$)/im;
-// 涵蓋 CommonMark 0.31.2 §4.6 第 1–6 類可中斷段落的 HTML 區塊開頭；第 1 類（pre/script/style/textarea）僅接受開頭標籤，不含閉合或自閉合標籤。
-const HTML_BLOCK_OPENER_RE = /^ {0,3}<(?:!--|\?|![A-Z]|!\[CDATA\[|(?:pre|script|style|textarea)(?:[ \t>]|$)|\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?:[\s/>]|$))/i;
 
-function isNonParagraphBlock(line: string, baseMinCol = 0): boolean {
-  return isOpeningFence(line, baseMinCol) !== null
+function type1CloseReForOpenLine(line: string): RegExp | null {
+  if (HTML_PLAINTEXT_OPEN_RE.test(line)) return null;
+  if (HTML_XMP_OPEN_RE.test(line)) return HTML_XMP_CLOSE_RE;
+  return HTML_TYPE1_CLOSE_RE;
+}
+
+// 涵蓋 CommonMark 0.31.2 §4.6 第 1–6 類可中斷段落的 HTML 區塊開頭；第 1 類僅接受開頭標籤，不含閉合或自閉合標籤。
+const HTML_BLOCK_OPENER_RE = /^ {0,3}<(?:!--|\?|![A-Z]|!\[CDATA\[|(?:pre|script|style|textarea|xmp|plaintext)(?:[\t\f >]|$)|\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|listing|main|menu|menuitem|nav|noembed|noframes|noscript|ol|optgroup|option|p|param|plaintext|search|section|summary|table|tbody|td|template|tfoot|th|thead|title|tr|track|ul|xmp)(?:[\s/>]|$))/i;
+
+function isNonParagraphBlock(line: string, baseMinCol = 0, inParagraph = false): boolean {
+  return isOpeningFence(line, baseMinCol, inParagraph) !== null
     || ATX_HEADING_RE.test(line)
     || THEMATIC_BREAK_RE.test(line)
     || HTML_BLOCK_OPENER_RE.test(line);
 }
 
 function isParagraphInterruptingBlock(line: string, baseMinCol = 0): boolean {
-  return isNonParagraphBlock(line, baseMinCol) || LIST_ITEM_RE.test(line);
+  return isNonParagraphBlock(line, baseMinCol, true) || LIST_ITEM_RE.test(line);
 }
 
-// 依 GFM § 4.10 計算表格欄位數：僅以未跳脫之 `|` 切分，並略過首尾可選外框管線。
-function countGfmTableCells(line: string): number {
+// 依 GFM § 4.10 切分表格列儲存格：支援 0–3 空白前導縮排、可選外框管線與 `\|` 跳脫管線（還原為字面 `|`）。
+function splitGfmTableRowCells(line: string, requireOuterOrPipe = false): string[] | null {
+  if (!/^ {0,3}\S/.test(line)) return null;
   const trimmed = line.trim();
-  if (!trimmed) return 0;
+  if (!trimmed) return null;
+  if (requireOuterOrPipe && !trimmed.includes('|')) return null;
   const parts: string[] = [];
   let cur = '';
+  let sawUnescapedPipe = false;
   for (let i = 0; i < trimmed.length; i++) {
     if (trimmed[i] === '|' && !isEscapedAt(trimmed, i)) {
+      sawUnescapedPipe = true;
       parts.push(cur);
       cur = '';
     } else {
@@ -936,6 +1069,7 @@ function countGfmTableCells(line: string): number {
     }
   }
   parts.push(cur);
+  if (requireOuterOrPipe && !sawUnescapedPipe) return null;
   if (parts.length > 1 && parts[0]!.trim() === '' && trimmed.startsWith('|')) parts.shift();
   if (
     parts.length > 1
@@ -945,7 +1079,13 @@ function countGfmTableCells(line: string): number {
   ) {
     parts.pop();
   }
-  return parts.length;
+  return parts.map((cell) => cell.replace(/\\\|/g, '|').trim());
+}
+
+// 依 GFM § 4.10 計算表格欄位數：僅以未跳脫之 `|` 切分，並略過首尾可選外框管線。
+function countGfmTableCells(line: string): number {
+  const cells = splitGfmTableRowCells(line, false);
+  return cells === null ? 0 : cells.length;
 }
 
 function isGfmTableDelimiterRow(line: string): boolean {
@@ -1059,15 +1199,16 @@ function blockquoteStartsParagraph(afterMarkers: string, continuingParagraph = f
 type BlockquoteTracker = {
   inParagraph: boolean;
   depth: number;
-  listCols: number[];
+  listCols: ListColEntry[];
   fence: { ch: '`' | '~'; len: number; minContentCol: number; maxCloseIndent: number; depth: number } | null;
   inType1Html: boolean;
+  type1CloseRe: RegExp | null;
   rawHtml: RawHtmlBlockState | null;
   htmlDepth: number;
 };
 
 function createBlockquoteTracker(): BlockquoteTracker {
-  return { inParagraph: false, depth: 0, listCols: [], fence: null, inType1Html: false, rawHtml: null, htmlDepth: 0 };
+  return { inParagraph: false, depth: 0, listCols: [], fence: null, inType1Html: false, type1CloseRe: null, rawHtml: null, htmlDepth: 0 };
 }
 
 function resetBlockquoteTracker(bq: BlockquoteTracker): void {
@@ -1076,6 +1217,7 @@ function resetBlockquoteTracker(bq: BlockquoteTracker): void {
   bq.listCols.length = 0;
   bq.fence = null;
   bq.inType1Html = false;
+  bq.type1CloseRe = null;
   bq.rawHtml = null;
   bq.htmlDepth = 0;
 }
@@ -1103,9 +1245,13 @@ function processBlockquoteLine(bq: BlockquoteTracker, line: string, emptyListSta
   if (bq.inType1Html) {
     if (stripped.depth < bq.htmlDepth) {
       bq.inType1Html = false;
+      bq.type1CloseRe = null;
     } else {
       bq.inParagraph = false;
-      if (HTML_TYPE1_CLOSE_RE.test(stripped.content)) bq.inType1Html = false;
+      if (bq.type1CloseRe !== null && bq.type1CloseRe.test(stripped.content)) {
+        bq.inType1Html = false;
+        bq.type1CloseRe = null;
+      }
       return;
     }
   }
@@ -1133,8 +1279,8 @@ function processBlockquoteLine(bq: BlockquoteTracker, line: string, emptyListSta
   }
   const continuing = bq.inParagraph && stripped.depth <= bq.depth;
   popDedentedListCols(stripped.content, bq.listCols);
-  const activeBqCol = bq.listCols.length > 0 ? bq.listCols[bq.listCols.length - 1]! : 0;
-  const openFence = isOpeningFence(stripped.content, activeBqCol);
+  const activeBqCol = bq.listCols.length > 0 ? bq.listCols[bq.listCols.length - 1]!.col : 0;
+  const openFence = isOpeningFence(stripped.content, activeBqCol, continuing);
   if (openFence) {
     pushListItemCols(stripped.content, bq.listCols);
     bq.fence = { ...openFence, depth: stripped.depth };
@@ -1143,8 +1289,10 @@ function processBlockquoteLine(bq: BlockquoteTracker, line: string, emptyListSta
     return;
   }
   if (RAW_HTML_TYPE1_OPEN_RE.test(stripped.content)) {
-    if (!HTML_TYPE1_CLOSE_RE.test(stripped.content)) {
+    const closeRe = type1CloseReForOpenLine(stripped.content);
+    if (closeRe === null || !closeRe.test(stripped.content)) {
       bq.inType1Html = true;
+      bq.type1CloseRe = closeRe;
       bq.htmlDepth = stripped.depth;
     }
     bq.inParagraph = false;
@@ -1253,23 +1401,60 @@ function activeMarkdownLines(
   let fenceLen = 0;
   let fenceMinContentCol = 0;
   let fenceMaxCloseIndent = 3;
-  const listContentCols: number[] = [];
-  const activeListCol = () => (listContentCols.length > 0 ? listContentCols[listContentCols.length - 1]! : 0);
+  const listContentCols: ListColEntry[] = [];
+  const activeListCol = () => (listContentCols.length > 0 ? listContentCols[listContentCols.length - 1]!.col : 0);
   // 分離 Layer 1（CommonMark §4.6 Type 2 頂層 `<!--` 註解區塊，任意列 `-->` 皆為原始 HTML）與
   // Layer 2（由 Type 1/6/7 原始 HTML 區塊外溢的 HTML5 註解：一般 Markdown 段落的 `-->` 會被轉義為 `--&gt;`，絕不可關閉 Layer 2 註解）。
   let inType2CommentBlock = false;
   let inHtml5Comment = false;
   let inHtmlCodeBlock = false;
+  let inHtmlCodeBlockCloseRe: RegExp | null = null;
   let inGfmTable = false;
   let gfmTableMinCol = 0;
   let rawHtmlBlock: RawHtmlBlockState | null = null;
   const bq = createBlockquoteTracker();
+  let bqScopeOpen = false;
   const containerState = createHtmlContainerScannerState();
   const rawAttrPending: { pending: { tag: string; isClose: boolean; attrState: HtmlTagAttrState } | null } = { pending: null };
   const allowAbrupt = Boolean(options.allowAbruptHtmlCommentClose);
   const stripTagAttrs = Boolean(options.stripInlineCode || options.stripHtmlContainers || options.maskAllInlineCode);
   const splitLeadingPipe = Boolean(options.splitLeadingPipeLines);
   const emptyListStartsBq = options.emptyListStartsBqParagraph !== false;
+
+  const leaveBqScope = () => {
+    if (bqScopeOpen) {
+      if (options.stripHtmlContainers) closeBlockquoteContainerScope(containerState);
+      bqScopeOpen = false;
+    }
+  };
+
+  // 僅於 stripHtmlContainers 嚴格 HTML5 模式（結構化收據驗證）追蹤被剝除引用區塊內外溢的原始 HTML5 註解（如 `> <!--`）
+  // 與跨表格作用域容器（如 `> <table><tr><td><details>`），同時保留既有 legacy reviewedCommit（[R3-19]）語意不變。
+  const scanSkippedBlockquoteLine = (rawBqLine: string, wasInFence: boolean) => {
+    if (!options.stripHtmlContainers || wasInFence || bq.fence !== null) return;
+    const stripped = stripBlockquotePrefix(rawBqLine);
+    const content = stripped.content;
+    if (IS_BLANK_LINE(content)) {
+      clearNonQuotedPendingTag(containerState);
+      return;
+    }
+    if (!bqScopeOpen) {
+      pushTransientMarker(containerState, '__md_bq');
+      bqScopeOpen = true;
+    }
+    const isRawLine = bq.inType1Html || bq.rawHtml !== null || /^ {0,3}<!--/.test(content) || RAW_HTML_TYPE1_OPEN_RE.test(content) || detectRawHtmlBlockStart(content, true) !== null;
+    const commentRes = stripCommentsAndInlineCode(
+      content,
+      inHtml5Comment,
+      !isRawLine,
+      allowAbrupt,
+      containerState.pendingTag?.attrState ?? null,
+    );
+    if (isRawLine || inHtml5Comment) {
+      inHtml5Comment = commentRes.inComment;
+    }
+    scanHtmlContainers(commentRes.activeText, containerState, false, isRawLine);
+  };
 
   const updateListCols = (raw: string) => {
     const prev = listContentCols.length;
@@ -1291,11 +1476,11 @@ function activeMarkdownLines(
     || (splitLeadingPipe && LEADING_PIPE_LINE_RE.test(line))
     || (!stripQuotes && isBlockquoteLine(line));
 
-  // 僅涵蓋依 CommonMark §4.4/§4.6/§5.2 可中斷「進行中段落」的區塊邊界：刻意排除 Type 7、非 1. 清單項、</pre> 與 4 空白段落延續列。
+  // 僅涵蓋依 CommonMark §4.4/§4.6/§5.2 可中斷「進行中段落」的區塊邊界：刻意排除 Type 7、非 1. 清單項（含 `2. ``` `）、</pre> 與 4 空白段落延續列。
   const isBlockBoundaryAt = (lineIdx: number) => {
     const line = workLines[lineIdx]!;
     return IS_BLANK_LINE(line)
-      || isOpeningFence(line, activeListCol()) !== null
+      || isOpeningFence(line, activeListCol(), true) !== null
       || isBlockquoteLine(line)
       || isParagraphInterruptingBlock(line, activeListCol())
       || SETEXT_UNDERLINE_RE.test(line)
@@ -1340,9 +1525,10 @@ function activeMarkdownLines(
       if (options.stripHtmlContainers) {
         scanHtmlContainers(commentRes.activeText, containerState, false, true);
       }
-      // CommonMark §4.6 第 1 類區塊在包含對應閉合標籤的那一整列結束；該列本身仍屬字面 HTML 不可放行。
-      if (closeHtmlRe.test(rawLine)) {
+      // CommonMark §4.6 第 1 類區塊在包含對應閉合標籤的那一整列結束；`<plaintext>` 則永不閉合直達 EOF。
+      if (inHtmlCodeBlockCloseRe !== null && inHtmlCodeBlockCloseRe.test(rawLine)) {
         inHtmlCodeBlock = false;
+        inHtmlCodeBlockCloseRe = null;
       }
       active.push('');
       idx++;
@@ -1419,6 +1605,8 @@ function activeMarkdownLines(
     if (!resumedAfterComment) {
       if (IS_BLANK_LINE(line)) {
         resetBlockquoteTracker(bq);
+        leaveBqScope();
+        updateListCols(line);
         inGfmTable = false;
         rawAttrPending.pending = null;
         if (options.stripHtmlContainers) clearNonQuotedPendingTag(containerState);
@@ -1435,6 +1623,7 @@ function activeMarkdownLines(
       if (openFence) {
         // 圍欄可中斷段落，先關閉引用段落、GFM 表格與行內未閉合容器標籤狀態。
         resetBlockquoteTracker(bq);
+        leaveBqScope();
         inGfmTable = false;
         if (options.stripHtmlContainers) clearNonQuotedPendingTag(containerState);
         fenceChar = openFence.ch;
@@ -1446,8 +1635,9 @@ function activeMarkdownLines(
         continue;
       }
       if (stripType1 && openHtmlRe.test(line)) {
-        // 依 CommonMark §4.6 第 1 類排除 pre/script/style/textarea 字面內容，避免範例程式碼滿足乾淨審查證據。
+        // 依 CommonMark §4.6 第 1 類排除 pre/script/style/textarea/xmp/plaintext 字面內容，避免範例程式碼滿足乾淨審查證據。
         resetBlockquoteTracker(bq);
+        leaveBqScope();
         inGfmTable = false;
         if (options.stripHtmlContainers) clearNonQuotedPendingTag(containerState);
         const commentRes = stripCommentsAndInlineCode(
@@ -1461,7 +1651,11 @@ function activeMarkdownLines(
         if (options.stripHtmlContainers) {
           scanHtmlContainers(commentRes.activeText, containerState, false, true);
         }
-        if (!closeHtmlRe.test(line)) inHtmlCodeBlock = true;
+        const blockCloseRe = options.onlyPreHtmlBlock ? closeHtmlRe : type1CloseReForOpenLine(line);
+        if (blockCloseRe === null || !blockCloseRe.test(line)) {
+          inHtmlCodeBlock = true;
+          inHtmlCodeBlockCloseRe = blockCloseRe;
+        }
         active.push('');
         idx++;
         continue;
@@ -1469,6 +1663,7 @@ function activeMarkdownLines(
       const startedRawHtml = detectRawHtmlBlockStart(line, !(stripQuotes && bq.inParagraph));
       if (startedRawHtml) {
         resetBlockquoteTracker(bq);
+        leaveBqScope();
         inGfmTable = false;
         if (options.stripHtmlContainers) clearNonQuotedPendingTag(containerState);
         if (startedRawHtml.kind === 'marker') {
@@ -1543,10 +1738,13 @@ function activeMarkdownLines(
         if (isParagraphInterruptingBlock(line, activeListCol())) {
           // CommonMark 段落可被標題、分隔線、可中斷清單、圍欄或 HTML 區塊中斷，須先重置以免誤吞後續阻擋訊號或重複標記。
           resetBlockquoteTracker(bq);
+          leaveBqScope();
         }
         if (bq.inParagraph) {
           if (!isIndentedCodeLine(line) && isBlockquoteLine(line)) {
+            const wasInFence = bq.fence !== null;
             processBlockquoteLine(bq, line, emptyListStartsBq);
+            scanSkippedBlockquoteLine(line, wasInFence);
           }
           inGfmTable = false;
           active.push('');
@@ -1555,6 +1753,7 @@ function activeMarkdownLines(
         }
         if (isIndentedCodeLine(line) || isListIndentedCodeLine(line, prevListCol)) {
           resetBlockquoteTracker(bq);
+          leaveBqScope();
           inGfmTable = false;
           active.push('');
           idx++;
@@ -1562,14 +1761,17 @@ function activeMarkdownLines(
         }
         if (isBlockquoteLine(line)) {
           inGfmTable = false;
+          const wasInFence = bq.fence !== null;
           processBlockquoteLine(bq, line, emptyListStartsBq);
+          scanSkippedBlockquoteLine(line, wasInFence);
           active.push('');
           idx++;
           continue;
         }
-        // 已離開引用區塊時重置殘餘的引用圍欄／清單欄狀態，避免跨段落干擾下一個引用區塊。
-        if (bq.fence !== null || bq.listCols.length > 0 || bq.depth !== 0 || bq.inType1Html || bq.rawHtml !== null) {
+        // 已離開引用區塊時重置殘餘的引用圍欄／清單欄狀態，並依 HTML5 規則關閉引用作用域。
+        if (bqScopeOpen || bq.fence !== null || bq.listCols.length > 0 || bq.depth !== 0 || bq.inType1Html || bq.rawHtml !== null) {
           resetBlockquoteTracker(bq);
+          leaveBqScope();
         }
       }
       if (/^ {0,3}<!--/.test(line)) {
@@ -1669,7 +1871,14 @@ function activeMarkdownLines(
           p = close.index + close.len;
           continue;
         }
-        // 依 CommonMark § 6.6：行中未閉合的 `<!--` 僅屬字面文字而非跨空行 Type 2 註解區塊，絕不可設定 inType2CommentBlock 吞掉後續失敗橫幅。
+        // 依 CommonMark § 4.6：若此列來自 Type 2 註解閉合後的同行原始 HTML 續尾（`<!-- ok --> <!--`），
+        // 該尾端仍屬原始 HTML 輸出，未閉合 `<!--` 必須持續開啟 Layer 2 HTML5 註解（跨空行維持開啟）；
+        // 一般 Markdown 段落行中未閉合的 `<!--` 則會被轉義為 `&lt;!--`，絕不可誤開註解吞掉後續失敗橫幅。
+        if (resumedAfterComment && p < firstLine.length) {
+          inHtml5Comment = true;
+          p += 4;
+          continue;
+        }
         if (!inHtml5Comment) out += '<!--';
         p += 4;
         continue;
@@ -1746,16 +1955,17 @@ function activeHtmlCommentMarkers(body: string, options: { onlyPreHtmlBlock?: bo
   let fenceLen = 0;
   let fenceMinContentCol = 0;
   let fenceMaxCloseIndent = 3;
-  const listContentCols: number[] = [];
-  const activeListCol = () => (listContentCols.length > 0 ? listContentCols[listContentCols.length - 1]! : 0);
+  const listContentCols: ListColEntry[] = [];
+  const activeListCol = () => (listContentCols.length > 0 ? listContentCols[listContentCols.length - 1]!.col : 0);
   let inHtmlComment = false;
   let inHtmlCodeBlock = false;
+  let inHtmlCodeBlockCloseRe: RegExp | null = null;
   const bq = createBlockquoteTracker();
   let currentComment = '';
 
   const isQuoteOrIndent = (line: string) => isIndentedCodeLine(line) || isBlockquoteLine(line);
   const isBlockBoundary = (line: string) =>
-    IS_BLANK_LINE(line) || isOpeningFence(line, activeListCol()) !== null || openHtmlRe.test(line) || isQuoteOrIndent(line);
+    IS_BLANK_LINE(line) || isOpeningFence(line, activeListCol(), true) !== null || openHtmlRe.test(line) || isQuoteOrIndent(line);
 
   let idx = 0;
   while (idx < workLines.length) {
@@ -1779,8 +1989,9 @@ function activeHtmlCommentMarkers(body: string, options: { onlyPreHtmlBlock?: bo
       }
     }
     if (inHtmlCodeBlock) {
-      if (closeHtmlRe.test(rawLine)) {
+      if (inHtmlCodeBlockCloseRe !== null && inHtmlCodeBlockCloseRe.test(rawLine)) {
         inHtmlCodeBlock = false;
+        inHtmlCodeBlockCloseRe = null;
       }
       idx++;
       continue;
@@ -1803,6 +2014,7 @@ function activeHtmlCommentMarkers(body: string, options: { onlyPreHtmlBlock?: bo
     if (!resumedAfterComment) {
       if (IS_BLANK_LINE(line)) {
         resetBlockquoteTracker(bq);
+        popDedentedListCols(line, listContentCols);
         idx++;
         continue;
       }
@@ -1822,7 +2034,11 @@ function activeHtmlCommentMarkers(body: string, options: { onlyPreHtmlBlock?: bo
       if (openHtmlRe.test(line)) {
         // 與 activeMarkdownLines 同步：第 1 類原始 HTML 區塊內的字面註解標記不得視為有效收據或概述標記。
         resetBlockquoteTracker(bq);
-        if (!closeHtmlRe.test(line)) inHtmlCodeBlock = true;
+        const blockCloseRe = options.onlyPreHtmlBlock ? closeHtmlRe : type1CloseReForOpenLine(line);
+        if (blockCloseRe === null || !blockCloseRe.test(line)) {
+          inHtmlCodeBlock = true;
+          inHtmlCodeBlockCloseRe = blockCloseRe;
+        }
         idx++;
         continue;
       }
@@ -1865,7 +2081,8 @@ function activeHtmlCommentMarkers(body: string, options: { onlyPreHtmlBlock?: bo
     const findClosingBackticks = createBacktickMatcher(para);
     let p = 0;
     while (p < para.length) {
-      if (para[p] === '`') {
+      // 跳過反斜線跳脫的反引號與註解開頭，避免 `\`` 與後續反引號誤配對並隱藏重複的 Claude／Copilot 收據標記。
+      if (para[p] === '`' && !isEscapedAt(para, p)) {
         let runEnd = p;
         while (runEnd < para.length && para[runEnd] === '`') runEnd++;
         const tickLen = runEnd - p;
@@ -1873,7 +2090,7 @@ function activeHtmlCommentMarkers(body: string, options: { onlyPreHtmlBlock?: bo
         p = closeStart === -1 ? runEnd : closeStart + tickLen;
         continue;
       }
-      if (para.startsWith('<!--', p)) {
+      if (para.startsWith('<!--', p) && !isEscapedAt(para, p)) {
         const closeComment = para.indexOf('-->', p + 4);
         if (closeComment !== -1) {
           comments.push(para.slice(p, closeComment + 3));
@@ -1925,7 +2142,16 @@ function extractReviewedCommitFromLines(lines: string[], requireNoInvisibleOnMat
     start = end;
   }
   if (matches.length !== 1) return null;
-  if (NEGATION_BEFORE_MARKER_RE.test(stripInvisible(matches[0]!.prefix))) return null;
+  const rawPrefix = matches[0]!.prefix;
+  // 先剝除行內 HTML 標籤（`<br>` 等區塊標籤改為空白）、解碼字元實體並正規化隱形字元與強調符號，
+  // 防止 `Not <span>**Reviewed commit:** ...</span>` 或 `Not<br>**Reviewed commit:** ...` 繞過否定前綴守衛。
+  const prefixVariants = [stripInvisible(rawPrefix), rawPrefix.replace(INVISIBLE_RE, ' ')];
+  for (const variant of prefixVariants) {
+    const normalizedPrefix = stripInlineEmphasis(stripInvisible(decodeHtmlCharRefs(stripInlineHtmlTags(variant))));
+    if (NEGATION_BEFORE_MARKER_RE.test(normalizedPrefix)) return null;
+    const spacedPrefix = stripInlineEmphasis(decodeHtmlCharRefs(stripInlineHtmlTags(variant)).replace(INVISIBLE_RE, ' '));
+    if (NEGATION_BEFORE_MARKER_RE.test(spacedPrefix)) return null;
+  }
   if (requireNoInvisibleOnMatch && hasInvisibleChars(matches[0]!.matchedLines)) return null;
   return matches[0]!.sha;
 }
@@ -2062,7 +2288,7 @@ const ALLOWED_REVIEWLATCH_RECEIPT_KEYS = new Set<string>([
 // 嚴格錨定第 0 欄，避免清單項目縮排或巢狀區塊內的範例收據被當作頂層收據。
 const REVIEWLATCH_RECEIPT_LINE_RE = /^<!-- reviewlatch-review-state:v1 (\{[^\n]+\}) -->[ \t]*$/;
 const VENDOR_MARKER_TEXT_RE = /\b(?:claude(?:[-_ ]code)?[-_ ]review|gemini(?:[-_ ]code[-_ ]assist)?|coderabbit(?:\.ai|ai)?|pr[-_ ]review[-_ ]summary|code[-_ ]review[-_ ]summary|ccr-overview-v2|code-review-skipped(?:-automatic)?)|(?:bhfs|bhrv):[0-9a-f]{8,64}|review[-_ ]state:/i;
-const STRUCTURED_FAILURE_MARKER_RE = /\b(?:in[\s_-]+progress|still[\s_-]+running|incomplete|timed[\s_-]*out|timeout|rate[\s_-]+limit(?:ed)?|(?:paused|throttled|blocked|failed|skipped|aborted|delayed|stopped)\s+(?:due\s+to|by|because\s+of)\s+rate[\s_-]+limit(?:ed|ing)?|quota[\s_-]+(?:exceeded|exhausted|reached|limit)|quota\s+(?:has\s+been\s+|was\s+|is\s+)?(?:exceeded|exhausted|reached|hit)|(?:exceeded|exhausted|out\s+of|insufficient)\s+(?:your\s+|the\s+|api\s+)?quota|reached\s+your\s+(?:\S+\s+){0,3}usage\s+limits?|usage[\s_-]+limits?[\s_-]+(?:reached|exceeded|hit)|resource_exhausted|too\s+many\s+requests|review\s+(?:was\s+|has\s+been\s+|is\s+)?(?:failed|aborted|skipped)|(?:failed|aborted|skipped)\s+review|(?:could\s+not|failed\s+to|unable\s+to)\s+(?:be\s+)?(?:complete|completed|finish|finished|review|reviewed)|not\s+completed)\b/i;
+const STRUCTURED_FAILURE_MARKER_RE = /\b(?:in[\s_-]+progress|still[\s_-]+running|incomplete|timed[\s_-]*out|timeout|rate[\s_-]+limit(?:ed)?|(?:paused|throttled|blocked|failed|skipped|aborted|delayed|stopped)\s+(?:due\s+to|by|because\s+of)\s+rate[\s_-]+limit(?:ed|ing)?|quota[\s_-]+(?:exceeded|exhausted|reached|limit)|quota\s+(?:has\s+been\s+|was\s+|is\s+)?(?:exceeded|exhausted|reached|hit)|(?:exceeded|exhausted|out\s+of|insufficient)\s+(?:your\s+|the\s+|api\s+)?quota|reached\s+your\s+(?:\S+\s+){0,3}usage\s+limits?|(?:usage|review|spend)[\s_-]+limits?[\s_-]+(?:was[\s_-]+)?(?:reached|exceeded|hit)|resource_exhausted|too\s+many\s+requests|review(?:[\s_-]+(?:status|state))?\s*[:=]\s*(?:failed|error|errored|aborted|skipped|cancelled|canceled|incomplete|pending|in[\s_-]+progress|timed[\s_-]*out)|review\s+(?:was\s+|has\s+been\s+|is\s+)?(?:failed|aborted|skipped|cancelled|canceled|paused|errored)|(?:failed|aborted|skipped|cancelled|canceled)\s+review|code\s+review\s+skipped|incremental\s+review\s+skipped|automat(?:ic|ed)\s+review\s+is\s+disabled|no\s+extra\s+usage\s+available|no\s+review\s+was\s+started|no\s+reviewable\s+files|an\s+error\s+occurred\s+while\s+(?:generating|performing)\s+(?:the\s+|this\s+)?(?:code\s+)?review|copilot\s+(?:was\s+)?unable\s+to\s+(?:complete\s+|perform\s+|generate\s+)?review|copilot\s+reviewed\s+0\s+out\s+of\s+\d+\s+changed\s+files|(?:could\s+not|failed\s+to|unable\s+to)\s+(?:be\s+)?(?:complete|completed|finish|finished|perform|generate|review|reviewed)|not\s+completed)\b/i;
 
 function hasVendorSummaryComment(text: string): boolean {
   let idx = 0;
@@ -2096,18 +2322,57 @@ function extractSingleReviewLatchReceiptLine(body: string): { line: string; json
   let fenceLen = 0;
   let fenceMinContentCol = 0;
   let fenceMaxCloseIndent = 3;
-  const listContentCols: number[] = [];
-  const activeListCol = () => (listContentCols.length > 0 ? listContentCols[listContentCols.length - 1]! : 0);
+  const listContentCols: ListColEntry[] = [];
+  const activeListCol = () => (listContentCols.length > 0 ? listContentCols[listContentCols.length - 1]!.col : 0);
   // 分離 Layer 1 Type 2 頂層註解區塊與 Layer 2 原始 HTML 外溢之 HTML5 註解，防止一般 Markdown `-->`（被轉義為 `--&gt;`）誤關 HTML5 註解。
   let inType2CommentBlock = false;
   let inHtml5Comment = false;
   let inHtmlCodeBlock = false;
+  let inHtmlCodeBlockCloseRe: RegExp | null = null;
   let inParagraph = false;
   let inGfmTable = false;
   let gfmTableMinCol = 0;
   let hasMdP = false;
   let rawHtmlBlock: RawHtmlBlockState | null = null;
+  const bq = createBlockquoteTracker();
+  let bqScopeOpen = false;
   const containerState = createHtmlContainerScannerState();
+
+  const leaveBqScope = () => {
+    if (bqScopeOpen) {
+      closeBlockquoteContainerScope(containerState);
+      bqScopeOpen = false;
+    }
+    if (bq.fence !== null || bq.listCols.length > 0 || bq.depth !== 0 || bq.inType1Html || bq.rawHtml !== null) {
+      resetBlockquoteTracker(bq);
+    }
+  };
+
+  const scanSkippedBlockquoteLine = (rawBqLine: string, wasInFence: boolean) => {
+    if (wasInFence || bq.fence !== null) return;
+    const stripped = stripBlockquotePrefix(rawBqLine);
+    const content = stripped.content;
+    if (IS_BLANK_LINE(content)) {
+      clearNonQuotedPendingTag(containerState);
+      return;
+    }
+    if (!bqScopeOpen) {
+      pushTransientMarker(containerState, '__md_bq');
+      bqScopeOpen = true;
+    }
+    const isRawLine = bq.inType1Html || bq.rawHtml !== null || /^ {0,3}<!--/.test(content) || RAW_HTML_TYPE1_OPEN_RE.test(content) || detectRawHtmlBlockStart(content, true) !== null;
+    const commentRes = stripCommentsAndInlineCode(
+      content,
+      inHtml5Comment,
+      !isRawLine,
+      false,
+      containerState.pendingTag?.attrState ?? null,
+    );
+    if (isRawLine || inHtml5Comment) {
+      inHtml5Comment = commentRes.inComment;
+    }
+    scanHtmlContainers(commentRes.activeText, containerState, false, isRawLine);
+  };
 
   const updateListCols = (raw: string) => {
     const prev = listContentCols.length;
@@ -2159,8 +2424,9 @@ function extractSingleReviewLatchReceiptLine(body: string): { line: string; json
       );
       inHtml5Comment = commentResult.inComment;
       scanHtmlContainers(commentResult.activeText, containerState, false, true);
-      if (HTML_TYPE1_CLOSE_RE.test(rawLine)) {
+      if (inHtmlCodeBlockCloseRe !== null && inHtmlCodeBlockCloseRe.test(rawLine)) {
         inHtmlCodeBlock = false;
+        inHtmlCodeBlockCloseRe = null;
       }
       continue;
     }
@@ -2214,18 +2480,21 @@ function extractSingleReviewLatchReceiptLine(body: string): { line: string; json
       if (!resumed) {
         if (IS_BLANK_LINE(cur)) {
           leaveParagraph();
+          leaveBqScope();
+          updateListCols(cur);
           inGfmTable = false;
           clearNonQuotedPendingTag(containerState);
           break;
         }
         updateListCols(cur);
         const prevListCol = activeListCol();
-        const openFence = isOpeningFence(cur, prevListCol);
+        const openFence = isOpeningFence(cur, prevListCol, inParagraph);
         tableStartBeforePush = !inGfmTable ? isGfmTableStart(cur, lines[lineIdx + 1], prevListCol, inParagraph) : null;
         // 與 activeMarkdownLines 同步：先推入同列清單標記內容欄，再跳進 openFence 避免第二次圍欄遺失清單欄寬。
         pushListCols(cur);
         if (openFence) {
           leaveParagraph();
+          leaveBqScope();
           inGfmTable = false;
           fenceChar = openFence.ch;
           fenceLen = openFence.len;
@@ -2238,8 +2507,12 @@ function extractSingleReviewLatchReceiptLine(body: string): { line: string; json
         if (isQuote) {
           leaveParagraph();
           inGfmTable = false;
+          const wasInFence = bq.fence !== null;
+          processBlockquoteLine(bq, cur, true);
+          scanSkippedBlockquoteLine(cur, wasInFence);
           break;
         }
+        leaveBqScope();
         if ((isIndented || isListIndentedCodeLine(cur, prevListCol)) && !inParagraph) {
           inGfmTable = false;
           break;
@@ -2256,8 +2529,10 @@ function extractSingleReviewLatchReceiptLine(body: string): { line: string; json
           );
           inHtml5Comment = commentResult.inComment;
           scanHtmlContainers(commentResult.activeText, containerState, false, true);
-          if (!HTML_TYPE1_CLOSE_RE.test(cur)) {
+          const blockCloseRe = type1CloseReForOpenLine(cur);
+          if (blockCloseRe === null || !blockCloseRe.test(cur)) {
             inHtmlCodeBlock = true;
+            inHtmlCodeBlockCloseRe = blockCloseRe;
           }
           break;
         }
@@ -2349,13 +2624,17 @@ function extractSingleReviewLatchReceiptLine(body: string): { line: string; json
       const commentResult = stripCommentsAndInlineCode(
         cur,
         false,
-        true,
+        !resumed,
         false,
         containerState.pendingTag?.attrState ?? null,
       );
+      if (resumed) {
+        // Type 2 註解閉合後的同行尾端（如 `<!-- ok --> <!--`）屬原始 HTML 輸出，未閉合 `<!--` 須持續開啟 HTML5 註解。
+        inHtml5Comment = commentResult.inComment;
+      }
       if (inGfmTable) {
         pushTransientMarker(containerState, '__md_table');
-        scanHtmlContainers(commentResult.activeText, containerState, false, false);
+        scanHtmlContainers(commentResult.activeText, containerState, false, resumed);
         popTransientMarker(containerState, '__md_table');
         leaveParagraph();
       } else {
@@ -2363,7 +2642,7 @@ function extractSingleReviewLatchReceiptLine(body: string): { line: string; json
           pushTransientMarker(containerState, '__md_p');
           hasMdP = true;
         }
-        scanHtmlContainers(commentResult.activeText, containerState, false, false);
+        scanHtmlContainers(commentResult.activeText, containerState, false, resumed);
         const staysInParagraph = !isParagraphInterruptingBlock(cur, activeListCol())
           && !SETEXT_UNDERLINE_RE.test(cur)
           && !EMPTY_LIST_ITEM_RE.test(cur);
@@ -2546,6 +2825,70 @@ function stripInlineHtmlTags(text: string): string {
   return out;
 }
 
+const NAMED_HTML_ENTITIES: Readonly<Record<string, string>> = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  nbsp: ' ',
+  tab: '\t',
+  newline: '\n',
+  colon: ':',
+  semi: ';',
+  comma: ',',
+  period: '.',
+  excl: '!',
+  num: '#',
+  lowbar: '_',
+  hyphen: '-',
+  dash: '-',
+  ndash: '–',
+  mdash: '—',
+  equals: '=',
+  verbar: '|',
+  sol: '/',
+  bsol: '\\',
+  ast: '*',
+  lpar: '(',
+  rpar: ')',
+  lsqb: '[',
+  rsqb: ']',
+  lcub: '{',
+  rcub: '}',
+  zerowidthspace: '\u200b',
+};
+
+// 線性時間解碼十進位、十六進位與常見 HTML5 命名實體，防止以 `Rate li&#109;it` 或 `Unresolved find&#105;ngs: 2` 逃避失敗關鍵字偵測。
+function decodeHtmlCharRefs(text: string): string {
+  if (!text.includes('&')) return text;
+  return text.replace(/&(?:#(\d{1,7})|#[xX]([0-9a-fA-F]{1,6})|([A-Za-z][A-Za-z0-9]{1,31}));/g, (full, dec?: string, hex?: string, named?: string) => {
+    if (dec !== undefined || hex !== undefined) {
+      const cp = dec !== undefined ? Number.parseInt(dec, 10) : Number.parseInt(hex!, 16);
+      if (!Number.isFinite(cp) || cp <= 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+        return '\ufffd';
+      }
+      return String.fromCodePoint(cp);
+    }
+    const mapped = NAMED_HTML_ENTITIES[named!.toLowerCase()];
+    return mapped ?? full;
+  });
+}
+
+function normalizeCellVariants(cell: string): string[] {
+  const collapsed = stripInvisible(cell);
+  const spaced = cell.replace(INVISIBLE_RE, ' ');
+  const out: string[] = [];
+  for (const base of collapsed === spaced ? [collapsed] : [collapsed, spaced]) {
+    const decoded = decodeHtmlCharRefs(stripInlineHtmlTags(base));
+    const v1 = stripInlineEmphasis(stripInvisible(decoded)).trim();
+    const v2 = stripInlineEmphasis(decoded.replace(INVISIBLE_RE, ' ')).trim();
+    if (!out.includes(v1)) out.push(v1);
+    if (!out.includes(v2)) out.push(v2);
+  }
+  return out;
+}
+
 function stripInlineEmphasis(text: string): string {
   // 凡非英數邊界旁的 `_` 均視為 CommonMark 強調底線（涵蓋 `>`、`|`、`:`、emoji 等），同時保留詞中底線（如 `unresolved_findings`、`in_progress`）。
   return text
@@ -2559,9 +2902,82 @@ function isZeroValueToken(rawValue: string): boolean {
   return normalized === '0' || normalized === 'none';
 }
 
-function hasUnresolvedProseMarker(text: string): boolean {
+const TABLE_ZERO_REQUIRED_HEADER_RE = new RegExp(
+  `\\b(?:unresolved(?:\\s+${UNRESOLVED_QUALIFIER}${UNRESOLVED_PROSE_NOUN}s?)?|(?:blocking|actionable|open)\\s+${UNRESOLVED_PROSE_NOUN}s?(?:\\s+posted)?)\\b`,
+  'i',
+);
+
+// 檢查 GFM 表格中的計數欄位（如 `| Status | Unresolved findings |\n| --- | --- |\n| Completed | 0 |`）：
+// 若任一資料列對應欄位不為 0／none 即直接判失敗；若所有資料列（至少一列）皆為 0／none，則遮蔽該表頭欄文字以免誤觸後續純文字 kv 比對。
+function inspectAndMaskCleanGfmCountTables(text: string): { hasNonZeroTableCell: boolean; maskedText: string } {
+  if (!text.includes('|') || !text.includes('\n')) {
+    return { hasNonZeroTableCell: false, maskedText: text };
+  }
+  const lines = text.split('\n');
+  let i = 0;
+  let changed = false;
+  while (i + 1 < lines.length) {
+    const start = isGfmTableStart(lines[i]!, lines[i + 1], 0, false);
+    if (start === null) {
+      i++;
+      continue;
+    }
+    const headerCells = splitGfmTableRowCells(lines[i]!, false);
+    if (!headerCells || headerCells.length === 0) {
+      i++;
+      continue;
+    }
+    const trackedCols: number[] = [];
+    for (let c = 0; c < headerCells.length; c++) {
+      if (TABLE_ZERO_REQUIRED_HEADER_RE.test(headerCells[c]!)) {
+        trackedCols.push(c);
+      }
+    }
+    let bodyEnd = i + 2;
+    const bodyRows: string[][] = [];
+    while (bodyEnd < lines.length) {
+      const rowLine = lines[bodyEnd]!;
+      if (
+        IS_BLANK_LINE(rowLine)
+        || isBlockquoteLine(rowLine)
+        || isParagraphInterruptingBlock(rowLine, 0)
+        || hasAnyListItemAt(rowLine, 0)
+      ) {
+        break;
+      }
+      const cells = splitGfmTableRowCells(rowLine, false);
+      if (!cells) break;
+      bodyRows.push(cells);
+      bodyEnd++;
+    }
+    if (trackedCols.length > 0 && bodyRows.length > 0) {
+      for (const rowCells of bodyRows) {
+        for (const colIdx of trackedCols) {
+          const val = (rowCells[colIdx] ?? '').trim();
+          if (!val || !isZeroValueToken(val)) {
+            return { hasNonZeroTableCell: true, maskedText: text };
+          }
+        }
+      }
+      // 所有資料列的計數欄均為明確 0／none，將該計數表頭欄替換為中性占位避免 `Unresolved findings |` 誤觸 kvRe。
+      const maskedHeader = headerCells.map((cell, idx) => (trackedCols.includes(idx) ? 'Count' : cell));
+      lines[i] = `| ${maskedHeader.join(' | ')} |`;
+      changed = true;
+    }
+    i = bodyEnd;
+  }
+  return { hasNonZeroTableCell: false, maskedText: changed ? lines.join('\n') : text };
+}
+
+function hasUnresolvedProseMarker(rawText: string): boolean {
+  const tableCheck = inspectAndMaskCleanGfmCountTables(rawText);
+  if (tableCheck.hasNonZeroTableCell) return true;
+  const text = tableCheck.maskedText;
   if (new RegExp(`${POSITIVE_DECIMAL_RE}\\s+unresolved\\b`, 'i').test(text)) return true;
   if (new RegExp(`${POSITIVE_DECIMAL_RE}\\s+${UNRESOLVED_QUALIFIER}${UNRESOLVED_PROSE_NOUN}s?\\s+unresolved\\b`, 'i').test(text)) {
+    return true;
+  }
+  if (new RegExp(`${POSITIVE_DECIMAL_RE}\\s+(?:blocking|actionable|open)\\s+${UNRESOLVED_PROSE_NOUN}s?\\b`, 'i').test(text)) {
     return true;
   }
   const unresolvedFieldRe = /["']?\bunresolved_findings["']?\s*[:=]\s*([^\s}]+)/gi;
@@ -2571,6 +2987,22 @@ function hasUnresolvedProseMarker(text: string): boolean {
   }
   if (/["']?\bhas_unresolved_findings["']?\s*[:=]\s*["']?(?:true|yes|1)\b/i.test(text)) return true;
   if (/\bhas\s+unresolved\b/i.test(text)) return true;
+  // 偵測「Findings are unresolved / Issues remain unresolved / Review is unresolved」等連綴動詞句型，同時排除明確否定或 0 計數前綴。
+  const linkingUnresolvedRe = /\b(?:is|are|was|were|be|been|being|remain|remains|remained|stay|stays|stayed|still)\s+unresolved\b/gi;
+  let linkMatch: RegExpExecArray | null;
+  while ((linkMatch = linkingUnresolvedRe.exec(text)) !== null) {
+    const lineStart = text.lastIndexOf('\n', linkMatch.index) + 1;
+    const beforeClause = text.slice(Math.max(lineStart, linkMatch.index - 48), linkMatch.index);
+    const clause = beforeClause.slice(Math.max(beforeClause.lastIndexOf('.'), beforeClause.lastIndexOf(';'), beforeClause.lastIndexOf('!')) + 1);
+    if (/(?:^|[^\w.,])(?:not|no|none|neither|without|zero|(?<![\d.,])0)\b/i.test(clause)) continue;
+    return true;
+  }
+  // 偵測非零的 `Blocking issues: 1`、`Actionable comments posted: 2`、`Open issues: 3` 等業者計數橫幅。
+  const severityKvRe = new RegExp(`\\b(?:blocking|actionable|open)\\s+${UNRESOLVED_PROSE_NOUN}s?(?:\\s+posted)?[ \\t]*[:=|][ \\t]*(?:\\n[ \\t]*)?([^\\s|]+)`, 'gi');
+  let sevMatch: RegExpExecArray | null;
+  while ((sevMatch = severityKvRe.exec(text)) !== null) {
+    if (!isZeroValueToken(sevMatch[1]!)) return true;
+  }
   // 先擷取 `unresolved [qualifier] [noun] [:|=|｜]` 後的實際數值再判定，避免 `0,1`／`0.1`／`01` 混過且容許句尾 `0.`。
   const kvRe = new RegExp(`\\bunresolved(?:\\s+${UNRESOLVED_QUALIFIER}${UNRESOLVED_PROSE_NOUN}s?\\b)?[ \\t]*[:=|][ \\t]*(?:\\n[ \\t]*)?([^\\s|]+)`, 'gi');
   let m: RegExpExecArray | null;
@@ -2593,22 +3025,32 @@ function hasUnresolvedProseMarker(text: string): boolean {
 }
 
 function hasStructuredFailureMarkerSinglePass(text: string): boolean {
-  return STRUCTURED_FAILURE_MARKER_RE.test(text) || hasUnresolvedProseMarker(text);
+  return STRUCTURED_FAILURE_MARKER_RE.test(text)
+    || hasUnresolvedProseMarker(text)
+    || isGeminiFailure(text)
+    || isCodeRabbitFailure(text)
+    || isClaudeFailure(text)
+    || isCopilotFailure(text);
 }
 
 function hasStructuredFailureMarker(text: string): boolean {
-  // 同時掃描「刪除隱形字元」與「隱形字元轉空白」兩種正規化版本，並依序正規化行內 HTML 標籤與強調符號，
-  // 避免 `**Unresolved findings:** 0` 誤判，亦防止 `Review <strong>failed</strong>.` 或 `Unresolved <strong>findings</strong>: 2` 漏判。
+  // 同時掃描「刪除隱形字元」與「隱形字元轉空白」兩種正規化版本，依序剝除行內 HTML 標籤、解碼 HTML 字元實體（含十進位／十六進位／命名實體），
+  // 並再次剝除實體解碼後產生的隱形字元與強調符號，兼顧 `**Unresolved findings:** 0` 不誤判與 `Rate li&#109;it`／`Unresolved find&#105;ngs: 2` 必被攔截。
   const collapsed = stripInvisible(text);
   const spaced = text.replace(INVISIBLE_RE, ' ');
   for (const variant of collapsed === spaced ? [collapsed] : [collapsed, spaced]) {
-    if (hasStructuredFailureMarkerSinglePass(stripInlineEmphasis(stripInlineHtmlTags(variant)))) return true;
+    const decoded = decodeHtmlCharRefs(stripInlineHtmlTags(variant));
+    const dCollapsed = stripInvisible(decoded);
+    const dSpaced = decoded.replace(INVISIBLE_RE, ' ');
+    for (const finalVariant of dCollapsed === dSpaced ? [dCollapsed] : [dCollapsed, dSpaced]) {
+      if (hasStructuredFailureMarkerSinglePass(stripInlineEmphasis(finalVariant))) return true;
+    }
   }
   return false;
 }
 
 // 專用於負向業者註解失敗檢查：記錄圍欄開啟時的引用深度（避免 `> ``` ` 外溢或頂層圍欄被 `> ``` ` 誤關），
-// 並在區塊邊界（引用深度變化、標題、清單、HTML 區塊與 GFM 表格）切斷段落，同時完整擷取引用列、`--!>` 驟閉與 EOF 未閉合註解。
+// 並在 CommonMark 段落中斷邊界（引用深度變化、標題、可中斷清單、圍欄、HTML 區塊與 GFM 表格）切斷段落，同時完整擷取引用列、`--!>` 驟閉與 EOF 未閉合註解。
 function scanActiveVendorComments(normalized: string): string[] {
   const workLines = normalized.split('\n');
   const comments: string[] = [];
@@ -2617,8 +3059,8 @@ function scanActiveVendorComments(normalized: string): string[] {
   let fenceMinContentCol = 0;
   let fenceMaxCloseIndent = 3;
   let fenceDepth = 0;
-  const listContentCols: number[] = [];
-  const activeListCol = () => (listContentCols.length > 0 ? listContentCols[listContentCols.length - 1]! : 0);
+  const listContentCols: ListColEntry[] = [];
+  const activeListCol = () => (listContentCols.length > 0 ? listContentCols[listContentCols.length - 1]!.col : 0);
   let inHtmlComment = false;
   let inGfmTable = false;
   let currentComment = '';
@@ -2634,13 +3076,12 @@ function scanActiveVendorComments(normalized: string): string[] {
 
   const isVendorBlockBoundary = (line: string, nextLine: string | undefined) =>
     IS_BLANK_LINE(line)
-    || isOpeningFence(line, activeListCol()) !== null
+    || isOpeningFence(line, activeListCol(), true) !== null
     || isSingleLineVendorBlock(line)
-    || hasAnyListItemAt(line, 0)
-    || hasAnyListItemAt(line, activeListCol())
+    || isParagraphInterruptingBlock(line, activeListCol())
     || /^ {0,3}<!--/.test(line)
     || HTML_BLOCK_OPENER_RE.test(line)
-    || isGfmTableStart(line, nextLine, activeListCol(), false) !== null;
+    || isGfmTableStart(line, nextLine, activeListCol(), true) !== null;
 
   let idx = 0;
   while (idx < workLines.length) {
@@ -2698,6 +3139,7 @@ function scanActiveVendorComments(normalized: string): string[] {
 
     if (!resumed) {
       if (IS_BLANK_LINE(cur)) {
+        popDedentedListCols(cur, listContentCols);
         inGfmTable = false;
         idx++;
         continue;
@@ -2785,6 +3227,46 @@ function scanActiveVendorComments(normalized: string): string[] {
   return comments;
 }
 
+function isVendorFailureComment(comment: string, requireVendorMarker = false): boolean {
+  const cCollapsed = stripInvisible(comment);
+  const cSpaced = comment.replace(INVISIBLE_RE, ' ');
+  if (
+    /review[-_ ]state:/i.test(cCollapsed)
+    || /review[-_ ]state:/i.test(cSpaced)
+    || /code-review-skipped(?:-automatic)?/i.test(cCollapsed)
+    || /code-review-skipped(?:-automatic)?/i.test(cSpaced)
+    || hasIncompleteCodeRabbitPublication(cCollapsed)
+  ) {
+    return true;
+  }
+  if (
+    requireVendorMarker
+    && !VENDOR_MARKER_TEXT_RE.test(cCollapsed)
+    && !VENDOR_MARKER_TEXT_RE.test(cSpaced)
+  ) {
+    return false;
+  }
+  return hasStructuredFailureMarker(comment);
+}
+
+// 檢查有效（非程式碼區塊／行內程式碼範例）HTML 註解是否夾帶衝突的業者失敗／略過／進行中／不完整發佈標記；
+// 僅針對已通過驗證的收據本身（每條至多豁免一次）放行，並要求帶業者或狀態標記，避免普通非業者 HTML 註解誤判。
+function hasConflictingVendorFailureComment(body: string, exemptComments: readonly string[] = []): boolean {
+  const normalized = body.replace(/\r\n?/g, '\n');
+  const activeComments = scanActiveVendorComments(normalized);
+  const remainingExempt = exemptComments.map((c) => c.trim());
+  for (const comment of activeComments) {
+    const trimmed = comment.trim();
+    const exemptIdx = remainingExempt.indexOf(trimmed);
+    if (exemptIdx !== -1) {
+      remainingExempt.splice(exemptIdx, 1);
+      continue;
+    }
+    if (isVendorFailureComment(comment, true)) return true;
+  }
+  return false;
+}
+
 function hasActiveProseFailure(body: string): boolean {
   const normalized = body.replace(/\r\n?/g, '\n');
   const activeProse = activeMarkdownLines(normalized, {
@@ -2859,8 +3341,9 @@ export function completedReviewLatchSummary(body: string): StructuredReviewRecei
   const outsideCommit = extractReviewedCommitFromLines(visibleOutsideContainers, true);
   if (outsideCommit === null || outsideCommit !== visibleCommit) return null;
 
-  // 檢查有效正文（排除圍欄程式碼與 HTML 註解，保留引用區塊與一般文字）不含速率限制、額度耗盡、未完成或未解意見警示。
+  // 檢查有效正文與非本身之有效 HTML 註解不含速率限制、額度耗盡、未完成、未解意見或衝突業者狀態標記。
   if (hasActiveProseFailure(body)) return null;
+  if (hasConflictingVendorFailureComment(body, [candidate.line])) return null;
 
   return {
     schemaVersion: 1,
@@ -2885,15 +3368,7 @@ export function isStructuredSummary(body: string): boolean {
     VENDOR_MARKER_TEXT_RE.test(stripInvisible(comment)) || VENDOR_MARKER_TEXT_RE.test(comment.replace(INVISIBLE_RE, ' ')),
   );
   if (!hasActiveVendorMarker) return false;
-  if (activeComments.some((comment) => {
-    const cCollapsed = stripInvisible(comment);
-    const cSpaced = comment.replace(INVISIBLE_RE, ' ');
-    return /review[-_ ]state:/i.test(cCollapsed)
-      || /review[-_ ]state:/i.test(cSpaced)
-      || /code-review-skipped(?:-automatic)?/i.test(cCollapsed)
-      || /code-review-skipped(?:-automatic)?/i.test(cSpaced)
-      || hasStructuredFailureMarker(comment);
-  })) {
+  if (activeComments.some((comment) => isVendorFailureComment(comment))) {
     return true;
   }
   const activeProse = activeMarkdownLines(normalized, {
@@ -2915,17 +3390,41 @@ export function completedStructuredSummary(body: string): CompletedStructuredSum
     if (BIDI_CONTROL_RE.test(body)) return null;
     const codex = completedCodexSummary(body);
     if (!codex) return null;
-    // 若 Security Review 表格列明示失敗、略過、中止或仍執行中，即便 JSON 欄位宣稱完成仍必須拒收；
-    // 啟用 splitLeadingPipeLines 確保未閉合反引號不會跨表格列吞噬 Security Review 列。
-    const securityRows = activeMarkdownLines(body.split('\n').slice(2).join('\n'), { splitLeadingPipeLines: true })
-      .filter((line) => /^\|[^|]*\*\*Security Review\*\*[^|]*\|/i.test(line));
-    for (const row of securityRows) {
-      const statusCell = row.split('|')[2] ?? '';
-      if (/❌|⚠️|\b(?:failed|error|skipped|aborted|in[\s_-]+progress|pending|incomplete|timed[\s_-]*out)\b/i.test(statusCell)) {
+    const lines = body.split('\n');
+    const afterHeader = lines.slice(2).join('\n');
+    // 結構化模式要求 Codex 的 Code Review 完成列必須位於折疊／程式碼容器（`<details>`、`<code>` 等）外部，同時維持既有 `codex` 模式獨立不變。
+    const outsideContainerLines = activeMarkdownLines(afterHeader, {
+      stripQuotesAndIndent: true,
+      stripInlineCode: true,
+      stripHtmlContainers: true,
+      splitLeadingPipeLines: true,
+    });
+    let validOutsideCodeReviewRows = 0;
+    for (const line of outsideContainerLines) {
+      const cells = splitGfmTableRowCells(line, true);
+      if (!cells || cells.length < 3) continue;
+      if (!normalizeCellVariants(cells[0]!).some((v) => /\bcode\s+review\b/i.test(v))) continue;
+      const completed = /^\s*✅ \*\*Completed\*\* <relative-time>([^<]+)<\/relative-time>\s*$/.exec(cells[1]!);
+      const shortSha = /^\s*`([0-9a-f]{7,40})`\s*$/i.exec(cells[2]!)?.[1];
+      const at = validIsoTime(completed?.[1]);
+      if (at === codex.at && shortSha !== undefined && codex.sha.startsWith(shortSha.toLowerCase())) {
+        validOutsideCodeReviewRows++;
+      }
+    }
+    if (validOutsideCodeReviewRows !== 1) return null;
+    // 若 Security Review 表格列明示失敗、略過、中止或仍執行中（含前導空白、跳脫管線、隱形字元、行內 HTML 或強調排版），即便 JSON 欄位宣稱完成仍必須拒收。
+    const activeLines = activeMarkdownLines(afterHeader, { splitLeadingPipeLines: true });
+    for (const row of activeLines) {
+      const cells = splitGfmTableRowCells(row, true);
+      if (!cells || cells.length < 2) continue;
+      if (!normalizeCellVariants(cells[0]!).some((v) => /\bsecurity\s+review\b/i.test(v))) continue;
+      const statusVariants = normalizeCellVariants(cells[1]!);
+      if (statusVariants.some((s) => /❌|⚠️|\b(?:failed|error|skipped|aborted|in[\s_-]+progress|pending|incomplete|timed[\s_-]*out)\b/i.test(s))) {
         return null;
       }
     }
     if (hasActiveProseFailure(body)) return null;
+    if (hasConflictingVendorFailureComment(body, [CODEX_SUMMARY_MARKER, lines[1] ?? ''])) return null;
     return { format: 'codex-v1', provider: 'codex', sha: codex.sha, at: codex.at };
   }
   if (isReviewLatchSummary(body)) {

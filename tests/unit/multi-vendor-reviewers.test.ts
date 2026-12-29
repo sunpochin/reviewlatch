@@ -1134,4 +1134,172 @@ describe('Round 4 hardening: list-item fence phase inversion, Type 1 multi-line 
       expect(completedReviewLatchSummary(stillHidden)).toBeNull();
     }
   });
+
+  test('72. tracks list content column on same-line list-item fences (- ```) to prevent two-way fence phase inversion', () => {
+    const short = HEAD.slice(0, 7);
+    const commitLine = `**Reviewed commit:** \`${short}\``;
+    const rawReceipt = receiptBody({}, { commitLine: '' });
+
+    // 方向 A：清單同列圍欄結束後再開第二個清單圍欄，第 0 欄新圍欄不可被誤判成閉合第二個圍欄而放行隱藏收據
+    const hiddenInTopLevelFence = [
+      '- ```',
+      '  ```',
+      '  ```',
+      '```',
+      rawReceipt,
+      commitLine,
+      '```',
+    ].join('\n');
+    expect(completedReviewLatchSummary(hiddenInTopLevelFence)).toBeNull();
+
+    // 方向 B：清單內第二個圍欄由 4 空白 `    ```` 正常關閉後，後方可見失敗橫幅必須被偵測
+    const visibleFailureAfterSecondListFence = [
+      rawReceipt,
+      commitLine,
+      '- ```',
+      '  ```',
+      '  ```',
+      '    ```',
+      '⚠️ Rate limit exceeded! 3 unresolved findings!',
+    ].join('\n');
+    expect(completedReviewLatchSummary(visibleFailureAfterSecondListFence)).toBeNull();
+    expect(completedStructuredSummary(`${codexSummary(HEAD)}\n- \`\`\`\n  \`\`\`\n  \`\`\`\n    \`\`\`\n⚠️ Rate limit exceeded!`)).toBeNull();
+  });
+
+  test('73. stops unmatched backticks at CommonMark block boundaries and GFM pipe-table rows so failure banners and Codex Security rows cannot be swallowed', () => {
+    for (const badFooter of [
+      'Note: `foo\n> [!WARNING]\n> Rate limit exceeded! 3 unresolved findings.\n> Run `/review` to retry.',
+      'Note: `foo\n## ⚠️ Rate limit exceeded!\nReview failed on `src/gate.ts`.',
+      '- Checked `foo\n- ⚠️ Rate limit exceeded! 2 unresolved findings in `src/gate.ts`.',
+      '## Checked `foo\n⚠️ Rate limit exceeded on `src/gate.ts`!',
+      'Note: `foo\n<div>⚠️ Rate limit exceeded `bar`</div>',
+      'Note: `foo\n<pre>⚠️ Rate limit exceeded `bar`</pre>',
+      'Col1 | Col2\n--- | ---\nOK | Checked `foo\nFail | Rate limit exceeded `bar`',
+      '<span data-x=a`b>ok `</span>\nReview failed `c`',
+    ]) {
+      expect(completedReviewLatchSummary(receiptBody({}, { footer: badFooter }))).toBeNull();
+    }
+
+    // Codex Security Review 失敗表格列不可被前一行未閉合反引號吞噬
+    const codexWithSwallowedSecurityRow = [
+      '<!-- codex-pull-request-review-summary -->',
+      `<!-- codex-review-state:v1 {"code_review":{"status":"completed","commit_sha":"${HEAD}","has_any_findings":false,"has_unresolved_findings":false},"security_review":null} -->`,
+      `| 📝 **Code Review** | ✅ **Completed** <relative-time datetime="2026-01-02T01:00:00.000Z">2026-01-02T01:00:00.000Z</relative-time> | \`${HEAD.slice(0, 7)}\` | Checked \`foo |`,
+      `| 🔒 **Security Review** | ❌ **Failed** | \`${HEAD.slice(0, 7)}\` | See logs \`bar\` |`,
+    ].join('\n');
+    expect(completedStructuredSummary(codexWithSwallowedSecurityRow)).toBeNull();
+  });
+
+  test('74. enforces CommonMark § 6.6 inline closing-tag semantics outside raw HTML blocks to prevent <details> escapes', () => {
+    const short = HEAD.slice(0, 7);
+    const commitLine = `**Reviewed commit:** \`${short}\``;
+    const rawReceipt = receiptBody({}, { commitLine: '' });
+
+    for (const escaped of [
+      `<details>\n<summary>Click to expand</summary>\n\nHidden </details x>\n\n${rawReceipt}\n${commitLine}\n\n</details>`,
+      `<details>\n<summary>Click to expand</summary>\n\nHidden </details/>\n\n${rawReceipt}\n${commitLine}\n\n</details>`,
+      `<details>\n<summary>Click to expand</summary>\n\nHidden </details\n# >\n\n${rawReceipt}\n${commitLine}\n\n</details>`,
+      `${rawReceipt}\n<details>\n<summary>Click to expand</summary>\n\nHidden </details\n>\n\n${commitLine}\n\n</details>`,
+    ]) {
+      expect(completedReviewLatchSummary(escaped)).toBeNull();
+    }
+  });
+
+  test('75. respects HTML5 table scope boundaries and special-category elements above <rp> in container stack tracking', () => {
+    const short = HEAD.slice(0, 7);
+    const commitLine = `**Reviewed commit:** \`${short}\``;
+    const rawReceipt = receiptBody({}, { commitLine: '' });
+
+    const tableScopeEscape = [
+      '<details>',
+      '<summary>Click to expand</summary>',
+      '<table><tr><td>',
+      '</details>',
+      '',
+      rawReceipt,
+      commitLine,
+      '',
+      '</td></tr></table>',
+      '</details>',
+    ].join('\n');
+    expect(completedReviewLatchSummary(tableScopeEscape)).toBeNull();
+
+    const rpSpecialEscape = [
+      rawReceipt,
+      '<ruby>Looks clean<rp><div></rp>',
+      '',
+      commitLine,
+      '',
+      '</div></rp></ruby>',
+    ].join('\n');
+    expect(completedReviewLatchSummary(rpSpecialEscape)).toBeNull();
+
+    // 正常閉合的表格與 <rp> 容器後之合法收據仍須通過
+    const validWithTableAndRp = [
+      '<details>',
+      '<summary>Summary table</summary>',
+      '<table><tr><td>OK</td></tr></table>',
+      '</details>',
+      '<ruby>OK<rp>(</rp><rt>ok</rt><rp>)</rp></ruby>',
+      '',
+      rawReceipt,
+      commitLine,
+    ].join('\n');
+    expect(completedReviewLatchSummary(validWithTableAndRp)?.commit_sha).toBe(HEAD);
+  });
+
+  test('76. runs in linear time on pathological long digit runs and repeated unclosed <a tokens', () => {
+    const digitsInput = `<!-- claude-code-review -->\n0${'1'.repeat(20_000)}!`;
+    const t0 = performance.now();
+    expect(isStructuredSummary(digitsInput)).toBe(false);
+    expect(performance.now() - t0).toBeLessThan(250);
+
+    const openTagInput = `<!-- claude-code-review -->\n${'<a '.repeat(10_000)}`;
+    const t1 = performance.now();
+    expect(isStructuredSummary(openTagInput)).toBe(false);
+    expect(performance.now() - t1).toBeLessThan(250);
+  });
+
+  test('77. avoids false-failing APPROVED vendor reviews with inline/fenced failure identifiers while catching CRLF tilde-fence and comment-embedded failures', () => {
+    const p = structuredPolicy(['claude-bot[bot]'], 1);
+
+    for (const cleanBody of [
+      '<!-- claude-code-review -->\nLGTM! Added regression test for `timeout` in `fetchClient`.',
+      '<!-- claude-code-review -->\n```ts\nconst timeout = 5000;\n// <!-- timeout -->\n```\nLGTM!',
+    ]) {
+      expect(isStructuredSummary(cleanBody)).toBe(false);
+      const s = snapshot();
+      s.reviews = [{ login: 'claude-bot[bot]', state: 'APPROVED', commit: HEAD, body: cleanBody, at: '2026-01-02T01:00:00.000Z' }];
+      expect(evaluate(s, p, { purpose: 'review' }).ready).toBe(true);
+    }
+
+    // CRLF 搭配波浪圍欄與行內註解切分失敗橫幅，以及註解內嵌狀態皆須判定為異常摘要
+    expect(isStructuredSummary('<!-- gemini-code-assist -->\r\n~~~ts\r\n`x\r\n~~~\r\nRate <!-- note --> limit! `y`')).toBe(true);
+    expect(isStructuredSummary('<!-- claude-code-review: in_progress -->\nWorking...')).toBe(true);
+    expect(isStructuredSummary('<!-- code-review-skipped-automatic -->\nSkipping.')).toBe(true);
+  });
+
+  test('78. supports 4-space indented inline paragraph-continuation close tags and blocks UNKNOWN_COMMIT_SHA in currentReviewers', () => {
+    const short = HEAD.slice(0, 7);
+    const commitLine = `**Reviewed commit:** \`${short}\``;
+    const rawReceipt = receiptBody({}, { commitLine: '' });
+
+    const indentedContinuationClose = `<code>sample\n</code\n    >\n\n${rawReceipt}\n${commitLine}`;
+    expect(completedReviewLatchSummary(indentedContinuationClose)?.commit_sha).toBe(HEAD);
+
+    const zeroSnap = snapshot();
+    zeroSnap.head = '0'.repeat(40);
+    zeroSnap.reviews = [{
+      login: 'human-reviewer',
+      state: 'APPROVED',
+      commit: '0'.repeat(40),
+      body: 'LGTM',
+      at: '2026-01-02T01:00:00.000Z',
+    }];
+    expect(currentReviewers(zeroSnap, structuredPolicy(['human-reviewer'], 1))).toEqual([]);
+    expect(currentReviewers(zeroSnap, {
+      ...structuredPolicy(['human-reviewer'], 1),
+      review: { kind: 'approval', reviewers: ['human-reviewer'], minimum: 1 },
+    })).toEqual([]);
+  });
 });

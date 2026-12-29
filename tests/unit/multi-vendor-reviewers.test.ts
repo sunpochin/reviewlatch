@@ -9,6 +9,7 @@ import {
   evaluate,
   isReviewLatchSummary,
   isStructuredSummary,
+  parseClaudeReview,
   parsePolicy,
   reviewedCommit,
   structuredReviewedCommit,
@@ -1463,5 +1464,89 @@ describe('Round 4 hardening: list-item fence phase inversion, Type 1 multi-line 
       s.reviews = [{ login: 'claude-bot[bot]', state: 'APPROVED', commit: HEAD, body: cleanBody, at: '2026-01-02T01:00:00.000Z' }];
       expect(evaluate(s, p, { purpose: 'review' }).ready).toBe(true);
     }
+  });
+
+  test('85. handles list-item GFM tables, pipeless == table rows, and non-1. ordered list table exits', () => {
+    const short = HEAD.slice(0, 7);
+    const commitLine = `**Reviewed commit:** \`${short}\``;
+    const rawReceipt = receiptBody({}, { commitLine: '' });
+
+    // 清單項內 GFM 表格之無管線失敗橫幅與 </details> 逃逸皆須攔截
+    expect(completedReviewLatchSummary(`${rawReceipt}\n${commitLine}\n- | Note |\n  | --- |\n  Checked \`foo\n  Rate limit exceeded \`bar\``)).toBeNull();
+    expect(isStructuredSummary('<!-- claude-code-review -->\n- | Check |\n  | --- |\n  Checked `foo\n  Rate limit exceeded `bar`')).toBe(true);
+    expect(completedReviewLatchSummary(`<details>\n\n- | col |\n  | --- |\n  | </details> |\n\n${rawReceipt}\n${commitLine}`)).toBeNull();
+
+    // 表格內 pipeless `==` 不可觸發 Setext 提前退出表格而放行 `| </details> |`
+    expect(completedReviewLatchSummary(`${commitLine}\n\n<details>\n\n| col |\n| --- |\n==\n| </details> |\n\n${rawReceipt}\n</details>`)).toBeNull();
+
+    // 非 `1.` 有序清單項（`2. `）會結束 GFM 表格，使後續多行行內程式碼保持完整不被切開
+    expect(completedReviewLatchSummary(`${rawReceipt}\n| col |\n| --- |\n2. Example: \`\`foo\n${commitLine} \`\``)).toBeNull();
+  });
+
+  test('86. preserves active paragraphs across non-interrupting lines and rejects CommonMark §5.2 5-space list indented code', () => {
+    const short = HEAD.slice(0, 7);
+    const commitLine = `**Reviewed commit:** \`${short}\``;
+    const rawReceipt = receiptBody({}, { commitLine: '' });
+
+    // 段落中的 <span>、4 空白延續列、2. mid 與 </pre> 均不可切斷多行行內程式碼
+    for (const mid of ['<span>', '    mid', '2. mid', '</pre>']) {
+      expect(completedReviewLatchSummary(`${rawReceipt}\nExample \`\`code\n${mid}\n${commitLine} \`\``)).toBeNull();
+    }
+    expect(completedReviewLatchSummary(`${rawReceipt}\nExample marker:\n<span>\n\`\`${commitLine} \`\``)).toBeNull();
+    // 段落內 4 空白延續列之衝突 Reviewed commit 不可被剝除
+    expect(completedReviewLatchSummary(`${rawReceipt}\n${commitLine}\n\nConflicting:\n    **Reviewed commit:** \`deadbee\``)).toBeNull();
+    // CommonMark §5.2 清單標記後 >= 5 空白屬縮排程式碼區塊，不可作為有效 commit
+    expect(completedReviewLatchSummary(`${rawReceipt}\n-     ${commitLine}`)).toBeNull();
+  });
+
+  test('87. separates Layer 1 Type 2 vs Layer 2 HTML5 comments and blocks Type 3-5 / inline PI, Declaration, and CDATA smuggling', () => {
+    const short = HEAD.slice(0, 7);
+    const commitLine = `**Reviewed commit:** \`${short}\``;
+    const rawReceipt = receiptBody({}, { commitLine: '' });
+
+    // 一般 Markdown 段落的 `-->` 會被轉義為 `&gt;`，不可關閉 Type 6 外溢之 HTML5 註解
+    expect(completedReviewLatchSummary(`${rawReceipt}\nLGTM!\n<div><!--\n\n-->\n\n${commitLine}`)).toBeNull();
+    expect(completedReviewLatchSummary(`<details><!--\n\n-->\n</details>\n\n<!-- -->\n${rawReceipt}\n${commitLine}`)).toBeNull();
+
+    // 單行／行內 PI、宣告與 CDATA 不可偷渡不可見 commit、不可逃逸 <details>，且不可切開失敗橫幅
+    for (const invisibleCommit of [
+      `${rawReceipt}\n<? ${commitLine} ?>\nLGTM!`,
+      `${rawReceipt}\n<!X ${commitLine} >\nLGTM!`,
+      `${rawReceipt}\n<![CDATA[ ${commitLine} ]]>\nLGTM!`,
+      `${rawReceipt}\nLGTM <? ${commitLine} ?>`,
+    ]) {
+      expect(completedReviewLatchSummary(invisibleCommit)).toBeNull();
+    }
+    expect(completedReviewLatchSummary(`<details>\n\n<? </details> ?>\n\n${rawReceipt}\n${commitLine}`)).toBeNull();
+    expect(completedReviewLatchSummary(`${rawReceipt}\n${commitLine}\nRate<?x?> limit exceeded!`)).toBeNull();
+  });
+
+  test('88. blocks list <li> </rp> escape, unclosed inline <p swallowing <details>, and <div title> multiline receipt smuggling', () => {
+    const short = HEAD.slice(0, 7);
+    const commitLine = `**Reviewed commit:** \`${short}\``;
+    const rawReceipt = receiptBody({}, { commitLine: '' });
+
+    expect(completedReviewLatchSummary(`<rp>\n\n-\n  </rp>\n\n${rawReceipt}\n${commitLine}`)).toBeNull();
+    expect(completedReviewLatchSummary(`Check x <p\n<details>\n\n${commitLine}\n${rawReceipt}`)).toBeNull();
+    expect(completedReviewLatchSummary(`Text <div title="\n${rawReceipt}\n"></div>\n${commitLine}`)).toBeNull();
+  });
+
+  test('89. prevents non-paragraph blockquote lines (> *, Setext, raw HTML, 5-space list code) from swallowing top-level conflicts or blockers', () => {
+    const short = HEAD.slice(0, 7);
+    const commitLine = `**Reviewed commit:** \`${short}\``;
+    const rawReceipt = receiptBody({}, { commitLine: '' });
+
+    expect(parseClaudeReview('<!-- bhfs:0123456789abcdef -->\n<!-- bhrv:01234567 -->\nClean intro.\n> *\n🔴 **Blocking issues:** 2')?.hasBlockingSignal).toBe(true);
+    for (const bqPrefix of ['> *', '> Title\n> ===', '> -     code', '> <span>', '> <div>\n> raw line 2']) {
+      expect(completedReviewLatchSummary(`${rawReceipt}\n${commitLine}\n${bqPrefix}\n**Reviewed commit:** \`deadbee\``)).toBeNull();
+    }
+  });
+
+  test('90. tracks fence blockquote depth and block boundaries in scanActiveVendorComments without false-failing top-level fences', () => {
+    expect(isStructuredSummary('<!-- claude-code-review -->\n> ```ts\n> const x = 1;\n\n<!-- code-review-skipped-automatic -->')).toBe(true);
+    expect(isStructuredSummary('<!-- claude-code-review -->\n```markdown\n> ```\n<!-- code-review-skipped-automatic -->\n```\nLGTM!')).toBe(false);
+    expect(isStructuredSummary('<!-- claude-code-review -->\n## Summary `foo\n<!-- code-review-skipped-automatic -->\nLGTM `bar`')).toBe(true);
+    expect(isStructuredSummary('<!-- claude-code-review -->\n- Checked `foo\n- <!-- rate limit exceeded --> `bar`')).toBe(true);
+    expect(isStructuredSummary('<!-- claude-code-review -->\n> Quoted `foo\n<!-- rate limit exceeded -->\nDone `bar`')).toBe(true);
   });
 });

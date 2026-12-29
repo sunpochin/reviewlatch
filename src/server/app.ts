@@ -205,7 +205,8 @@ export class ServerGateApp {
           },
           syntheticId,
           now,
-          { crossInvalidatePrNumbers: [prNumber] },
+          // 內部衍生之 pr_lookup 合成 ID 不屬於外部 X-GitHub-Delivery，不得佔用 65,536 筆外部重放快取或於滿載時卡死重試。
+          { recordDelivery: false, crossInvalidatePrNumbers: [prNumber] },
         );
         if (queued.invalidatedMergeGroups !== undefined) {
           dirtiedMergeGroups += queued.invalidatedMergeGroups.length;
@@ -237,7 +238,7 @@ export class ServerGateApp {
             },
             mgSyntheticId,
             now,
-            { onlyIfActiveMergeGroup: true },
+            { recordDelivery: false, onlyIfActiveMergeGroup: true },
           );
           dirtiedMergeGroups += 1;
         }

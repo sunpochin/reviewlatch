@@ -3370,6 +3370,56 @@ describe('Server-Gate Webhook, Outbox, Two-Phase Fencing, GraphQL Threads & Poli
         expect(bumped.deduplicated).toBe(false);
         expect(bumped.dirtySeq).toBe((seqBefore ?? 0) + 1);
         expect([...(await cappedStore.getKnownDeliveryIds(5_000))]).toEqual([externalDeliveryId]);
+
+        // (C2) issue_comment -> processPrLookupItem 在 deliveries 已滿（1/1）時亦須以 recordDelivery: false 完成 PR 與活躍 merge_group 重驗，不得陷入無限 requeued
+        const prCommentStore =
+          idx === 0
+            ? new InMemoryOutboxStore(86_400_000, 1)
+            : new FileOutboxStore(join(dir, `capped-pr-lookup-${idx}.json`), 86_400_000, 1);
+        await prCommentStore.registerMergeGroup(
+          {
+            repository: 'acme-corp/checkout-svc',
+            installationId: 9001,
+            headSha: MERGE_GROUP_SHA,
+            prNumbers: [10],
+            baseBranch: 'main',
+            expectedBaseSha: BASE_SHA,
+            expectedBaseShaPrefix: BASE_SHA,
+            updatedAtMs: 4_000,
+          },
+          4_000,
+        );
+        const prCommentApp = new ServerGateApp({
+          store: prCommentStore,
+          client,
+          webhookSecret: SECRET,
+          nowMs: () => 6_000,
+        });
+        const issueCommentDeliveryId = `f2333333-3333-4333-8333-11111111110${idx}`;
+        const issueCommentBody = Buffer.from(
+          JSON.stringify({
+            action: 'created',
+            issue: { number: 10, pull_request: { url: 'https://api.github.com/repos/acme-corp/checkout-svc/pulls/10' } },
+            comment: { id: 777, user: { login: 'alice-rev', type: 'User' }, body: 'recheck' },
+            installation: { id: 9001 },
+            repository: { full_name: 'acme-corp/checkout-svc', default_branch: 'main' },
+          }),
+          'utf8',
+        );
+        expect(
+          (
+            await prCommentApp.handleHttpWebhook(issueCommentBody, {
+              'x-github-event': 'issue_comment',
+              'x-github-delivery': issueCommentDeliveryId,
+              'x-hub-signature-256': signBody(issueCommentBody),
+            })
+          ).status,
+        ).toBe(202);
+        const lookupRes = await prCommentApp.processNextOutboxItem();
+        expect(lookupRes.processed).toBe(true);
+        expect(lookupRes.conclusion).not.toBe('requeued');
+        expect(await prCommentStore.getDirtySeq(`acme-corp/checkout-svc#${MERGE_GROUP_SHA}`)).toBe(1);
+        expect([...(await prCommentStore.getKnownDeliveryIds(6_000))]).toEqual([issueCommentDeliveryId]);
       }
 
       // (D) Phase 3 completeCheckRun 成功後若 ackComplete 拋錯，不得被吞入 handleTransientSnapshotFailure 重送 PATCH 或呼叫 releaseWithRetry

@@ -1095,16 +1095,21 @@ function inspectLineContainers(line) {
     cursor += qm[0].length;
   }
 
+  const afterQuotes = line.slice(cursor);
   let listMarkerLen = 0;
-  const lm = /^( {0,3})(?:[-+*]|\d{1,9}[.)])([ \t]+)/.exec(line.slice(cursor));
-  if (lm) {
-    listMarkerLen = lm[0].length;
+  // CommonMark 0.31.2 §4.1：分隔線（如 `- - -`、`* * *`）優先於清單項目，避免被誤判為 bullet marker 而壓制後續參考連結定義。
+  const isThematicBreak = /^ {0,3}(?:-(?:[ \t]*-){2,}|\*(?:[ \t]*\*){2,}|_(?:[ \t]*_){2,})[ \t]*$/.test(afterQuotes);
+  if (!isThematicBreak) {
+    const lm = /^( {0,3})(?:[-+*]|\d{1,9}[.)])([ \t]+)/.exec(afterQuotes);
+    if (lm) {
+      listMarkerLen = lm[0].length;
+    }
   }
 
   return {
     quoteDepth,
     afterQuotesOffset: cursor,
-    afterQuotes: line.slice(cursor),
+    afterQuotes,
     listMarkerLen,
     afterContainersOffset: cursor + listMarkerLen,
     afterContainers: line.slice(cursor + listMarkerLen),
@@ -1309,6 +1314,7 @@ export function maskMarkdownInternal(
     maskInlineCode = true,
     collectedCodeSpans = null,
     collectedCodeBlocks = null,
+    collectedCodeBlockLangs = null,
   } = {},
 ) {
   let source = normalizeNewlines(markdown);
@@ -1452,8 +1458,13 @@ export function maskMarkdownInternal(
         const fenceInfo = openMatch[2];
         // CommonMark 規範：反引號圍欄的 info string 不得包含反引號，否則屬於單行行內 code span。
         if (!(fenceSeq[0] === '`' && fenceInfo.includes('`'))) {
+          const trimmedInfo = fenceInfo.trim();
+          const fenceLang = trimmedInfo === '' ? '' : trimmedInfo.split(/[ \t]/, 1)[0].toLowerCase();
           const block = collectedCodeBlocks ? [] : null;
-          if (block) collectedCodeBlocks.push(block);
+          if (block) {
+            collectedCodeBlocks.push(block);
+            if (collectedCodeBlockLangs) collectedCodeBlockLangs.push(fenceLang);
+          }
           activeFence = {
             char: fenceSeq[0],
             length: fenceSeq.length,
@@ -1481,6 +1492,7 @@ export function maskMarkdownInternal(
       const block = collectedCodeBlocks ? [] : null;
       if (block) {
         collectedCodeBlocks.push(block);
+        if (collectedCodeBlockLangs) collectedCodeBlockLangs.push('');
         block.push({
           line: lineIdx + 1,
           text: stripIndentedCodeIndent(info.afterQuotes, indentCodeThreshold),
@@ -2234,25 +2246,30 @@ function checkRelativeLinksForFile({ rawRoot, rootReal, mdFile, dirEntriesCache 
       continue;
     }
 
-    const candidateAbs = resolve(dirname(mdFile.absPath), normalizedRel);
-    if (!isWithinRoot(rawRoot, candidateAbs)) {
-      pushFinding(findings, {
-        code: 'LINK_PATH_TRAVERSAL',
-        messageKey: 'linkEscapesRoot',
-        path: mdFile.relPath,
-        line: item.line,
-        params: { target: rawTarget },
-      }, locale);
-      continue;
-    }
-
-    // 逐層檢查實際目錄項目大小寫與 symlink：在 macOS APFS / Windows NTFS 不分大小寫檔案系統上，lstatSync('docs/SECURITY.MD') 會靜默成功，但推送至 Linux CI 或 GitHub 會變成 404，因此必須以 readdirSync 快取精確比對每段名稱。
-    const relFromRoot = relative(rawRoot, candidateAbs);
-    const segments = relFromRoot === '' ? [] : relFromRoot.split(sep);
-    let cursorAbs = rawRoot;
+    // 逐層走訪原始斜線分段（先驗證每個中間目錄的存在性、精確大小寫與非 symlink 狀態，再處理 `..`），防止 `path.resolve` 預先摺疊 `../linked-outside/../README.md` 或 `../DOCS/../README.md` 掩蓋穿越與大小寫錯誤。
+    const rawSegments = normalizedRel.split('/');
+    let cursorAbs = dirname(mdFile.absPath);
     let failed = false;
 
-    for (const seg of segments) {
+    for (const seg of rawSegments) {
+      if (seg === '' || seg === '.') continue;
+      if (seg === '..') {
+        const parentAbs = dirname(cursorAbs);
+        if (!isWithinRoot(rawRoot, parentAbs)) {
+          pushFinding(findings, {
+            code: 'LINK_PATH_TRAVERSAL',
+            messageKey: 'linkEscapesRoot',
+            path: mdFile.relPath,
+            line: item.line,
+            params: { target: rawTarget },
+          }, locale);
+          failed = true;
+          break;
+        }
+        cursorAbs = parentAbs;
+        continue;
+      }
+
       const parentEntries = getDirectoryEntrySet(cursorAbs, dirEntriesCache);
       if (parentEntries === null || !parentEntries.has(seg)) {
         pushFinding(findings, {
@@ -2303,7 +2320,7 @@ function checkRelativeLinksForFile({ rawRoot, rootReal, mdFile, dirEntriesCache 
     }
 
     if (!failed) {
-      const targetReal = realpathSync(candidateAbs);
+      const targetReal = realpathSync(cursorAbs);
       if (!isWithinRoot(rootReal, targetReal)) {
         pushFinding(findings, {
           code: 'LINK_PATH_TRAVERSAL',
@@ -3483,17 +3500,23 @@ function parseYamlSingleLineRun(rawRest) {
   return trimmed;
 }
 
+const SHELL_FENCE_LANGS = new Set(['', 'sh', 'bash', 'zsh', 'shell', 'console']);
+const YAML_FENCE_LANGS = new Set(['yaml', 'yml']);
+const MARKDOWN_FENCE_LANGS = new Set(['markdown', 'md']);
+
 function extractMarkdownCodeArtifacts(rawText) {
   const normalized = normalizeNewlines(rawText);
   const collectedCodeBlocks = [];
+  const collectedCodeBlockLangs = [];
   const collectedCodeSpans = [];
   maskMarkdownInternal(normalized, {
     maskCodeBlocks: true,
     maskInlineCode: true,
     collectedCodeBlocks,
+    collectedCodeBlockLangs,
     collectedCodeSpans,
   });
-  return { normalized, collectedCodeBlocks, collectedCodeSpans };
+  return { normalized, collectedCodeBlocks, collectedCodeBlockLangs, collectedCodeSpans };
 }
 
 function createShellContinuationState() {
@@ -3694,85 +3717,167 @@ function normalizeShellContinuations(text) {
     .join('\n');
 }
 
-function extractCommandContextsInternal(rawText, isMarkdown, precomputedArtifacts = null, preserveBlockMeta = false) {
-  // 入口統一正規化 CRLF / CR 為 LF，使直接傳入 CRLF YAML 的呼叫端與 runGardenCheck 行為完全一致。
-  const normalizedInput = normalizeNewlines(rawText);
-  if (!isMarkdown) {
-    // YAML 檔案僅檢查 run: 指令行或多行 run: | 區塊；區塊內僅剝除基準縮排 blockIndent 以保留 shell 次行縮排與 `#bar` 緊鄰續接語意。
-    const rawLines = normalizedInput.split('\n');
-    const cmdLines = [];
-    const pendingBlankLines = [];
-    let inRunBlock = false;
-    let runIndent = -1;
-    let blockIndent = -1;
-    let runBlockId = 0;
-    for (let i = 0; i < rawLines.length; i += 1) {
-      const line = rawLines[i];
-      if (inRunBlock) {
-        if (line.trim() === '') {
-          if (blockIndent >= 0) {
-            pendingBlankLines.push({
-              line: i + 1,
-              text: line.length > blockIndent ? line.slice(blockIndent) : '',
-              joinable: true,
-              blockId: runBlockId,
-            });
+function extractYamlRunCommandsFromEntries(entries, baseBlockId = 0) {
+  // YAML 檔案僅檢查 run: 指令行或多行 run: | / > 區塊；區塊內僅剝除基準縮排 blockIndent 以保留 shell 次行縮排與 `#bar` 緊鄰續接語意。
+  const cmdLines = [];
+  const pendingBlankLines = [];
+  let inRunBlock = false;
+  let isFoldedRunBlock = false;
+  let runIndent = -1;
+  let blockIndent = -1;
+  let runBlockId = baseBlockId;
+  let foldedEntry = null;
+  let prevWasMoreIndented = false;
+
+  const flushFoldedEntry = () => {
+    if (foldedEntry !== null) {
+      cmdLines.push(foldedEntry);
+      foldedEntry = null;
+    }
+  };
+
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i];
+    const line = entry.text;
+    const lineNumber = entry.line;
+    if (inRunBlock) {
+      if (line.trim() === '') {
+        if (blockIndent >= 0) {
+          if (isFoldedRunBlock) {
+            flushFoldedEntry();
+            prevWasMoreIndented = false;
           }
-          continue;
-        }
-        const ind = countLeadingSpaces(line);
-        if (ind > runIndent) {
-          if (blockIndent < 0) {
-            blockIndent = ind;
-          }
-          if (pendingBlankLines.length > 0) {
-            for (const blankEntry of pendingBlankLines) {
-              cmdLines.push(blankEntry);
-            }
-            pendingBlankLines.length = 0;
-          }
-          cmdLines.push({
-            line: i + 1,
-            text: line.slice(Math.min(ind, blockIndent)),
+          pendingBlankLines.push({
+            line: lineNumber,
+            text: line.length > blockIndent ? line.slice(blockIndent) : '',
             joinable: true,
             blockId: runBlockId,
           });
-          continue;
         }
-        inRunBlock = false;
-        blockIndent = -1;
-        pendingBlankLines.length = 0;
+        continue;
       }
-      if (line.trim() === '' || /^[ \t]*#/.test(line)) continue;
-      const rm = /^([ \t]*(?:-[ \t]+)?)run:[ \t]*(.*)$/.exec(line);
-      if (rm) {
-        const rest = rm[2].trim();
-        if (/^[|>](?:[+-]?[1-9]?|[1-9][+-]?)[ \t]*(?:#.*)?$/.test(rest)) {
-          inRunBlock = true;
-          // 以 `run:` 鍵名的起始欄位（而非序列 `-` 的欄位）作為區塊純量基準縮排，防止 `- run: |` 後方的同層 `env:` 被誤併入腳本。
-          runIndent = rm[1].length;
-          blockIndent = -1;
-          pendingBlankLines.length = 0;
-          runBlockId += 1;
-        } else if (rest !== '') {
-          const parsedRun = parseYamlSingleLineRun(rest);
-          if (parsedRun !== '') {
-            cmdLines.push({ line: i + 1, text: parsedRun, joinable: false, blockId: -1 });
+      const ind = countLeadingSpaces(line);
+      if (ind > runIndent) {
+        if (blockIndent < 0) {
+          blockIndent = ind;
+        }
+        const stripped = line.slice(Math.min(ind, blockIndent));
+        const isMoreIndented = ind > blockIndent;
+        if (pendingBlankLines.length > 0) {
+          if (isFoldedRunBlock) {
+            flushFoldedEntry();
           }
+          for (const blankEntry of pendingBlankLines) {
+            cmdLines.push(blankEntry);
+          }
+          pendingBlankLines.length = 0;
+        }
+        if (isFoldedRunBlock) {
+          // YAML 1.2 §8.1.3：folded block scalar（`>`、`>-`、`>+`）僅以單一空白折疊相鄰同基準縮排之非空行，空行與較深縮排行前後保留換行。
+          if (!isMoreIndented && !prevWasMoreIndented && foldedEntry !== null) {
+            foldedEntry.text += ` ${stripped}`;
+          } else {
+            flushFoldedEntry();
+            if (isMoreIndented) {
+              cmdLines.push({
+                line: lineNumber,
+                text: stripped,
+                joinable: true,
+                blockId: runBlockId,
+              });
+            } else {
+              foldedEntry = {
+                line: lineNumber,
+                text: stripped,
+                joinable: true,
+                blockId: runBlockId,
+              };
+            }
+          }
+          prevWasMoreIndented = isMoreIndented;
+        } else {
+          cmdLines.push({
+            line: lineNumber,
+            text: stripped,
+            joinable: true,
+            blockId: runBlockId,
+          });
+        }
+        continue;
+      }
+      flushFoldedEntry();
+      inRunBlock = false;
+      isFoldedRunBlock = false;
+      blockIndent = -1;
+      prevWasMoreIndented = false;
+      pendingBlankLines.length = 0;
+    }
+    if (line.trim() === '' || /^[ \t]*#/.test(line)) continue;
+    const rm = /^([ \t]*(?:-[ \t]+)?)run:[ \t]*(.*)$/.exec(line);
+    if (rm) {
+      const rest = rm[2].trim();
+      const blockHeader = /^([|>])(?:[+-]?[1-9]?|[1-9][+-]?)[ \t]*(?:#.*)?$/.exec(rest);
+      if (blockHeader) {
+        inRunBlock = true;
+        isFoldedRunBlock = blockHeader[1] === '>';
+        // 以 `run:` 鍵名的起始欄位（而非序列 `-` 的欄位）作為區塊純量基準縮排，防止 `- run: |` 後方的同層 `env:` 被誤併入腳本。
+        runIndent = rm[1].length;
+        blockIndent = -1;
+        prevWasMoreIndented = false;
+        pendingBlankLines.length = 0;
+        runBlockId += 1;
+      } else if (rest !== '') {
+        const parsedRun = parseYamlSingleLineRun(rest);
+        if (parsedRun !== '') {
+          cmdLines.push({ line: lineNumber, text: parsedRun, joinable: false, blockId: -1 });
         }
       }
     }
-    return joinShellContinuationItems(cmdLines, true, preserveBlockMeta);
   }
+  flushFoldedEntry();
+  return { cmdLines, nextBlockId: runBlockId + 1 };
+}
 
-  // Markdown 直接消費單趟區塊掃描收集的純程式碼行與行內反引號，避免開關圍欄行混入指令或程式碼內的 `<!-- ... -->` 被誤刪。
-  const { normalized, collectedCodeBlocks, collectedCodeSpans } = precomputedArtifacts ?? extractMarkdownCodeArtifacts(normalizedInput);
+function collectMarkdownCommandSnippets(normalized, collectedCodeBlocks, collectedCodeBlockLangs, collectedCodeSpans, depth = 0) {
   const snippets = [];
+  let nextBlockId = collectedCodeBlocks.length + 1;
 
   for (let bIdx = 0; bIdx < collectedCodeBlocks.length; bIdx += 1) {
-    for (const blockLine of collectedCodeBlocks[bIdx]) {
-      snippets.push({ line: blockLine.line, text: blockLine.text, joinable: true, blockId: bIdx });
+    const block = collectedCodeBlocks[bIdx];
+    const lang = collectedCodeBlockLangs?.[bIdx] ?? '';
+    if (SHELL_FENCE_LANGS.has(lang)) {
+      for (const blockLine of block) {
+        snippets.push({ line: blockLine.line, text: blockLine.text, joinable: true, blockId: bIdx });
+      }
+    } else if (YAML_FENCE_LANGS.has(lang)) {
+      const yamlRes = extractYamlRunCommandsFromEntries(block, nextBlockId);
+      nextBlockId = yamlRes.nextBlockId;
+      for (const item of yamlRes.cmdLines) {
+        snippets.push(item);
+      }
+    } else if (MARKDOWN_FENCE_LANGS.has(lang) && depth < 2 && block.length > 0) {
+      // markdown 圍欄（如 README 內嵌代理提示範本）遞迴抽取行內反引號與巢狀指令區塊，並映射回外層原始行號。
+      const innerText = block.map((b) => b.text).join('\n');
+      const innerArtifacts = extractMarkdownCodeArtifacts(innerText);
+      const innerSnippets = collectMarkdownCommandSnippets(
+        innerArtifacts.normalized,
+        innerArtifacts.collectedCodeBlocks,
+        innerArtifacts.collectedCodeBlockLangs,
+        innerArtifacts.collectedCodeSpans,
+        depth + 1,
+      );
+      for (const innerItem of innerSnippets) {
+        const mappedLine = block[innerItem.line - 1]?.line ?? block[0].line;
+        snippets.push({
+          line: mappedLine,
+          text: innerItem.text,
+          joinable: innerItem.joinable,
+          blockId: innerItem.blockId >= 0 ? nextBlockId + innerItem.blockId : -1,
+        });
+      }
+      nextBlockId += innerArtifacts.collectedCodeBlocks.length + 100;
     }
+    // 非 shell／YAML／Markdown 語言圍欄（如 json、ts、js、python、text、mermaid）略過指令抽取，避免註解與示範文案誤報漂移。
   }
 
   let spanLine = 1;
@@ -3784,6 +3889,27 @@ function extractCommandContextsInternal(rawText, isMarkdown, precomputedArtifact
     }
     snippets.push({ line: spanLine, text: span.text.replace(/\n/g, ' '), joinable: false, blockId: -1 });
   }
+
+  return snippets;
+}
+
+function extractCommandContextsInternal(rawText, isMarkdown, precomputedArtifacts = null, preserveBlockMeta = false) {
+  // 入口統一正規化 CRLF / CR 為 LF，使直接傳入 CRLF YAML 的呼叫端與 runGardenCheck 行為完全一致。
+  const normalizedInput = normalizeNewlines(rawText);
+  if (!isMarkdown) {
+    const rawEntries = normalizedInput.split('\n').map((text, idx) => ({ line: idx + 1, text }));
+    const { cmdLines } = extractYamlRunCommandsFromEntries(rawEntries, 0);
+    return joinShellContinuationItems(cmdLines, true, preserveBlockMeta);
+  }
+
+  // Markdown 直接消費單趟區塊掃描收集的純程式碼行、圍欄語言標籤與行內反引號，避免開關圍欄行混入指令或程式碼內的 `<!-- ... -->` 被誤刪。
+  const { normalized, collectedCodeBlocks, collectedCodeBlockLangs, collectedCodeSpans } = precomputedArtifacts ?? extractMarkdownCodeArtifacts(normalizedInput);
+  const snippets = collectMarkdownCommandSnippets(
+    normalized,
+    collectedCodeBlocks,
+    collectedCodeBlockLangs,
+    collectedCodeSpans,
+  );
 
   const logical = joinShellContinuationItems(snippets, true, preserveBlockMeta);
   logical.sort((a, b) => a.line - b.line);
@@ -3852,8 +3978,8 @@ function checkCommandAndActionReferences({ rawRoot, files, byRelPath, findings, 
   });
 
   const bunRunRe = /\bbun[ \t]+run[ \t]+(?:--[a-z0-9-]+(?:=(?:"[^"]*"|'[^']*'|[^\s`"'|;&)]+))?[ \t]+)*([^\s`"'|;&)]+)/g;
-  // `splitShellCommandEntries` 已將引號外換行切為獨立區段；尾段改用 `([^`]*)` 以涵蓋引號內含換行的參數（如 `--config 'a\nb' --bad-flag`）。
-  const cliInvokeRe = /(?:^|[\s`$(])(?:npx[ \t]+reviewlatch|reviewlatch|bun(?:[ \t]+--no-env-file)?[ \t]+(?:\S+\/)?src\/cli\.ts|node[ \t]+(?:\S+\/)?dist\/cli\.mjs)[ \t]+(--?[A-Za-z][A-Za-z0-9=-]*|[a-z][a-z0-9-]*)(?=$|[\s`|;&)])([^`]*)/g;
+  // `splitShellCommandEntries` 已將引號外換行切為獨立區段；此處僅比對呼叫前綴與子指令，並從原始 cmdSegment 切片保留引號與換行參數。
+  const cliInvokeRe = /(?:^|[\s`$(])(?:npx[ \t]+reviewlatch|reviewlatch|bun(?:[ \t]+--no-env-file)?[ \t]+(?:\S+\/)?src\/cli\.ts|node[ \t]+(?:\S+\/)?dist\/cli\.mjs)[ \t]+(--?[A-Za-z][A-Za-z0-9=-]*|[a-z][a-z0-9-]*)(?=$|[\s`|;&)])/g;
 
   for (const fileObj of docTargets) {
     const isMarkdown = fileObj.relPath.endsWith('.md');
@@ -3864,8 +3990,11 @@ function checkCommandAndActionReferences({ rawRoot, files, byRelPath, findings, 
       const yamlEntries = rawText.split('\n').map((text, idx) => ({ line: idx + 1, text }));
       commandRefsChecked += checkActionYamlWithBlocks(yamlEntries, fileObj.relPath, actionInputs, findings, locale);
     } else if (actionInputs && mdArtifacts) {
-      for (const block of mdArtifacts.collectedCodeBlocks) {
-        commandRefsChecked += checkActionYamlWithBlocks(block, fileObj.relPath, actionInputs, findings, locale);
+      for (let bIdx = 0; bIdx < mdArtifacts.collectedCodeBlocks.length; bIdx += 1) {
+        const lang = mdArtifacts.collectedCodeBlockLangs[bIdx] ?? '';
+        if (YAML_FENCE_LANGS.has(lang) || lang === '') {
+          commandRefsChecked += checkActionYamlWithBlocks(mdArtifacts.collectedCodeBlocks[bIdx], fileObj.relPath, actionInputs, findings, locale);
+        }
       }
     }
 
@@ -3911,11 +4040,13 @@ function checkCommandAndActionReferences({ rawRoot, files, byRelPath, findings, 
       }
 
       if (cliSurface) {
+        // 以與 cmdSegment 等長的遮罩字串比對呼叫前綴與子指令，避免引號內文字誤報或提早吞掉後續真實呼叫；再從原始 cmdSegment 擷取 tail 保留引號語意。
+        const unquotedSegment = maskShellQuotedInteriors(cmdSegment);
         cliInvokeRe.lastIndex = 0;
         let cm;
-        while ((cm = cliInvokeRe.exec(cmdSegment)) !== null) {
+        while ((cm = cliInvokeRe.exec(unquotedSegment)) !== null) {
           const subcommand = cm[1];
-          const tail = cm[2] ?? '';
+          const tail = cmdSegment.slice(cm.index + cm[0].length);
           commandRefsChecked += 1;
 
           // 頂層 `reviewlatch --help` / `reviewlatch -h`（可選搭配 `--locale <loc>`）無須子指令仍屬合法；其他頂層旗標皆與 src/cli.ts parseArgs 一致拒收。
@@ -3935,7 +4066,18 @@ function checkCommandAndActionReferences({ rawRoot, files, byRelPath, findings, 
               const tok = helpTokens[ti];
               if (tok === '--locale' && cliSurface.flags.has('--locale')) {
                 commandRefsChecked += 1;
-                ti += 1;
+                const nextVal = helpTokens[ti + 1];
+                if (!nextVal || nextVal.startsWith('--') || nextVal === '-' || nextVal === '-h') {
+                  pushFinding(findings, {
+                    code: 'DOC_CLI_DRIFT',
+                    messageKey: 'docCliFlagDrift',
+                    path: fileObj.relPath,
+                    line: segEntry.line,
+                    params: { flag: tok, subcommand },
+                  }, locale);
+                } else {
+                  ti += 1;
+                }
               } else {
                 commandRefsChecked += 1;
                 pushFinding(findings, {
@@ -3975,7 +4117,19 @@ function checkCommandAndActionReferences({ rawRoot, files, byRelPath, findings, 
                   params: { flag: tok, subcommand },
                 }, locale);
               } else if (cliSurface.valueFlags.has(tok)) {
-                ti += 1;
+                // 與 src/cli.ts parseArgs 相同：缺值或後接 `--flag` / `-` / `-h` 時視為旗標漂移且不吞掉下一個 token。
+                const nextVal = tokens[ti + 1];
+                if (!nextVal || nextVal.startsWith('--') || nextVal === '-' || nextVal === '-h') {
+                  pushFinding(findings, {
+                    code: 'DOC_CLI_DRIFT',
+                    messageKey: 'docCliFlagDrift',
+                    path: fileObj.relPath,
+                    line: segEntry.line,
+                    params: { flag: tok, subcommand },
+                  }, locale);
+                } else {
+                  ti += 1;
+                }
               }
             } else if (tok.startsWith('-') && tok !== '-' && !/^-\d/.test(tok)) {
               commandRefsChecked += 1;

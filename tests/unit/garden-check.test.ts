@@ -2414,3 +2414,155 @@ test('fails closed on missing or JSON-null empirical summary, multiline shell qu
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('masks quoted CLI text, routes fenced block languages, folds YAML run: >, checks raw .. segments, and validates missing VALUE_FLAGS values', () => {
+  const dir = createCleanSyntheticRepo();
+  const outside = mkdtempSync(join(tmpdir(), 'rl-garden-outside-'));
+  try {
+    writeFixture(
+      dir,
+      'package.json',
+      JSON.stringify({ name: 'synthetic-r1', private: true, scripts: { test: 'bun test' } }),
+    );
+    writeFixture(
+      dir,
+      'src/cli.ts',
+      [
+        '/* 檔案用途：合成 CLI 入口；所在層：CLI；主要關聯：package.json。 */',
+        'const VALUE_FLAGS = new Set(["--repo", "--config", "--locale"]);',
+        'export function parse(argv: string[]) {',
+        '  const result = { command: argv[0] ?? "" };',
+        '  if (!["status", "check"].includes(result.command)) throw new Error("cmd");',
+        '  const jsonFlag = argv.includes("--json");',
+        '  return { result, jsonFlag };',
+        '}',
+      ].join('\n'),
+    );
+    writeFixture(
+      dir,
+      'action.yml',
+      '# 檔案用途：合成 Action；所在層：根目錄；主要關聯：package.json。\ninputs:\n  repository:\n    required: true\n',
+    );
+    writeFixture(outside, 'secret.txt', 'synthetic');
+    symlinkSync(outside, join(dir, 'linked-outside-dir'));
+
+    writeFixture(
+      dir,
+      'docs/round1-guards.md',
+      [
+        '<!-- 檔案用途：驗證 Round 1 審查修正項目；所在層：測試文件；主要關聯：scripts/garden-check.mjs。 -->',
+        '# Round 1 Guards',
+        '',
+        '```sh',
+        'echo "Run reviewlatch fails closed"',
+        'env MSG="Run reviewlatch status ok" reviewlatch ghost-cmd --bad-flag',
+        'reviewlatch status 42 --repo --bad-after-missing',
+        'reviewlatch --help --locale',
+        'reviewlatch status 42 --config',
+        '```',
+        '',
+        '```yaml',
+        'steps:',
+        '  - name: Ensure reviewlatch blocks stale PRs',
+        '    env:',
+        '      NOTE: bun run helper',
+        "    run: 'reviewlatch ghost-yaml-cmd'",
+        "  - run: 'bun run missing-yaml-script'",
+        '```',
+        '',
+        '```ts',
+        '// reviewlatch ignores prose comments in TypeScript fences',
+        'const msg = "bun run nonexistent-ts-script";',
+        '```',
+        '',
+        '```markdown',
+        'Run `reviewlatch ghost-md-cmd` when auditing.',
+        '```',
+        '',
+        '- - -',
+        '[spaced-ref]: missing-after-break.md',
+        '[spaced-ref]',
+        '[via-symlink](../linked-outside-dir/../README.md)',
+        '[via-wrong-case](../DOCS/../README.md)',
+        '[via-missing](../nonexistent/../README.md)',
+      ].join('\n'),
+    );
+
+    writeFixture(
+      dir,
+      '.github/workflows/folded-run.yml',
+      [
+        '# 檔案用途：驗證 YAML folded block scalar 指令折疊與更深縮排行邊界；所在層：測試工作流；主要關聯：scripts/garden-check.mjs。',
+        'name: Folded Run',
+        'on: push',
+        'jobs:',
+        '  verify:',
+        '    runs-on: ubuntu-latest',
+        '    steps:',
+        '      - run: >-',
+        '          reviewlatch status 42',
+        '          --repo acme/api',
+        '          --bad-folded-flag',
+        '      - run: >',
+        '          bun run',
+        '          missing-folded-script',
+        '      - run: >',
+        '          echo header',
+        '            indented-line',
+        '          reviewlatch ghost-after-indented',
+      ].join('\n'),
+    );
+
+    const report = runGardenCheck(dir);
+    expect(report.ok).toBe(false);
+
+    const cliDrifts = report.findings
+      .filter((f: { code: string }) => f.code === 'DOC_CLI_DRIFT')
+      .map((f: { path: string; line: number; params?: { subcommand?: string; flag?: string } }) => ({
+        path: f.path,
+        line: f.line,
+        subcommand: f.params?.subcommand,
+        flag: f.params?.flag,
+      }));
+    expect(cliDrifts).toEqual([
+      { path: '.github/workflows/folded-run.yml', line: 9, subcommand: 'status', flag: '--bad-folded-flag' },
+      { path: '.github/workflows/folded-run.yml', line: 18, subcommand: 'ghost-after-indented', flag: undefined },
+      { path: 'docs/round1-guards.md', line: 6, subcommand: 'ghost-cmd', flag: undefined },
+      { path: 'docs/round1-guards.md', line: 7, subcommand: 'status', flag: '--repo' },
+      { path: 'docs/round1-guards.md', line: 7, subcommand: 'status', flag: '--bad-after-missing' },
+      { path: 'docs/round1-guards.md', line: 8, subcommand: '--help', flag: '--locale' },
+      { path: 'docs/round1-guards.md', line: 9, subcommand: 'status', flag: '--config' },
+      { path: 'docs/round1-guards.md', line: 17, subcommand: 'ghost-yaml-cmd', flag: undefined },
+      { path: 'docs/round1-guards.md', line: 27, subcommand: 'ghost-md-cmd', flag: undefined },
+    ]);
+
+    const scriptDrifts = report.findings
+      .filter((f: { code: string }) => f.code === 'DOC_SCRIPT_DRIFT')
+      .map((f: { path: string; line: number; params?: { script?: string } }) => ({
+        path: f.path,
+        line: f.line,
+        script: f.params?.script,
+      }));
+    expect(scriptDrifts).toEqual([
+      { path: '.github/workflows/folded-run.yml', line: 13, script: 'missing-folded-script' },
+      { path: 'docs/round1-guards.md', line: 18, script: 'missing-yaml-script' },
+    ]);
+
+    const linkDrifts = report.findings
+      .filter((f: { code: string; path: string }) => (f.code === 'BROKEN_RELATIVE_LINK' || f.code === 'LINK_PATH_TRAVERSAL') && f.path === 'docs/round1-guards.md')
+      .map((f: { code: string; line: number; params?: { target?: string } }) => ({
+        code: f.code,
+        line: f.line,
+        target: f.params?.target,
+      }));
+    expect(linkDrifts).toEqual([
+      { code: 'BROKEN_RELATIVE_LINK', line: 31, target: 'missing-after-break.md' },
+      { code: 'LINK_PATH_TRAVERSAL', line: 33, target: '../linked-outside-dir/../README.md' },
+      { code: 'BROKEN_RELATIVE_LINK', line: 34, target: '../DOCS/../README.md' },
+      { code: 'BROKEN_RELATIVE_LINK', line: 35, target: '../nonexistent/../README.md' },
+    ]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  }
+});

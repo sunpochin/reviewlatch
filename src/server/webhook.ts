@@ -1,5 +1,5 @@
 // 檔案用途：實作 GitHub App Webhook HMAC-SHA256 驗簽、自我迴圈攔截分類、202 前 fsync 持久寫前 Outbox、雙階段租約圍欄與 24 小時去重；所在層：伺服器端閘門層（不匯入至 src/index.ts）；主要關聯：docs/rfc-github-app-server-gate.md、src/adapters/webhook-gate.ts、src/server/app.ts、src/adapters/contract.ts。
-import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import {
   closeSync,
   fsyncSync,
@@ -13,6 +13,7 @@ import { dirname } from 'node:path';
 import { validateRepositoryPath } from '../adapters/contract.ts';
 import {
   classifyGitHubWebhook,
+  DEFAULT_SEEN_DELIVERY_CAPACITY,
   makeMergeGroupMappingKey,
   verifyGitHubWebhookSignature,
   type ActiveMergeGroupMapping,
@@ -42,11 +43,6 @@ export const makeMergeGroupKey = makeMergeGroupMappingKey;
 const SHA256_HEADER_RE = /^sha256=([0-9a-f]{64})$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const EXPECTED_PR_SHA_PREFIX_RE = /^[0-9a-f]{7,64}$/i;
-
-function deriveCrossDirtyDeliveryUuid(seed: string): string {
-  const hex = createHash('sha256').update(seed, 'utf8').digest('hex');
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
-}
 
 const NATIVE_CRYPTO_HOOKS: WebhookCryptoHooks = {
   hmacSha256: (secretBytes, messageBytes) =>
@@ -94,12 +90,27 @@ export type OutboxItem = {
 
 export type FenceCheckOutcome = 'ok' | 'dirty_advanced' | 'stale_lease';
 
+export type EnqueueDirtyOptions = {
+  // 於同一筆 Outbox 原子交易內同步使包含指定 PR 的活躍 merge_group 失效重評，且絕不新建或復活已銷毀的 state.mergeGroups 紀錄。
+  readonly crossInvalidatePrNumbers?: readonly number[];
+  // 為 true 時僅在 state.mergeGroups 仍存在該紀錄時才入列，防止背景扇出或遲到寫入修復在併發銷毀後復活 merge_group。
+  readonly onlyIfActiveMergeGroup?: boolean;
+};
+
+export type EnqueueDirtyResult = {
+  readonly deduplicated: boolean;
+  readonly dirtySeq: number;
+  readonly key: string;
+  readonly invalidatedMergeGroups?: readonly ActiveMergeGroupRecord[];
+};
+
 export interface OutboxStore {
   enqueueDirty(
     target: DirtyTarget,
     deliveryId: string,
     nowMs?: number,
-  ): Promise<{ deduplicated: boolean; dirtySeq: number; key: string }>;
+    options?: EnqueueDirtyOptions,
+  ): Promise<EnqueueDirtyResult>;
   claimNext(nowMs?: number, leaseTtlMs?: number): Promise<OutboxItem | null>;
   getDirtySeq(key: string): Promise<number | null>;
   ackComplete(key: string, leaseToken: string, expectedDirtySeq: number): Promise<boolean>;
@@ -358,9 +369,11 @@ export class InMemoryOutboxStore implements OutboxStore {
   private readonly deliveries = new Map<string, number>();
   private readonly mergeGroups = new Map<string, ActiveMergeGroupRecord>();
   private readonly retentionMs: number;
+  private readonly maxDeliveries: number;
 
-  constructor(retentionMs = DEFAULT_DELIVERY_RETENTION_MS) {
+  constructor(retentionMs = DEFAULT_DELIVERY_RETENTION_MS, maxDeliveries = DEFAULT_SEEN_DELIVERY_CAPACITY) {
     this.retentionMs = retentionMs;
+    this.maxDeliveries = integer(maxDeliveries, 'maxDeliveries', 1);
   }
 
   private pruneDeliveries(nowMs: number): void {
@@ -380,7 +393,8 @@ export class InMemoryOutboxStore implements OutboxStore {
     target: DirtyTarget,
     deliveryId: string,
     nowMs = Date.now(),
-  ): Promise<{ deduplicated: boolean; dirtySeq: number; key: string }> {
+    options?: EnqueueDirtyOptions,
+  ): Promise<EnqueueDirtyResult> {
     this.pruneDeliveries(nowMs);
     const normDeliveryId = parseDeliveryId(deliveryId);
     const taskKind = target.taskKind ?? 'evaluate_head';
@@ -388,26 +402,84 @@ export class InMemoryOutboxStore implements OutboxStore {
 
     if (this.deliveries.has(normDeliveryId)) {
       const existing = this.items.get(key);
-      return { deduplicated: true, dirtySeq: existing?.dirtySeq ?? 0, key };
+      return { deduplicated: true, dirtySeq: existing?.dirtySeq ?? 0, key, invalidatedMergeGroups: [] };
+    }
+    // 24h 去重視窗達硬上限（預設 65,536）時必須直接 fail closed，禁止靜默驅逐尚未過期的 deliveryId。
+    if (this.deliveries.size >= this.maxDeliveries) {
+      throw new InputError('seenDeliveries.capacityExceeded');
     }
 
+    let nextMgEntry: { mgKey: string; record: ActiveMergeGroupRecord } | null = null;
     let activeMg: ActiveMergeGroupRecord | null = null;
     if (taskKind === 'evaluate_head') {
       const mgKey = makeMergeGroupKey(target.repository, target.headSha);
+      const existingMg = this.mergeGroups.get(mgKey);
+      if (options?.onlyIfActiveMergeGroup && target.targetKind === 'merge_group' && !existingMg) {
+        return { deduplicated: false, dirtySeq: 0, key, invalidatedMergeGroups: [] };
+      }
       if (target.targetKind === 'merge_group') {
-        const updatedMg = buildUpdatedMergeGroupRecord(this.mergeGroups.get(mgKey), target, nowMs);
-        this.mergeGroups.set(mgKey, updatedMg);
-        activeMg = updatedMg;
+        if (options?.onlyIfActiveMergeGroup && existingMg) {
+          activeMg = existingMg;
+        } else {
+          const updatedMg = buildUpdatedMergeGroupRecord(existingMg, target, nowMs);
+          nextMgEntry = { mgKey, record: updatedMg };
+          activeMg = updatedMg;
+        }
       } else {
-        activeMg = this.mergeGroups.get(mgKey) ?? null;
+        activeMg = existingMg ?? null;
       }
     }
 
     const existing = this.items.get(key);
     const item = buildNextEnqueuedItem(key, target, existing, activeMg, nowMs);
+
+    // 在記錄 deliveryId 前於同一同步交易內交叉失效目前仍活躍的 merge_group，且絕不寫入或復活 mergeGroups 表。
+    const crossUpdatedItems: OutboxItem[] = [];
+    const invalidatedMergeGroups: ActiveMergeGroupRecord[] = [];
+    const crossPrNumbers = options?.crossInvalidatePrNumbers;
+    if (crossPrNumbers && crossPrNumbers.length > 0) {
+      const crossPrSet = new Set<number>();
+      for (const n of crossPrNumbers) {
+        crossPrSet.add(integer(n, 'prNumber', 1));
+      }
+      const repoLower = item.repository.toLowerCase();
+      for (const mg of this.mergeGroups.values()) {
+        if (mg.repository.toLowerCase() !== repoLower) continue;
+        if (!mg.prNumbers.some((prNum) => crossPrSet.has(prNum))) continue;
+        const mgItemKey = makeTargetKey(mg.repository, mg.headSha, 'evaluate_head');
+        if (mgItemKey === key) continue;
+        const nextMgItem = buildNextEnqueuedItem(
+          mgItemKey,
+          {
+            taskKind: 'evaluate_head',
+            targetKind: 'merge_group',
+            installationId: mg.installationId,
+            repository: mg.repository,
+            headSha: mg.headSha,
+            prNumber: mg.prNumbers[0],
+            prNumbers: mg.prNumbers,
+            baseBranch: mg.baseBranch,
+            expectedPrShas: mg.expectedPrShas,
+            event: target.event,
+          },
+          this.items.get(mgItemKey),
+          mg,
+          nowMs,
+        );
+        crossUpdatedItems.push(nextMgItem);
+        invalidatedMergeGroups.push(mg);
+      }
+    }
+
+    if (nextMgEntry) {
+      this.mergeGroups.set(nextMgEntry.mgKey, nextMgEntry.record);
+    }
     this.items.set(key, item);
+    for (const mgItem of crossUpdatedItems) {
+      this.items.set(mgItem.key, mgItem);
+    }
     this.deliveries.set(normDeliveryId, nowMs);
-    return { deduplicated: false, dirtySeq: item.dirtySeq, key };
+    return { deduplicated: false, dirtySeq: item.dirtySeq, key, invalidatedMergeGroups };
   }
 
   public async registerMergeGroup(record: ActiveMergeGroupRecord, nowMs = Date.now()): Promise<void> {
@@ -433,6 +505,9 @@ export class InMemoryOutboxStore implements OutboxStore {
     const targetSha = sha(headSha, 'headSha');
     if (this.deliveries.has(normDeliveryId)) {
       return { deduplicated: true, removed: false };
+    }
+    if (this.deliveries.size >= this.maxDeliveries) {
+      throw new InputError('seenDeliveries.capacityExceeded');
     }
     this.deliveries.set(normDeliveryId, nowMs);
     const mgKey = makeMergeGroupKey(repo, targetSha);
@@ -624,11 +699,17 @@ export class InMemoryOutboxStore implements OutboxStore {
 export class FileOutboxStore implements OutboxStore {
   private readonly filePath: string;
   private readonly retentionMs: number;
+  private readonly maxDeliveries: number;
   private queue: Promise<void> = Promise.resolve();
 
-  constructor(filePath: string, retentionMs = DEFAULT_DELIVERY_RETENTION_MS) {
+  constructor(
+    filePath: string,
+    retentionMs = DEFAULT_DELIVERY_RETENTION_MS,
+    maxDeliveries = DEFAULT_SEEN_DELIVERY_CAPACITY,
+  ) {
     this.filePath = nonBlankString(filePath, 'outboxPath');
     this.retentionMs = retentionMs;
+    this.maxDeliveries = integer(maxDeliveries, 'maxDeliveries', 1);
   }
 
   private loadState(): PersistedState {
@@ -773,7 +854,8 @@ export class FileOutboxStore implements OutboxStore {
     target: DirtyTarget,
     deliveryId: string,
     nowMs = Date.now(),
-  ): Promise<{ deduplicated: boolean; dirtySeq: number; key: string }> {
+    options?: EnqueueDirtyOptions,
+  ): Promise<EnqueueDirtyResult> {
     return this.runSerialized(() => {
       const state = this.loadState();
       this.pruneExpiredState(state, nowMs);
@@ -781,25 +863,83 @@ export class FileOutboxStore implements OutboxStore {
       const taskKind = target.taskKind ?? 'evaluate_head';
       const key = makeTargetKey(target.repository, target.headSha, taskKind, target.prNumber);
       if (Object.hasOwn(state.deliveries, normDeliveryId)) {
-        return { deduplicated: true, dirtySeq: state.items[key]?.dirtySeq ?? 0, key };
+        return { deduplicated: true, dirtySeq: state.items[key]?.dirtySeq ?? 0, key, invalidatedMergeGroups: [] };
       }
+      if (Object.keys(state.deliveries).length >= this.maxDeliveries) {
+        throw new InputError('seenDeliveries.capacityExceeded');
+      }
+      let nextMgEntry: { mgKey: string; record: ActiveMergeGroupRecord } | null = null;
       let activeMg: ActiveMergeGroupRecord | null = null;
       if (taskKind === 'evaluate_head') {
         const mgKey = makeMergeGroupKey(target.repository, target.headSha);
+        const existingMg = state.mergeGroups[mgKey];
+        if (options?.onlyIfActiveMergeGroup && target.targetKind === 'merge_group' && !existingMg) {
+          return { deduplicated: false, dirtySeq: 0, key, invalidatedMergeGroups: [] };
+        }
         if (target.targetKind === 'merge_group') {
-          const updatedMg = buildUpdatedMergeGroupRecord(state.mergeGroups[mgKey], target, nowMs);
-          state.mergeGroups[mgKey] = updatedMg;
-          activeMg = updatedMg;
+          if (options?.onlyIfActiveMergeGroup && existingMg) {
+            activeMg = existingMg;
+          } else {
+            const updatedMg = buildUpdatedMergeGroupRecord(existingMg, target, nowMs);
+            nextMgEntry = { mgKey, record: updatedMg };
+            activeMg = updatedMg;
+          }
         } else {
-          activeMg = state.mergeGroups[mgKey] ?? null;
+          activeMg = existingMg ?? null;
         }
       }
       const existing = state.items[key];
       const nextItem = buildNextEnqueuedItem(key, target, existing, activeMg, nowMs);
+
+      // 於單一 loadState -> saveState 序列化交易內同步失效關聯的活躍 merge_group，不在交叉失效期間新建或復活 state.mergeGroups，
+      // 並與 normDeliveryId 一併原子 fsync 落盤；若 saveState 失敗則整筆交易（含去重 deliveryId）均不生效，後續重試不會漏掉失效。
+      const crossUpdatedItems: OutboxItem[] = [];
+      const invalidatedMergeGroups: ActiveMergeGroupRecord[] = [];
+      const crossPrNumbers = options?.crossInvalidatePrNumbers;
+      if (crossPrNumbers && crossPrNumbers.length > 0) {
+        const crossPrSet = new Set<number>();
+        for (const n of crossPrNumbers) {
+          crossPrSet.add(integer(n, 'prNumber', 1));
+        }
+        const repoLower = nextItem.repository.toLowerCase();
+        for (const mg of Object.values(state.mergeGroups)) {
+          if (mg.repository.toLowerCase() !== repoLower) continue;
+          if (!mg.prNumbers.some((prNum) => crossPrSet.has(prNum))) continue;
+          const mgItemKey = makeTargetKey(mg.repository, mg.headSha, 'evaluate_head');
+          if (mgItemKey === key) continue;
+          const nextMgItem = buildNextEnqueuedItem(
+            mgItemKey,
+            {
+              taskKind: 'evaluate_head',
+              targetKind: 'merge_group',
+              installationId: mg.installationId,
+              repository: mg.repository,
+              headSha: mg.headSha,
+              prNumber: mg.prNumbers[0],
+              prNumbers: mg.prNumbers,
+              baseBranch: mg.baseBranch,
+              expectedPrShas: mg.expectedPrShas,
+              event: target.event,
+            },
+            state.items[mgItemKey],
+            mg,
+            nowMs,
+          );
+          crossUpdatedItems.push(nextMgItem);
+          invalidatedMergeGroups.push(mg);
+        }
+      }
+
+      if (nextMgEntry) {
+        state.mergeGroups[nextMgEntry.mgKey] = nextMgEntry.record;
+      }
       state.items[key] = nextItem;
+      for (const mgItem of crossUpdatedItems) {
+        state.items[mgItem.key] = mgItem;
+      }
       state.deliveries[normDeliveryId] = nowMs;
       this.saveState(state);
-      return { deduplicated: false, dirtySeq: nextItem.dirtySeq, key };
+      return { deduplicated: false, dirtySeq: nextItem.dirtySeq, key, invalidatedMergeGroups };
     });
   }
 
@@ -831,6 +971,9 @@ export class FileOutboxStore implements OutboxStore {
       const targetSha = sha(headSha, 'headSha');
       if (Object.hasOwn(state.deliveries, normDeliveryId)) {
         return { deduplicated: true, removed: false };
+      }
+      if (Object.keys(state.deliveries).length >= this.maxDeliveries) {
+        throw new InputError('seenDeliveries.capacityExceeded');
       }
       state.deliveries[normDeliveryId] = nowMs;
       const mgKey = makeMergeGroupKey(repo, targetSha);
@@ -1183,35 +1326,15 @@ export async function handleWebhookRequest(input: {
     };
   }
 
-  // 先完成持久寫前 Outbox 寫入才回 202 Accepted；持久寫入失敗時回 503，不提前向 GitHub 確認已收件。
+  // 於單一原子 Outbox 交易內一併寫入主目標、交叉失效包含該 PR 的活躍 merge_group 與 verified.deliveryId 後才回 202 Accepted；
+  // 寫入失敗時整筆交易不生效並回 503，確保重試相同 deliveryId 時絕不漏掉 merge_group 失效，亦絕不在併發銷毀後復活 merge_group。
   try {
-    const queued = await input.store.enqueueDirty(target, verified.deliveryId, nowMs);
-    if (!queued.deduplicated && crossDirtyPrNumbers.length > 0 && input.store.listActiveMergeGroups) {
-      // 當 PR 收到新提交、審查、行內評論、討論串變更或關閉時，同步使包含該 PR 的所有活躍 merge_group 重新失效評估。
-      const activeMergeGroups = await input.store.listActiveMergeGroups(target.repository, nowMs);
-      for (const mg of activeMergeGroups) {
-        if (!mg.prNumbers.some((prNum) => crossDirtyPrNumbers.includes(prNum))) continue;
-        const mgDeliveryId = deriveCrossDirtyDeliveryUuid(
-          `webhook_mg:${verified.deliveryId}:${mg.repository.toLowerCase()}:${mg.headSha.toLowerCase()}`,
-        );
-        await input.store.enqueueDirty(
-          {
-            taskKind: 'evaluate_head',
-            targetKind: 'merge_group',
-            installationId: mg.installationId,
-            repository: mg.repository,
-            headSha: mg.headSha,
-            prNumber: mg.prNumbers[0],
-            prNumbers: mg.prNumbers,
-            baseBranch: mg.baseBranch,
-            expectedPrShas: mg.expectedPrShas,
-            event: classified.eventName,
-          },
-          mgDeliveryId,
-          nowMs,
-        );
-      }
-    }
+    const queued = await input.store.enqueueDirty(
+      target,
+      verified.deliveryId,
+      nowMs,
+      crossDirtyPrNumbers.length > 0 ? { crossInvalidatePrNumbers: crossDirtyPrNumbers } : undefined,
+    );
     return {
       status: 202,
       body: {

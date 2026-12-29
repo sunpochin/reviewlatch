@@ -175,7 +175,15 @@ export class GiteaForgeReader implements AsyncForgeReader {
       const totalRaw = headers['x-total-count'];
       if (totalRaw !== undefined) {
         if (!/^\d+$/.test(totalRaw.trim())) throw new OperationError('github');
-        expectedTotal = Number(totalRaw.trim());
+        const nextTotal = Number(totalRaw.trim());
+        if (!Number.isSafeInteger(nextTotal)) throw new OperationError('github');
+        // 分頁讀取中途若 X-Total-Count 漂移（併發增刪導致頁偏移滑動漏讀），必須立即拋出 ForgeContractError fail closed，禁止覆寫 expectedTotal。
+        if (expectedTotal !== null && nextTotal !== expectedTotal) {
+          throw new ForgeContractError('gitea', 'x-total-count.drift');
+        }
+        expectedTotal = nextTotal;
+      } else if (expectedTotal !== null) {
+        throw new ForgeContractError('gitea', 'x-total-count.drift');
       }
       const rows = array(data, 'pages');
       for (const rawRow of rows) {

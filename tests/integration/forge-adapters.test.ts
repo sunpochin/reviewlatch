@@ -563,5 +563,78 @@ describe('Gitea ForgeReader & ForgeAdapter', () => {
     await expect(
       giteaRaceReader.collectSnapshot('acme-corp/edge-proxy', 9, null, { includeDependents: false }),
     ).rejects.toMatchObject({ name: 'OperationError', code: 'changed' });
+
+    // 分頁讀取中途若 X-Total-Count 漂移（例如 page=1 為 55、page=2 變為 54 或遺失標頭），必須立即拋出 ForgeContractError fail closed
+    for (const page2Headers of [{ 'x-total-count': '54' }, { 'x-total-count': '56' }, {}]) {
+      const driftReader = new GiteaForgeReader({
+        host: 'gitea.acme.corp',
+        allowedHosts: ['gitea.acme.corp'],
+        transport: async ({ path }) => {
+          if (path.endsWith('/pulls/9')) {
+            return {
+              status: 200,
+              headers: {},
+              body: JSON.stringify({
+                number: 9,
+                state: 'open',
+                merged: false,
+                draft: false,
+                mergeable: true,
+                user: { login: 'bob-author' },
+                html_url: 'https://gitea.acme.corp/acme-corp/edge-proxy/pulls/9',
+                head: { sha: HEAD_SHA, ref: 'feat/gt-drift', repo_id: 1 },
+                base: {
+                  sha: BASE_SHA,
+                  ref: 'main',
+                  repo_id: 1,
+                  repo: {
+                    full_name: 'acme-corp/edge-proxy',
+                    html_url: 'https://gitea.acme.corp/acme-corp/edge-proxy',
+                  },
+                },
+              }),
+            };
+          }
+          if (path.includes('/pulls/9/reviews') && path.includes('page=1')) {
+            const fiftyReviews = Array.from({ length: 50 }, (_, idx) => ({
+              id: idx + 1,
+              state: 'COMMENTED',
+              comments_count: 0,
+              commit_id: HEAD_SHA,
+              submitted_at: '2026-12-28T10:00:00Z',
+              body: 'note',
+              user: { login: 'alice-reviewer' },
+            }));
+            return {
+              status: 200,
+              headers: { 'x-total-count': '55' },
+              body: JSON.stringify(fiftyReviews),
+            };
+          }
+          if (path.includes('/pulls/9/reviews') && path.includes('page=2')) {
+            return {
+              status: 200,
+              headers: page2Headers,
+              body: JSON.stringify([
+                {
+                  id: 51,
+                  state: 'COMMENTED',
+                  comments_count: 0,
+                  commit_id: HEAD_SHA,
+                  submitted_at: '2026-12-28T10:01:00Z',
+                  body: 'note 51',
+                  user: { login: 'alice-reviewer' },
+                },
+              ]),
+            };
+          }
+          return { status: 200, headers: { 'x-total-count': '0' }, body: '[]' };
+        },
+      });
+
+      await expect(
+        driftReader.collectSnapshot('acme-corp/edge-proxy', 9, null, { includeDependents: false }),
+      ).rejects.toThrow(ForgeContractError);
+    }
   });
 });

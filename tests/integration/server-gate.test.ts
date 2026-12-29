@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, test } from 'bun:test';
 import { InputError, isPlainObject, object, parseStrictJson } from '../../src/model.ts';
+import { OperationError } from '../../src/github.ts';
+import { parsePolicy } from '../../src/policy.ts';
 import { isGlobalPublicUnicastIp, StrictHttpClient } from '../../src/adapters/http.ts';
 import { createWebhookHttpServer, ServerGateApp } from '../../src/server/app.ts';
 import { DEFAULT_CHECK_NAME, GitHubAppClient, signGitHubAppJwt } from '../../src/server/check-run.ts';
@@ -1923,5 +1925,535 @@ describe('Server-Gate Webhook, Outbox, Two-Phase Fencing, GraphQL Threads & Poli
     handle.close();
     expect(scheduled.every((s) => s.cancelled)).toBe(true);
     expect(serverClosed).toBe(true);
+  });
+
+  test('atomically cross-invalidates active merge_groups on PR webhook (surviving transient 503 retries without resurrecting destroyed merge_groups or overflowing 24h deliveries) and prevents open-PR shadowing', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'rl-atomic-mg-'));
+    try {
+      const innerStore = new FileOutboxStore(join(dir, 'outbox.json'));
+      let failNextEnqueue = false;
+      let enqueueCalls = 0;
+
+      // 封裝 FileOutboxStore：禁止 handleWebhookRequest 透過非原子 listActiveMergeGroups 二段式查詢，並模擬暫時性 I/O 失敗。
+      const store: OutboxStore = {
+        enqueueDirty: async (target, deliveryId, nowMs, options) => {
+          enqueueCalls += 1;
+          if (failNextEnqueue) {
+            failNextEnqueue = false;
+            throw new Error('simulated_transient_fsync_failure');
+          }
+          return await innerStore.enqueueDirty(target, deliveryId, nowMs, options);
+        },
+        claimNext: (nowMs, leaseTtlMs) => innerStore.claimNext(nowMs, leaseTtlMs),
+        getDirtySeq: (key) => innerStore.getDirtySeq(key),
+        ackComplete: (key, token, seq) => innerStore.ackComplete(key, token, seq),
+        releaseWithRetry: (key, token, backoff, nowMs) => innerStore.releaseWithRetry(key, token, backoff, nowMs),
+        recordInProgress: (key, token, id, seq, nowMs) => innerStore.recordInProgress(key, token, id, seq, nowMs),
+        verifyFenceBeforeComplete: (key, token, seq, id, nowMs) =>
+          innerStore.verifyFenceBeforeComplete(key, token, seq, id, nowMs),
+        releaseForInvalidationRetry: (key, token, backoff, nowMs) =>
+          innerStore.releaseForInvalidationRetry(key, token, backoff, nowMs),
+        getKnownDeliveryIds: (nowMs) => innerStore.getKnownDeliveryIds(nowMs),
+        registerMergeGroup: (rec, nowMs) => innerStore.registerMergeGroup(rec, nowMs),
+        destroyMergeGroup: (repo, headSha, deliveryId, nowMs) =>
+          innerStore.destroyMergeGroup(repo, headSha, deliveryId, nowMs),
+        getActiveMergeGroup: (repo, headSha, nowMs) => innerStore.getActiveMergeGroup(repo, headSha, nowMs),
+        listActiveMergeGroups: async () => {
+          throw new Error('non_atomic_listActiveMergeGroups_must_not_be_called');
+        },
+      };
+
+      let pr7ReviewState = 'APPROVED';
+      let openShadowPrOnMergeGroupSha = false;
+      const checkRunHeads = new Map<number, string>();
+      const checkPatches: Array<{ headSha: string; conclusion: string; summary: string }> = [];
+      let nextCheckId = 9000;
+
+      const policyB64 = Buffer.from(
+        JSON.stringify({
+          schemaVersion: 1,
+          baseBranches: ['main'],
+          releaseBranches: [],
+          requiredChecks: [{ name: 'ci/test', appId: 15368 }],
+          review: { kind: 'approval', logins: ['alice'], minimum: 1 },
+          mergeMethod: 'squash',
+        }),
+        'utf8',
+      ).toString('base64');
+
+      const client = new GitHubAppClient({
+        appId: OWN_APP_ID,
+        privateKeyPem: TEST_PEM,
+        transport: async ({ method, path, body }) => {
+          if (method === 'POST' && path === '/app/installations/9001/access_tokens') {
+            return { status: 201, headers: {}, body: JSON.stringify({ token: 'ghs_atomic_mg' }) };
+          }
+          if (method === 'POST' && path === '/repos/acme-corp/checkout-svc/check-runs') {
+            const parsed = object(parseStrictJson(body ?? '{}'));
+            nextCheckId += 1;
+            checkRunHeads.set(nextCheckId, String(parsed.head_sha));
+            return { status: 201, headers: {}, body: JSON.stringify({ id: nextCheckId }) };
+          }
+          if (method === 'PATCH' && path.startsWith('/repos/acme-corp/checkout-svc/check-runs/')) {
+            const id = Number(path.split('/').pop());
+            const parsed = object(parseStrictJson(body ?? '{}'));
+            const out = isPlainObject(parsed.output) ? parsed.output : {};
+            checkPatches.push({
+              headSha: checkRunHeads.get(id) ?? '',
+              conclusion: String(parsed.conclusion),
+              summary: String(out.summary ?? ''),
+            });
+            return { status: 200, headers: {}, body: '{}' };
+          }
+          if (method === 'GET' && path === '/repos/acme-corp/checkout-svc') {
+            return { status: 200, headers: {}, body: JSON.stringify({ default_branch: 'main' }) };
+          }
+          if (method === 'GET' && path === '/repos/acme-corp/checkout-svc/contents/reviewlatch.json?ref=main') {
+            return { status: 200, headers: {}, body: JSON.stringify({ encoding: 'base64', content: policyB64 }) };
+          }
+          if (method === 'GET' && path.startsWith(`/repos/acme-corp/checkout-svc/commits/${MERGE_GROUP_SHA}/pulls`)) {
+            // 當 openShadowPrOnMergeGroupSha 為 true 時，回傳指向同一合成 SHA 的已核准 PR #999，測試不得遮蔽 fallbackPrs 中的未核准 PR #7。
+            return {
+              status: 200,
+              headers: {},
+              body: JSON.stringify(
+                openShadowPrOnMergeGroupSha
+                  ? [{ number: 999, state: 'open', head: { sha: MERGE_GROUP_SHA } }]
+                  : [],
+              ),
+            };
+          }
+          if (method === 'GET' && path.startsWith(`/repos/acme-corp/checkout-svc/commits/${HEAD_SHA}/pulls`)) {
+            return {
+              status: 200,
+              headers: {},
+              body: JSON.stringify([{ number: 7, state: 'open', head: { sha: HEAD_SHA } }]),
+            };
+          }
+          if (method === 'GET' && path === '/repos/acme-corp/checkout-svc/pulls/7') {
+            return {
+              status: 200,
+              headers: {},
+              body: JSON.stringify({
+                number: 7,
+                state: 'open',
+                merged: false,
+                draft: false,
+                mergeable: true,
+                mergeable_state: 'clean',
+                user: { login: 'bob-author' },
+                head: { sha: HEAD_SHA, ref: 'feat/p1-atomic', repo: { full_name: 'acme-corp/checkout-svc' } },
+                base: { sha: BASE_SHA, ref: 'main', repo: { full_name: 'acme-corp/checkout-svc' } },
+              }),
+            };
+          }
+          if (method === 'GET' && path === '/repos/acme-corp/checkout-svc/pulls/999') {
+            return {
+              status: 200,
+              headers: {},
+              body: JSON.stringify({
+                number: 999,
+                state: 'open',
+                merged: false,
+                draft: false,
+                mergeable: true,
+                mergeable_state: 'clean',
+                user: { login: 'mallory-author' },
+                head: { sha: MERGE_GROUP_SHA, ref: 'feat/shadow-mg', repo: { full_name: 'acme-corp/checkout-svc' } },
+                base: { sha: BASE_SHA, ref: 'main', repo: { full_name: 'acme-corp/checkout-svc' } },
+              }),
+            };
+          }
+          if (method === 'GET' && path.startsWith('/repos/acme-corp/checkout-svc/pulls/7/reviews')) {
+            return {
+              status: 200,
+              headers: {},
+              body: JSON.stringify([
+                {
+                  id: 701,
+                  user: { login: 'alice' },
+                  state: pr7ReviewState,
+                  commit_id: HEAD_SHA,
+                  body: pr7ReviewState === 'APPROVED' ? 'LGTM' : 'Hold merge queue',
+                  submitted_at: '2026-12-28T11:00:00Z',
+                },
+              ]),
+            };
+          }
+          if (method === 'GET' && path.startsWith('/repos/acme-corp/checkout-svc/pulls/999/reviews')) {
+            return {
+              status: 200,
+              headers: {},
+              body: JSON.stringify([
+                {
+                  id: 9991,
+                  user: { login: 'alice' },
+                  state: 'APPROVED',
+                  commit_id: MERGE_GROUP_SHA,
+                  body: 'Approved decoy PR',
+                  submitted_at: '2026-12-28T11:00:00Z',
+                },
+              ]),
+            };
+          }
+          if (method === 'GET' && path.includes('/check-runs?')) {
+            return {
+              status: 200,
+              headers: {},
+              body: JSON.stringify({
+                total_count: 1,
+                check_runs: [{ name: 'ci/test', status: 'completed', conclusion: 'success', app: { id: 15368 } }],
+              }),
+            };
+          }
+          if (method === 'GET' && path.includes('/status?')) {
+            return { status: 200, headers: {}, body: JSON.stringify({ total_count: 0, statuses: [] }) };
+          }
+          if (method === 'POST' && path === '/graphql') {
+            const parsed = object(parseStrictJson(body ?? '{}'));
+            const vars = isPlainObject(parsed.variables) ? parsed.variables : {};
+            const prNum = typeof vars.pr === 'number' ? vars.pr : 7;
+            return { status: 200, headers: {}, body: makeGraphqlThreadsResponse([], false, null, prNum) };
+          }
+          return { status: 200, headers: {}, body: '[]' };
+        },
+      });
+
+      let nowClock = 1_700_200_000_000;
+      const app = new ServerGateApp({
+        store,
+        client,
+        webhookSecret: SECRET,
+        nowMs: () => nowClock,
+      });
+
+      const drainAll = async () => {
+        for (let i = 0; i < 8; i++) {
+          const r = await app.processNextOutboxItem();
+          if (!r.processed) break;
+        }
+      };
+
+      // 1) 建立活躍 merge_group（綁定 PR #7）並完成初次綠燈裁決
+      const mgBody = Buffer.from(
+        JSON.stringify({
+          action: 'checks_requested',
+          installation: { id: 9001 },
+          repository: { full_name: 'acme-corp/checkout-svc' },
+          merge_group: {
+            head_sha: MERGE_GROUP_SHA,
+            head_ref: `refs/heads/gh-readonly-queue/main/pr-7-${HEAD_SHA}`,
+            base_ref: 'refs/heads/main',
+          },
+        }),
+        'utf8',
+      );
+      const mgRes = await app.handleHttpWebhook(mgBody, {
+        'x-github-event': 'merge_group',
+        'x-github-delivery': 'a1111111-1111-4111-8111-111111111111',
+        'x-hub-signature-256': signBody(mgBody),
+      });
+      expect(mgRes.status).toBe(202);
+      await drainAll();
+      expect(checkPatches.find((p) => p.headSha === MERGE_GROUP_SHA)?.conclusion).toBe('success');
+
+      // 2) PR #7 收到 CHANGES_REQUESTED 且另有一張指向 MERGE_GROUP_SHA 的已核准開放 PR #999：
+      //    第一次投遞遭遇暫時性 Outbox 失敗回 503；以「完全相同 deliveryId」重送時必須原子入列 PR #7 + MERGE_GROUP_SHA，且不被 PR #999 遮蔽。
+      pr7ReviewState = 'CHANGES_REQUESTED';
+      openShadowPrOnMergeGroupSha = true;
+      checkPatches.length = 0;
+      enqueueCalls = 0;
+      failNextEnqueue = true;
+
+      const reviewBody = Buffer.from(
+        JSON.stringify({
+          action: 'submitted',
+          installation: { id: 9001 },
+          repository: { full_name: 'acme-corp/checkout-svc' },
+          pull_request: {
+            number: 7,
+            head: { sha: HEAD_SHA, repo: { id: 100 } },
+            base: { ref: 'main', repo: { id: 100 } },
+          },
+          review: { id: 702, state: 'changes_requested', user: { login: 'alice' } },
+        }),
+        'utf8',
+      );
+      const sameDeliveryHeaders = {
+        'x-github-event': 'pull_request_review',
+        'x-github-delivery': 'a1111111-1111-4111-8111-222222222222',
+        'x-hub-signature-256': signBody(reviewBody),
+      };
+
+      const transient503 = await app.handleHttpWebhook(reviewBody, sameDeliveryHeaders);
+      expect(transient503.status).toBe(503);
+
+      const retried202 = await app.handleHttpWebhook(reviewBody, sameDeliveryHeaders);
+      expect(retried202.status).toBe(202);
+      expect(retried202.body.deduplicated).toBe(false);
+      // 一次失敗 + 一次重試共只呼叫 2 次單一原子 enqueueDirty（無額外非原子二次 enqueueDirty）
+      expect(enqueueCalls).toBe(2);
+
+      await drainAll();
+      expect(checkPatches.find((p) => p.headSha === HEAD_SHA)?.conclusion).toBe('failure');
+      expect(checkPatches.find((p) => p.headSha === MERGE_GROUP_SHA)?.conclusion).toBe('failure');
+
+      // 3) 銷毀 merge_group 後，後續對 PR #7 的新審查事件或 onlyIfActiveMergeGroup 絕不得復活已銷毀的 merge_group
+      const destroyBody = Buffer.from(
+        JSON.stringify({
+          action: 'destroyed',
+          installation: { id: 9001 },
+          repository: { full_name: 'acme-corp/checkout-svc' },
+          merge_group: { head_sha: MERGE_GROUP_SHA, base_ref: 'refs/heads/main' },
+        }),
+        'utf8',
+      );
+      const destroyRes = await app.handleHttpWebhook(destroyBody, {
+        'x-github-event': 'merge_group',
+        'x-github-delivery': 'a1111111-1111-4111-8111-333333333333',
+        'x-hub-signature-256': signBody(destroyBody),
+      });
+      expect(destroyRes.status).toBe(202);
+      expect(await innerStore.getActiveMergeGroup('acme-corp/checkout-svc', MERGE_GROUP_SHA, nowClock)).toBeNull();
+
+      checkPatches.length = 0;
+      const postDestroyRes = await app.handleHttpWebhook(reviewBody, {
+        'x-github-event': 'pull_request_review',
+        'x-github-delivery': 'a1111111-1111-4111-8111-444444444444',
+        'x-hub-signature-256': signBody(reviewBody),
+      });
+      expect(postDestroyRes.status).toBe(202);
+      await innerStore.enqueueDirty(
+        {
+          taskKind: 'evaluate_head',
+          targetKind: 'merge_group',
+          installationId: 9001,
+          repository: 'acme-corp/checkout-svc',
+          headSha: MERGE_GROUP_SHA,
+          prNumber: 7,
+          prNumbers: [7],
+          event: 'late_write_repair',
+        },
+        'a1111111-1111-4111-8111-555555555555',
+        nowClock,
+        { onlyIfActiveMergeGroup: true },
+      );
+      expect(await innerStore.getActiveMergeGroup('acme-corp/checkout-svc', MERGE_GROUP_SHA, nowClock)).toBeNull();
+      await drainAll();
+      expect(checkPatches.some((p) => p.headSha === MERGE_GROUP_SHA)).toBe(false);
+
+      // 4) 驗證 24h deliveries 容量上限 fail-closed：滿載時既有 deliveryId 仍可去重，新 deliveryId 拒絕並回 503，逾時修剪後恢復可寫
+      const cappedMem = new InMemoryOutboxStore(60_000, 2);
+      const cappedFile = new FileOutboxStore(join(dir, 'capped.json'), 60_000, 2);
+      for (const capped of [cappedMem, cappedFile]) {
+        const cappedApp = new ServerGateApp({
+          store: capped,
+          client,
+          webhookSecret: SECRET,
+          nowMs: () => nowClock,
+        });
+        const d1 = {
+          'x-github-event': 'pull_request_review',
+          'x-github-delivery': 'b1111111-1111-4111-8111-111111111111',
+          'x-hub-signature-256': signBody(reviewBody),
+        };
+        const d2 = {
+          'x-github-event': 'pull_request_review',
+          'x-github-delivery': 'b1111111-1111-4111-8111-222222222222',
+          'x-hub-signature-256': signBody(reviewBody),
+        };
+        const d3 = {
+          'x-github-event': 'pull_request_review',
+          'x-github-delivery': 'b1111111-1111-4111-8111-333333333333',
+          'x-hub-signature-256': signBody(reviewBody),
+        };
+        expect((await cappedApp.handleHttpWebhook(reviewBody, d1)).status).toBe(202);
+        expect((await cappedApp.handleHttpWebhook(reviewBody, d2)).status).toBe(202);
+        const dup = await cappedApp.handleHttpWebhook(reviewBody, d1);
+        expect(dup.status).toBe(202);
+        expect(dup.body.deduplicated).toBe(true);
+        expect((await cappedApp.handleHttpWebhook(reviewBody, d3)).status).toBe(503);
+      }
+      nowClock += 61_000;
+      for (const capped of [cappedMem, cappedFile]) {
+        const cappedApp = new ServerGateApp({
+          store: capped,
+          client,
+          webhookSecret: SECRET,
+          nowMs: () => nowClock,
+        });
+        const afterExpiry = await cappedApp.handleHttpWebhook(reviewBody, {
+          'x-github-event': 'pull_request_review',
+          'x-github-delivery': 'b1111111-1111-4111-8111-333333333333',
+          'x-hub-signature-256': signBody(reviewBody),
+        });
+        expect(afterExpiry.status).toBe(202);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('enforces check-run parity & CLI hardening: deleted-user pull/issue comments, Link origin/boundary validation, check_run head_sha match, and strict PORT digits', async () => {
+    // 1) startServerFromEnv 嚴格拒絕非法 PORT（空字串、0、非數字、超出 65535）
+    const dummyClient = new GitHubAppClient({
+      appId: OWN_APP_ID,
+      privateKeyPem: TEST_PEM,
+      transport: async () => ({ status: 200, headers: {}, body: '[]' }),
+    });
+    const dummyApp = {
+      handleHttpWebhook: async () => ({ status: 202, body: { ok: true } }),
+      processNextOutboxItem: async () => ({ processed: false }),
+      pollAndRedeliverFailedWebhooks: async () => 0,
+      reconcileOpenPulls: async () => 0,
+    };
+    for (const badPort of ['', '   ', '0', '65536', 'abc', '-80', '8080.5', '1e4']) {
+      expect(() =>
+        startServerFromEnv({
+          env: { PORT: badPort },
+          client: dummyClient,
+          app: dummyApp,
+          server: { listen: () => {}, close: () => {} },
+          scheduleInterval: () => () => {},
+          log: () => {},
+        }),
+      ).toThrow('Invalid PORT');
+    }
+
+    // 2) extractNextDeliveriesRestPath 嚴格驗證 Link 標頭之 origin 與 /app/hook/deliveries 分隔邊界
+    for (const badLink of [
+      '<https://evil.example/app/hook/deliveries?cursor=1>; rel="next"',
+      '<http://api.github.com/app/hook/deliveries?cursor=1>; rel="next"',
+      '<//evil.example/app/hook/deliveries?cursor=1>; rel="next"',
+      '<https://api.github.com/app/hook/deliveries_spoof?cursor=1>; rel="next"',
+      '<https://api.github.com/app/hook/deliveries/../../repos/acme/sec>; rel="next"',
+      '</app/hook/deliveries_spoof?cursor=1>; rel="next"',
+    ]) {
+      const badLinkClient = new GitHubAppClient({
+        appId: OWN_APP_ID,
+        privateKeyPem: TEST_PEM,
+        transport: async () => ({
+          status: 200,
+          headers: { link: badLink },
+          body: JSON.stringify([
+            {
+              id: 1,
+              guid: 'c1111111-1111-4111-8111-111111111111',
+              status_code: 202,
+              delivered_at: '2026-12-28T10:00:00Z',
+              redelivery: false,
+            },
+          ]),
+        }),
+      });
+      await expect(badLinkClient.listRecentDeliveries()).rejects.toThrow(OperationError);
+    }
+
+    // 3) fetchCheckRunsForCommit 比對 cr.head_sha；inlineBotMode 缺 pull_request_review_id 且 user: null 必須 fail closed；
+    //    issue_comment user: null 即使 policy.review.logins 含 'ghost' 也絕不可匹配。
+    let injectedCheckHeadSha: string | undefined = HEAD_SHA;
+    let pullCommentsPayload: Array<Record<string, unknown>> = [];
+    let issueCommentsPayload: Array<Record<string, unknown>> = [];
+
+    const parityClient = new GitHubAppClient({
+      appId: OWN_APP_ID,
+      privateKeyPem: TEST_PEM,
+      transport: async ({ method, path }) => {
+        if (method === 'GET' && path === '/repos/acme-corp/checkout-svc/pulls/7') {
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify({
+              number: 7,
+              state: 'open',
+              merged: false,
+              draft: false,
+              mergeable: true,
+              mergeable_state: 'clean',
+              user: { login: 'bob-author' },
+              head: { sha: HEAD_SHA, ref: 'feat/parity', repo: { full_name: 'acme-corp/checkout-svc' } },
+              base: { sha: BASE_SHA, ref: 'main', repo: { full_name: 'acme-corp/checkout-svc' } },
+            }),
+          };
+        }
+        if (method === 'GET' && path.includes('/check-runs?')) {
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify({
+              total_count: 1,
+              check_runs: [
+                {
+                  name: 'ci/test',
+                  status: 'completed',
+                  conclusion: 'success',
+                  ...(injectedCheckHeadSha !== undefined ? { head_sha: injectedCheckHeadSha } : {}),
+                  app: { id: 15368 },
+                },
+              ],
+            }),
+          };
+        }
+        if (method === 'GET' && path.includes('/status?')) {
+          return { status: 200, headers: {}, body: JSON.stringify({ total_count: 0, statuses: [] }) };
+        }
+        if (method === 'GET' && path.includes('/pulls/7/reviews')) {
+          return { status: 200, headers: {}, body: '[]' };
+        }
+        if (method === 'GET' && path.includes('/pulls/7/comments')) {
+          return { status: 200, headers: {}, body: JSON.stringify(pullCommentsPayload) };
+        }
+        if (method === 'GET' && path.includes('/issues/7/comments')) {
+          return { status: 200, headers: {}, body: JSON.stringify(issueCommentsPayload) };
+        }
+        if (method === 'POST' && path === '/graphql') {
+          return { status: 200, headers: {}, body: makeGraphqlThreadsResponse([]) };
+        }
+        return { status: 200, headers: {}, body: '[]' };
+      },
+    });
+
+    const reader = parityClient.createReadOnlyForgeReader('ghs_parity_tok');
+    injectedCheckHeadSha = HEAD_SHA_2;
+    await expect(parityClient.listCombinedChecksForCommit('acme-corp/checkout-svc', HEAD_SHA, 'ghs_parity_tok')).rejects.toThrow(
+      OperationError,
+    );
+    injectedCheckHeadSha = HEAD_SHA;
+
+    const geminiGhostPolicy = parsePolicy({
+      schemaVersion: 1,
+      baseBranches: ['main'],
+      releaseBranches: [],
+      requiredChecks: [{ name: 'ci/test', appId: 15368 }],
+      review: { kind: 'gemini', logins: ['gemini-code-assist[bot]', 'ghost'], minimum: 1 },
+      mergeMethod: 'squash',
+    });
+    pullCommentsPayload = [{ id: 88, user: null, body: 'orphan deleted inline comment' }];
+    await expect(
+      reader.collectSnapshot('acme-corp/checkout-svc', 7, geminiGhostPolicy, { includeDependents: false }),
+    ).rejects.toThrow(OperationError);
+
+    pullCommentsPayload = [];
+    const codexGhostPolicy = parsePolicy({
+      schemaVersion: 1,
+      baseBranches: ['main'],
+      releaseBranches: [],
+      requiredChecks: [{ name: 'ci/test', appId: 15368 }],
+      review: { kind: 'codex', logins: ['ghost'], minimum: 1 },
+      mergeMethod: 'squash',
+    });
+    issueCommentsPayload = [
+      {
+        id: 501,
+        user: null,
+        body: `<!-- codex-pull-request-review-summary -->\nCodex reviewed ${HEAD_SHA} at 2026-12-28T10:05:00Z: no issues found.`,
+        created_at: '2026-12-28T10:05:00Z',
+        updated_at: '2026-12-28T10:05:00Z',
+      },
+    ];
+    const snapWithDeletedIssueComment = await reader.collectSnapshot('acme-corp/checkout-svc', 7, codexGhostPolicy, {
+      includeDependents: false,
+    });
+    expect(snapWithDeletedIssueComment.reviews).toEqual([]);
   });
 });

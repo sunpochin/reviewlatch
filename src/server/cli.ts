@@ -1,5 +1,6 @@
 // 檔案用途：伺服器端 GitHub App Gate 獨立啟動入口（支援 node >= 22.6 strip-types 與 bun），不與本機 CLI src/cli.ts 混用；所在層：伺服器啟動層（不匯入至 src/index.ts）；主要關聯：src/server/app.ts、deploy/Dockerfile.server-gate。
-import { readFileSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { GitHubAppClient } from './check-run.ts';
 import { createWebhookHttpServer, ServerGateApp } from './app.ts';
 import { FileOutboxStore, type OutboxStore } from './webhook.ts';
@@ -32,6 +33,20 @@ function requiredEnv(env: Readonly<Record<string, string | undefined>>, name: st
   return val;
 }
 
+function parsePort(raw: string | undefined): number {
+  if (raw === undefined) return 8787;
+  const trimmed = raw.trim();
+  // 嚴格驗證 PORT 為純十進位數字且介於 1..65535，拒絕空字串、0（系統隨機埠）或非數字輸入。
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error('Invalid PORT: must be digits in 1..65535');
+  }
+  const port = Number(trimmed);
+  if (!Number.isSafeInteger(port) || port < 1 || port > 65_535) {
+    throw new Error('Invalid PORT: must be digits in 1..65535');
+  }
+  return port;
+}
+
 function parsePositiveIntervalMs(raw: string | undefined, fallbackMs: number, name: string): number {
   const trimmed = raw?.trim();
   if (!trimmed) return fallbackMs;
@@ -54,7 +69,7 @@ const defaultScheduleInterval: IntervalScheduleFn = (callback, intervalMs) => {
 export function startServerFromEnv(overrides: StartServerDependencies = {}): { close: () => void } {
   const env = overrides.env ?? process.env;
   const host = (env.REVIEWLATCH_GITHUB_HOST ?? 'github.com').trim();
-  const port = Number(env.PORT ?? '8787');
+  const port = parsePort(env.PORT);
   const checkName = (env.REVIEWLATCH_CHECK_NAME ?? 'reviewlatch/gate').trim();
   const recoveryIntervalMs = parsePositiveIntervalMs(
     env.REVIEWLATCH_RECOVERY_INTERVAL_MS,
@@ -172,7 +187,19 @@ export function startServerFromEnv(overrides: StartServerDependencies = {}): { c
   };
 }
 
-const isDirectEntry = typeof process !== 'undefined' && Array.isArray(process.argv) && process.argv[1]?.endsWith('cli.ts');
-if (isDirectEntry) {
+function isDirectEntrypoint(): boolean {
+  if (typeof process === 'undefined' || !Array.isArray(process.argv)) return false;
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    // 透過 realpathSync + fileURLToPath(import.meta.url) 精確比對真實檔案路徑，避免本機 src/cli.ts 或同名腳本意外啟動 HTTP 監聽。
+    const currentFile = realpathSync(fileURLToPath(import.meta.url));
+    return realpathSync(entry) === currentFile;
+  } catch {
+    return false;
+  }
+}
+
+if (isDirectEntrypoint()) {
   startServerFromEnv();
 }

@@ -165,28 +165,31 @@ function matchesRepoAscii(actual: unknown, expected: string): boolean {
   );
 }
 
-function extractNextDeliveriesRestPath(linkHeader: string | undefined): string | null {
+function extractNextDeliveriesRestPath(linkHeader: string | undefined, expectedApiOrigin: string): string | null {
   if (typeof linkHeader !== 'string' || !linkHeader.length) return null;
   for (const segment of linkHeader.split(',')) {
     const relNext = /<([^>]+)>;\s*rel="next"/i.exec(segment);
     if (!relNext || relNext[1] === undefined) continue;
     const rawTarget = relNext[1].trim();
-    let pathnameAndSearch: string;
-    if (rawTarget.startsWith('/')) {
-      pathnameAndSearch = rawTarget;
-    } else {
-      try {
-        const parsed = new URL(rawTarget);
-        pathnameAndSearch = `${parsed.pathname}${parsed.search}`;
-      } catch {
-        throw new OperationError('github');
-      }
+    if (rawTarget.startsWith('//')) {
+      throw new OperationError('github');
     }
+    let parsed: URL;
+    try {
+      parsed = rawTarget.startsWith('/') ? new URL(rawTarget, expectedApiOrigin) : new URL(rawTarget);
+    } catch {
+      throw new OperationError('github');
+    }
+    // 嚴格比對 Link 標頭之 origin（協定＋主機＋連接埠），防止惡意或異常標頭誘導跨主機請求或降級協定。
+    if (parsed.origin.toLowerCase() !== expectedApiOrigin.toLowerCase()) {
+      throw new OperationError('github');
+    }
+    const pathnameAndSearch = `${parsed.pathname}${parsed.search}`;
     const stripped = pathnameAndSearch.startsWith('/api/v3/')
       ? pathnameAndSearch.slice('/api/v3'.length)
       : pathnameAndSearch;
-    // 嚴格鎖定 /app/hook/deliveries 路徑前綴，防止惡意或異常 Link 標頭誘導跨端點請求。
-    if (!stripped.startsWith('/app/hook/deliveries')) {
+    // 嚴格鎖定 /app/hook/deliveries 與分隔邊界（僅允許結尾、'?' 或 '/'），阻擋前綴碰撞（如 /app/hook/deliveries_evil）與路徑穿越。
+    if (!/^\/app\/hook\/deliveries(?:$|[?/])/.test(stripped)) {
       throw new OperationError('github');
     }
     return stripped;
@@ -200,6 +203,7 @@ export class GitHubAppClient {
   private readonly privateKeyPem: string;
   private readonly transport: GitHubAppApiTransport;
   private readonly isApiSubdomain: boolean;
+  private readonly apiOrigin: string;
 
   constructor(options: {
     appId: number;
@@ -214,11 +218,12 @@ export class GitHubAppClient {
     const allowed = options.allowedHosts ?? ['github.com'];
     this.host = normalizeAllowedHost(options.host ?? 'github.com', allowed);
     this.isApiSubdomain = this.host === 'github.com';
+    const apiHost = this.isApiSubdomain ? 'api.github.com' : this.host;
+    this.apiOrigin = `https://${apiHost}`;
 
     if (options.transport) {
       this.transport = options.transport;
     } else {
-      const apiHost = this.isApiSubdomain ? 'api.github.com' : this.host;
       const client = options.httpClient ?? new StrictHttpClient({
         allowedHosts: this.isApiSubdomain ? ['api.github.com', ...allowed] : allowed,
       });
@@ -558,7 +563,7 @@ export class GitHubAppClient {
         if (deliveredAtMs === null) throw new OperationError('github');
         out.push({ id, guid: rawGuid, statusCode, deliveredAtMs, redelivery });
       }
-      nextPath = extractNextDeliveriesRestPath(headers.link);
+      nextPath = extractNextDeliveriesRestPath(headers.link, this.apiOrigin);
     }
     return out;
   }
@@ -600,6 +605,13 @@ export class GitHubAppClient {
       const rows = array(wrap.check_runs, 'check_runs.check_runs');
       for (const rawCr of rows) {
         const cr = object(rawCr, 'check_run');
+        // 對齊 src/github.ts:524，若回應帶有 head_sha 則必須與查詢之目標 commit 完全一致，防止快取錯置或異質 SHA 混入。
+        if (
+          cr.head_sha !== undefined
+          && (typeof cr.head_sha !== 'string' || cr.head_sha.toLowerCase() !== headSha.toLowerCase())
+        ) {
+          throw new OperationError('github');
+        }
         const appObj = isPlainObject(cr.app) ? cr.app : null;
         const appId = appObj && typeof appObj.id === 'number' ? integer(appObj.id, 'check_run.app.id', 1) : null;
         checks.push({
@@ -790,8 +802,12 @@ class GitHubAppForgeReader implements AsyncForgeReader {
       if (typeof reviewId === 'number' && Number.isSafeInteger(reviewId) && reviewId >= 1) {
         commentCounts.set(reviewId, (commentCounts.get(reviewId) ?? 0) + 1);
       } else if (inlineBotMode && policy !== null) {
-        const commentLogin = extractGitHubUserLogin(c.user, 'pull_comment.user');
-        if (policy.review.logins.includes(commentLogin)) {
+        // 對齊 src/github.ts:365，缺少 pull_request_review_id 時若 user 為 null（已刪除帳號）或非合法 login，無法排除其原屬受信任 bot，必須直接 fail closed。
+        const commentUser = isPlainObject(c.user) ? c.user.login : undefined;
+        if (typeof commentUser !== 'string' || !ASCII_LOGIN_RE.test(commentUser)) {
+          throw new OperationError('github');
+        }
+        if (policy.review.logins.includes(commentUser.toLowerCase())) {
           throw new OperationError('github');
         }
       }
@@ -828,7 +844,10 @@ class GitHubAppForgeReader implements AsyncForgeReader {
     if (policy !== null && policy.review.kind === 'codex') {
       const resolvedShortShas = new Map<string, string>();
       for (const comment of issueCommentRows) {
-        const login = extractGitHubUserLogin(comment.user, 'issue_comment.user');
+        // 已刪除帳號（user: null）映射為含 '#' 的合成識別，確保即使 policy.review.logins 誤列 'ghost' 也絕不會匹配已刪除帳號。
+        const login = comment.user === null
+          ? `ghost#issue-comment:${typeof comment.id === 'number' && Number.isSafeInteger(comment.id) ? comment.id : 'deleted'}`
+          : extractGitHubUserLogin(comment.user, 'issue_comment.user');
         if (!policy.review.logins.includes(login) || typeof comment.body !== 'string') continue;
         const updatedInstant = parseOptionalInstant(comment.updated_at);
         const createdInstant = parseOptionalInstant(comment.created_at);
@@ -899,7 +918,10 @@ class GitHubAppForgeReader implements AsyncForgeReader {
       }
     } else if (inlineBotMode && policy !== null) {
       for (const comment of issueCommentRows) {
-        const login = extractGitHubUserLogin(comment.user, 'issue_comment.user');
+        // 已刪除帳號（user: null）映射為含 '#' 的合成識別，確保即使 policy.review.logins 誤列 'ghost' 也絕不會匹配已刪除帳號。
+        const login = comment.user === null
+          ? `ghost#issue-comment:${typeof comment.id === 'number' && Number.isSafeInteger(comment.id) ? comment.id : 'deleted'}`
+          : extractGitHubUserLogin(comment.user, 'issue_comment.user');
         if (!policy.review.logins.includes(login) || typeof comment.body !== 'string') continue;
         if (!isBotFailureForKind(policy.review.kind, comment.body)) continue;
         const updatedInstant = parseOptionalInstant(comment.updated_at);

@@ -164,6 +164,7 @@ export class ServerGateApp {
         },
         repairUuid,
         now,
+        item.targetKind === 'merge_group' ? { onlyIfActiveMergeGroup: true } : undefined,
       );
     }
     return false;
@@ -184,11 +185,13 @@ export class ServerGateApp {
       const reader = this.client.createReadOnlyForgeReader(token);
       const rev = await reader.readRevision(item.repository, prNumber);
       const now = this.nowMs();
+      let dirtiedMergeGroups = 0;
+      let handledCrossInvalidationAtomically = false;
       if (rev.state === 'OPEN') {
         const syntheticId = deriveSyntheticDeliveryUuid(
           `pr_lookup:${item.key}:${item.dirtySeq}:${prNumber}:${rev.head}`,
         );
-        await this.store.enqueueDirty(
+        const queued = await this.store.enqueueDirty(
           {
             taskKind: 'evaluate_head',
             targetKind: 'pull_request_head',
@@ -201,11 +204,15 @@ export class ServerGateApp {
           },
           syntheticId,
           now,
+          { crossInvalidatePrNumbers: [prNumber] },
         );
+        if (queued.invalidatedMergeGroups !== undefined) {
+          dirtiedMergeGroups += queued.invalidatedMergeGroups.length;
+          handledCrossInvalidationAtomically = true;
+        }
       }
-      let dirtiedMergeGroups = 0;
-      if (this.store.listActiveMergeGroups) {
-        // PR 頂層 issue_comment（如 Codex / Gemini 阻擋摘要或配額錯誤）亦會影響包含該 PR 的活躍 merge_group，必須一併重驗。
+      if (!handledCrossInvalidationAtomically && this.store.listActiveMergeGroups) {
+        // PR 頂層 issue_comment（如 Codex / Gemini 阻擋摘要或配額錯誤）亦會影響包含該 PR 的活躍 merge_group，必須一併重驗且不復活已銷毀項目。
         const activeMergeGroups = await this.store.listActiveMergeGroups(item.repository, now);
         for (const mg of activeMergeGroups) {
           if (!mg.prNumbers.includes(prNumber)) continue;
@@ -227,6 +234,7 @@ export class ServerGateApp {
             },
             mgSyntheticId,
             now,
+            { onlyIfActiveMergeGroup: true },
           );
           dirtiedMergeGroups += 1;
         }
@@ -304,6 +312,7 @@ export class ServerGateApp {
             },
             mgSyntheticId,
             now,
+            { onlyIfActiveMergeGroup: true },
           );
           dirtiedMergeGroups += 1;
         }
@@ -419,7 +428,12 @@ export class ServerGateApp {
         : item.prNumber !== undefined
           ? [item.prNumber]
           : [];
-      const targetPrs = prNumbers.length > 0 ? prNumbers : fallbackPrs;
+      // merge_group 模式下必須聯集 fallbackPrs（佇列綁定的原始 PR），防止他人另開共用同一合成 head.sha 的開放 PR 遮蔽佇列中的目標 PR。
+      const targetPrs = item.targetKind === 'merge_group'
+        ? [...new Set([...prNumbers, ...fallbackPrs])]
+        : prNumbers.length > 0
+          ? prNumbers
+          : fallbackPrs;
 
       let finalDecision: Decision | null = null;
       let gateFailureTitle: string | null = null;

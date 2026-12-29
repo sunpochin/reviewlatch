@@ -410,7 +410,7 @@ describe('classifyGitHubWebhook', () => {
       forced: false,
     });
 
-    // merge_group.checks_requested（無 head_ref 與含 gh-readonly-queue head_ref）
+    // merge_group.checks_requested（無 head_ref、省略 base_sha 僅含 head_ref、完整 base_sha、以及矛盾雜湊 fail closed）
     expect(
       classifyGitHubWebhook({
         eventName: 'merge_group',
@@ -427,8 +427,48 @@ describe('classifyGitHubWebhook', () => {
       }),
     ).toMatchObject({
       kind: 'enqueue_dirty',
-      target: { targetKind: 'merge_group', headSha: HEAD_SHA, baseBranch: 'main', prNumbers: [] },
+      target: {
+        targetKind: 'merge_group',
+        headSha: HEAD_SHA,
+        baseBranch: 'main',
+        prNumbers: [],
+        expectedBaseSha: null,
+        expectedBaseShaPrefix: null,
+      },
     });
+
+    const mgPrefixOnly = classifyGitHubWebhook({
+      eventName: 'merge_group',
+      deliveryId: DELIVERY_3,
+      ownAppId: OWN_APP_ID,
+      rawBody: encodeUtf8Strict(
+        JSON.stringify({
+          action: 'checks_requested',
+          installation: { id: 9001 },
+          repository: { full_name: 'acme-corp/billing-api' },
+          merge_group: {
+            head_sha: HEAD_SHA,
+            base_ref: 'refs/heads/release/2026',
+            head_ref: `refs/heads/gh-readonly-queue/release/2026/pr-108-${PREV_SHA.slice(0, 12)}`,
+          },
+        }),
+      ),
+    });
+    expect(mgPrefixOnly).toMatchObject({
+      kind: 'enqueue_dirty',
+      target: {
+        targetKind: 'merge_group',
+        headSha: HEAD_SHA,
+        baseBranch: 'release/2026',
+        prNumbers: [108],
+        expectedBaseSha: null,
+        expectedBaseShaPrefix: PREV_SHA.slice(0, 12),
+      },
+    });
+    if (mgPrefixOnly.kind === 'enqueue_dirty') {
+      // 真實 GitHub head_ref 結尾雜湊是 base_sha 而非 PR head.sha，不得寫入 pinnedPrShas。
+      expect(mgPrefixOnly.target.pinnedPrShas).toBeUndefined();
+    }
 
     expect(
       classifyGitHubWebhook({
@@ -442,8 +482,9 @@ describe('classifyGitHubWebhook', () => {
             repository: { full_name: 'acme-corp/billing-api' },
             merge_group: {
               head_sha: HEAD_SHA,
+              base_sha: PREV_SHA,
               base_ref: 'refs/heads/release/2026',
-              head_ref: `refs/heads/gh-readonly-queue/release/2026/pr-108-${PREV_SHA}`,
+              head_ref: `refs/heads/gh-readonly-queue/release/2026/pr-108-${PREV_SHA.slice(0, 12)}`,
             },
           }),
         ),
@@ -455,9 +496,32 @@ describe('classifyGitHubWebhook', () => {
         headSha: HEAD_SHA,
         baseBranch: 'release/2026',
         prNumbers: [108],
-        expectedPrShas: { 108: PREV_SHA },
+        expectedBaseSha: PREV_SHA,
+        expectedBaseShaPrefix: PREV_SHA,
       },
     });
+
+    // head_ref 結尾 base 前綴與 payload.merge_group.base_sha 矛盾時必須直接 fail closed。
+    expect(() =>
+      classifyGitHubWebhook({
+        eventName: 'merge_group',
+        deliveryId: DELIVERY_3,
+        ownAppId: OWN_APP_ID,
+        rawBody: encodeUtf8Strict(
+          JSON.stringify({
+            action: 'checks_requested',
+            installation: { id: 9001 },
+            repository: { full_name: 'acme-corp/billing-api' },
+            merge_group: {
+              head_sha: HEAD_SHA,
+              base_sha: PREV_SHA,
+              base_ref: 'refs/heads/release/2026',
+              head_ref: `refs/heads/gh-readonly-queue/release/2026/pr-108-${HEAD_SHA.slice(0, 12)}`,
+            },
+          }),
+        ),
+      }),
+    ).toThrow(InputError);
 
     expect(
       classifyGitHubWebhook({

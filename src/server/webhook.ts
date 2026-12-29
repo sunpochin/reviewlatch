@@ -42,7 +42,8 @@ export const makeMergeGroupKey = makeMergeGroupMappingKey;
 
 const SHA256_HEADER_RE = /^sha256=([0-9a-f]{64})$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const EXPECTED_PR_SHA_PREFIX_RE = /^[0-9a-f]{7,64}$/i;
+const EXPECTED_BASE_SHA_PREFIX_RE = /^[0-9a-f]{7,64}$/i;
+const FULL_SHA40_RE = /^[0-9a-f]{40}$/i;
 
 const NATIVE_CRYPTO_HOOKS: WebhookCryptoHooks = {
   hmacSha256: (secretBytes, messageBytes) =>
@@ -59,7 +60,9 @@ export type DirtyTarget = {
   readonly prNumber?: number;
   readonly prNumbers?: readonly number[];
   readonly baseBranch?: string | null;
-  readonly expectedPrShas?: Readonly<Record<number, string>>;
+  readonly expectedBaseSha?: string | null;
+  readonly expectedBaseShaPrefix?: string | null;
+  readonly pinnedPrShas?: Readonly<Record<number, string>>;
   readonly taskKind?: OutboxTaskKind;
   readonly targetKind?: DirtyTargetKind;
   readonly event: string;
@@ -74,7 +77,9 @@ export type OutboxItem = {
   readonly headSha: string;
   readonly prNumber?: number;
   readonly prNumbers: readonly number[];
-  readonly expectedPrShas?: Readonly<Record<number, string>>;
+  readonly expectedBaseSha?: string | null;
+  readonly expectedBaseShaPrefix?: string | null;
+  readonly pinnedPrShas?: Readonly<Record<number, string>>;
   readonly dirtySeq: number;
   readonly attempts: number;
   readonly invalidationAttempts: number;
@@ -95,6 +100,8 @@ export type EnqueueDirtyOptions = {
   readonly crossInvalidatePrNumbers?: readonly number[];
   // 為 true 時僅在 state.mergeGroups 仍存在該紀錄時才入列，防止背景扇出或遲到寫入修復在併發銷毀後復活 merge_group。
   readonly onlyIfActiveMergeGroup?: boolean;
+  // 為 true 時不讀寫 24h deliveries 去重快取（供內部定期 reconcileOpenPulls 使用），避免大量開放 PR 耗盡 65,536 筆外部 Webhook 容量。
+  readonly ephemeralDelivery?: boolean;
 };
 
 export type EnqueueDirtyResult = {
@@ -137,6 +144,13 @@ export interface OutboxStore {
   ): Promise<void>;
   getKnownDeliveryIds?(nowMs?: number): Promise<ReadonlySet<string>>;
   registerMergeGroup?(record: ActiveMergeGroupRecord, nowMs?: number): Promise<void>;
+  pinMergeGroupPrSha?(
+    repository: string,
+    headSha: string,
+    prNumber: number,
+    prHeadSha: string,
+    nowMs?: number,
+  ): Promise<boolean>;
   destroyMergeGroup?(
     repository: string,
     headSha: string,
@@ -201,7 +215,17 @@ function mergePrNumbers(
   return [...merged].sort((a, b) => a - b);
 }
 
-function sanitizeExpectedPrShas(raw: unknown): Record<number, string> | undefined {
+function sanitizeExpectedBaseSha(raw: unknown): string | null {
+  if (typeof raw !== 'string' || !FULL_SHA40_RE.test(raw)) return null;
+  return raw.toLowerCase();
+}
+
+function sanitizeExpectedBaseShaPrefix(raw: unknown): string | null {
+  if (typeof raw !== 'string' || !EXPECTED_BASE_SHA_PREFIX_RE.test(raw)) return null;
+  return raw.toLowerCase();
+}
+
+function sanitizePinnedPrShas(raw: unknown): Record<number, string> | undefined {
   if (!isPlainObject(raw)) return undefined;
   const out: Record<number, string> = {};
   let count = 0;
@@ -212,7 +236,7 @@ function sanitizeExpectedPrShas(raw: unknown): Record<number, string> | undefine
       Number.isSafeInteger(prNum)
       && prNum >= 1
       && typeof v === 'string'
-      && EXPECTED_PR_SHA_PREFIX_RE.test(v)
+      && FULL_SHA40_RE.test(v)
     ) {
       out[prNum] = v.toLowerCase();
       count += 1;
@@ -221,11 +245,48 @@ function sanitizeExpectedPrShas(raw: unknown): Record<number, string> | undefine
   return count > 0 ? out : undefined;
 }
 
-function mergeExpectedPrShas(
+function mergeExpectedBasePair(
+  ...sources: ReadonlyArray<{ expectedBaseSha?: string | null; expectedBaseShaPrefix?: string | null } | undefined>
+): { expectedBaseSha: string | null; expectedBaseShaPrefix: string | null } {
+  let mergedBase: string | null = null;
+  let mergedPrefix: string | null = null;
+  for (const src of sources) {
+    if (!src) continue;
+    if (src.expectedBaseSha !== undefined && src.expectedBaseSha !== null) {
+      const validated = sha(src.expectedBaseSha, 'expectedBaseSha');
+      if (mergedBase !== null && mergedBase !== validated) {
+        throw new InputError('expectedBaseSha');
+      }
+      mergedBase = validated;
+    }
+    if (src.expectedBaseShaPrefix !== undefined && src.expectedBaseShaPrefix !== null) {
+      if (typeof src.expectedBaseShaPrefix !== 'string' || !EXPECTED_BASE_SHA_PREFIX_RE.test(src.expectedBaseShaPrefix)) {
+        throw new InputError('expectedBaseShaPrefix');
+      }
+      const norm = src.expectedBaseShaPrefix.toLowerCase();
+      if (mergedPrefix !== null && !mergedPrefix.startsWith(norm) && !norm.startsWith(mergedPrefix)) {
+        throw new InputError('expectedBaseShaPrefix');
+      }
+      if (mergedPrefix === null || norm.length > mergedPrefix.length) {
+        mergedPrefix = norm;
+      }
+    }
+  }
+  if (mergedBase !== null) {
+    if (mergedPrefix !== null && !mergedBase.startsWith(mergedPrefix)) {
+      throw new InputError('expectedBaseShaPrefix');
+    }
+    mergedPrefix = mergedBase;
+  }
+  return { expectedBaseSha: mergedBase, expectedBaseShaPrefix: mergedPrefix };
+}
+
+function mergePinnedPrShas(
   ...sources: ReadonlyArray<Readonly<Record<number, string>> | undefined>
 ): Record<number, string> | undefined {
   const out: Record<number, string> = {};
   let count = 0;
+  // 先寫入的釘選 PR HEAD SHA 優先且不可被後續事件覆寫，確保舊 merge_group 提交不會因 PR force-push 被誤認證。
   for (const src of sources) {
     if (!src) continue;
     for (const [k, v] of Object.entries(src)) {
@@ -233,8 +294,9 @@ function mergeExpectedPrShas(
       if (
         Number.isSafeInteger(prNum)
         && prNum >= 1
+        && !Object.hasOwn(out, prNum)
         && typeof v === 'string'
-        && EXPECTED_PR_SHA_PREFIX_RE.test(v)
+        && FULL_SHA40_RE.test(v)
       ) {
         out[prNum] = v.toLowerCase();
         count += 1;
@@ -242,6 +304,18 @@ function mergeExpectedPrShas(
     }
   }
   return count > 0 ? out : undefined;
+}
+
+function hasAllIncomingPrs(
+  existing: OutboxItem | undefined,
+  target: DirtyTarget,
+  taskKind: OutboxTaskKind,
+): boolean {
+  if (!existing || taskKind !== 'evaluate_head') return false;
+  if (existing.headSha.toLowerCase() !== target.headSha.toLowerCase()) return false;
+  const incomingPrs = mergePrNumbers([], target.prNumbers, target.prNumber);
+  if (incomingPrs.length === 0) return true;
+  return incomingPrs.every((prNum) => existing.prNumbers.includes(prNum));
 }
 
 function buildUpdatedMergeGroupRecord(
@@ -253,7 +327,9 @@ function buildUpdatedMergeGroupRecord(
     readonly prNumbers?: readonly number[];
     readonly prNumber?: number;
     readonly baseBranch?: string | null;
-    readonly expectedPrShas?: Readonly<Record<number, string>>;
+    readonly expectedBaseSha?: string | null;
+    readonly expectedBaseShaPrefix?: string | null;
+    readonly pinnedPrShas?: Readonly<Record<number, string>>;
   },
   nowMs: number,
 ): ActiveMergeGroupRecord {
@@ -262,14 +338,17 @@ function buildUpdatedMergeGroupRecord(
   const installationId = integer(input.installationId, 'installationId', 1);
   const prNumbers = mergePrNumbers(existing?.prNumbers ?? [], input.prNumbers, input.prNumber);
   const baseBranch = input.baseBranch !== undefined ? input.baseBranch : (existing?.baseBranch ?? null);
-  const expectedPrShas = mergeExpectedPrShas(existing?.expectedPrShas, input.expectedPrShas);
+  const basePair = mergeExpectedBasePair(existing, input);
+  const pinnedPrShas = mergePinnedPrShas(existing?.pinnedPrShas, input.pinnedPrShas);
   return {
     repository,
     installationId,
     headSha,
     prNumbers,
     baseBranch,
-    ...(expectedPrShas ? { expectedPrShas } : {}),
+    expectedBaseSha: basePair.expectedBaseSha,
+    expectedBaseShaPrefix: basePair.expectedBaseShaPrefix,
+    ...(pinnedPrShas ? { pinnedPrShas } : {}),
     updatedAtMs: nowMs,
   };
 }
@@ -293,11 +372,16 @@ function buildNextEnqueuedItem(
   const basePrNumbers = mergePrNumbers(existing?.prNumbers ?? [], activeMergeGroup?.prNumbers, undefined);
   const prNumbers = mergePrNumbers(basePrNumbers, target.prNumbers, target.prNumber);
   const firstPr = prNumbers[0] ?? target.prNumber ?? existing?.prNumber;
-  const expectedPrShas = mergeExpectedPrShas(
-    existing?.expectedPrShas,
-    activeMergeGroup?.expectedPrShas,
-    target.expectedPrShas,
+  const basePair = mergeExpectedBasePair(existing, activeMergeGroup ?? undefined, target);
+  const pinnedPrShas = mergePinnedPrShas(
+    existing?.pinnedPrShas,
+    activeMergeGroup?.pinnedPrShas,
+    target.pinnedPrShas,
   );
+  const includeBaseFields =
+    targetKind === 'merge_group'
+    || basePair.expectedBaseSha !== null
+    || basePair.expectedBaseShaPrefix !== null;
   const dirtySeq = (existing?.dirtySeq ?? 0) + 1;
   const invAttempts = existing?.invalidationAttempts ?? 0;
   const snapAttempts = existing?.snapshotAttempts ?? 0;
@@ -311,7 +395,8 @@ function buildNextEnqueuedItem(
     headSha: taskKind === 'evaluate_head' ? sha(target.headSha, 'headSha') : UNKNOWN_COMMIT_SHA,
     prNumber: firstPr,
     prNumbers,
-    ...(expectedPrShas ? { expectedPrShas } : {}),
+    ...(includeBaseFields ? basePair : {}),
+    ...(pinnedPrShas ? { pinnedPrShas } : {}),
     dirtySeq,
     // 禁止在 enqueueDirty 時歸零重試計數，避免持續失敗期間收到新事件導致無限重試而無法進入 fail-closed failure。
     attempts: existing ? Math.max(existing.attempts, invAttempts + snapAttempts) : 0,
@@ -399,14 +484,23 @@ export class InMemoryOutboxStore implements OutboxStore {
     const normDeliveryId = parseDeliveryId(deliveryId);
     const taskKind = target.taskKind ?? 'evaluate_head';
     const key = makeTargetKey(target.repository, target.headSha, taskKind, target.prNumber);
+    const ephemeral = options?.ephemeralDelivery === true;
 
-    if (this.deliveries.has(normDeliveryId)) {
-      const existing = this.items.get(key);
-      return { deduplicated: true, dirtySeq: existing?.dirtySeq ?? 0, key, invalidatedMergeGroups: [] };
-    }
-    // 24h 去重視窗達硬上限（預設 65,536）時必須直接 fail closed，禁止靜默驅逐尚未過期的 deliveryId。
-    if (this.deliveries.size >= this.maxDeliveries) {
-      throw new InputError('seenDeliveries.capacityExceeded');
+    if (ephemeral) {
+      // 定期對帳不佔用外部 Webhook 24h 去重快取，改以現有開放佇列項目與 PR 清單避免無謂重排。
+      const existingOpen = this.items.get(key);
+      if (hasAllIncomingPrs(existingOpen, target, taskKind)) {
+        return { deduplicated: true, dirtySeq: existingOpen!.dirtySeq, key, invalidatedMergeGroups: [] };
+      }
+    } else {
+      if (this.deliveries.has(normDeliveryId)) {
+        const existing = this.items.get(key);
+        return { deduplicated: true, dirtySeq: existing?.dirtySeq ?? 0, key, invalidatedMergeGroups: [] };
+      }
+      // 24h 去重視窗達硬上限（預設 65,536）時必須直接 fail closed，禁止靜默驅逐尚未過期的 deliveryId。
+      if (this.deliveries.size >= this.maxDeliveries) {
+        throw new InputError('seenDeliveries.capacityExceeded');
+      }
     }
 
     let nextMgEntry: { mgKey: string; record: ActiveMergeGroupRecord } | null = null;
@@ -459,7 +553,9 @@ export class InMemoryOutboxStore implements OutboxStore {
             prNumber: mg.prNumbers[0],
             prNumbers: mg.prNumbers,
             baseBranch: mg.baseBranch,
-            expectedPrShas: mg.expectedPrShas,
+            expectedBaseSha: mg.expectedBaseSha,
+            expectedBaseShaPrefix: mg.expectedBaseShaPrefix,
+            pinnedPrShas: mg.pinnedPrShas,
             event: target.event,
           },
           this.items.get(mgItemKey),
@@ -478,7 +574,9 @@ export class InMemoryOutboxStore implements OutboxStore {
     for (const mgItem of crossUpdatedItems) {
       this.items.set(mgItem.key, mgItem);
     }
-    this.deliveries.set(normDeliveryId, nowMs);
+    if (!ephemeral) {
+      this.deliveries.set(normDeliveryId, nowMs);
+    }
     return { deduplicated: false, dirtySeq: item.dirtySeq, key, invalidatedMergeGroups };
   }
 
@@ -491,6 +589,39 @@ export class InMemoryOutboxStore implements OutboxStore {
       record.updatedAtMs || nowMs,
     );
     this.mergeGroups.set(mgKey, updated);
+  }
+
+  public async pinMergeGroupPrSha(
+    repository: string,
+    headSha: string,
+    prNumber: number,
+    prHeadSha: string,
+    nowMs = Date.now(),
+  ): Promise<boolean> {
+    this.pruneDeliveries(nowMs);
+    const repo = validateRepositoryPath('github', repository, 'repository');
+    const mgSha = sha(headSha, 'headSha');
+    const prNum = integer(prNumber, 'prNumber', 1);
+    const pinnedSha = sha(prHeadSha, 'prHeadSha');
+    const mgKey = makeMergeGroupKey(repo, mgSha);
+    const existingMg = this.mergeGroups.get(mgKey);
+    // 僅更新仍處於活躍狀態的 merge_group 映射，避免併發 destroyed 後重新復活已銷毀紀錄。
+    if (!existingMg) return false;
+    const prevPinned = existingMg.pinnedPrShas?.[prNum];
+    if (prevPinned !== undefined) {
+      return prevPinned.toLowerCase() === pinnedSha;
+    }
+    const nextPinned: Record<number, string> = { ...(existingMg.pinnedPrShas ?? {}), [prNum]: pinnedSha };
+    this.mergeGroups.set(mgKey, { ...existingMg, pinnedPrShas: nextPinned });
+    const itemKey = makeTargetKey(repo, mgSha, 'evaluate_head');
+    const existingItem = this.items.get(itemKey);
+    if (existingItem) {
+      this.items.set(itemKey, {
+        ...existingItem,
+        pinnedPrShas: mergePinnedPrShas(existingItem.pinnedPrShas, nextPinned),
+      });
+    }
+    return true;
   }
 
   public async destroyMergeGroup(
@@ -729,21 +860,28 @@ export class FileOutboxStore implements OutboxStore {
             ? v.prNumber
             : undefined;
           const mergedPrs = mergePrNumbers([], rawPrNumbers, singlePr);
-          const expectedPrShas = sanitizeExpectedPrShas(v.expectedPrShas);
+          // 刻意忽略舊版磁碟檔案中的 expectedPrShas（先前誤存 merge_group.head_ref 的 base_sha），僅還原新欄位。
+          const expectedBaseSha = sanitizeExpectedBaseSha(v.expectedBaseSha);
+          const expectedBaseShaPrefix = expectedBaseSha ?? sanitizeExpectedBaseShaPrefix(v.expectedBaseShaPrefix);
+          const pinnedPrShas = sanitizePinnedPrShas(v.pinnedPrShas);
           const invAttempts = typeof v.invalidationAttempts === 'number' ? Number(v.invalidationAttempts) : 0;
           const snapAttempts = typeof v.snapshotAttempts === 'number' ? Number(v.snapshotAttempts) : 0;
           const baseAttempts = typeof v.attempts === 'number' ? Number(v.attempts) : 0;
+          const targetKind = parseTargetKind(v.targetKind);
+          const includeBaseFields =
+            targetKind === 'merge_group' || expectedBaseSha !== null || expectedBaseShaPrefix !== null;
 
           items[k] = {
             key: v.key,
             taskKind: parseTaskKind(v.taskKind),
-            targetKind: parseTargetKind(v.targetKind),
+            targetKind,
             installationId: Number(v.installationId),
             repository: String(v.repository),
             headSha: String(v.headSha),
             prNumber: mergedPrs[0] ?? singlePr,
             prNumbers: mergedPrs,
-            ...(expectedPrShas ? { expectedPrShas } : {}),
+            ...(includeBaseFields ? { expectedBaseSha, expectedBaseShaPrefix } : {}),
+            ...(pinnedPrShas ? { pinnedPrShas } : {}),
             dirtySeq: Number(v.dirtySeq),
             attempts: Math.max(baseAttempts, invAttempts + snapAttempts),
             invalidationAttempts: invAttempts,
@@ -775,14 +913,18 @@ export class FileOutboxStore implements OutboxStore {
           const rawPrNumbers = Array.isArray(v.prNumbers)
             ? v.prNumbers.filter((n): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 1)
             : [];
-          const expectedPrShas = sanitizeExpectedPrShas(v.expectedPrShas);
+          const expectedBaseSha = sanitizeExpectedBaseSha(v.expectedBaseSha);
+          const expectedBaseShaPrefix = expectedBaseSha ?? sanitizeExpectedBaseShaPrefix(v.expectedBaseShaPrefix);
+          const pinnedPrShas = sanitizePinnedPrShas(v.pinnedPrShas);
           mergeGroups[k] = {
             repository: v.repository,
             installationId: Number(v.installationId),
             headSha: v.headSha.toLowerCase(),
             prNumbers: mergePrNumbers([], rawPrNumbers, undefined),
             baseBranch: typeof v.baseBranch === 'string' ? v.baseBranch : null,
-            ...(expectedPrShas ? { expectedPrShas } : {}),
+            expectedBaseSha,
+            expectedBaseShaPrefix,
+            ...(pinnedPrShas ? { pinnedPrShas } : {}),
             updatedAtMs: typeof v.updatedAtMs === 'number' && Number.isFinite(v.updatedAtMs) ? v.updatedAtMs : 0,
           };
         }
@@ -862,11 +1004,19 @@ export class FileOutboxStore implements OutboxStore {
       const normDeliveryId = parseDeliveryId(deliveryId);
       const taskKind = target.taskKind ?? 'evaluate_head';
       const key = makeTargetKey(target.repository, target.headSha, taskKind, target.prNumber);
-      if (Object.hasOwn(state.deliveries, normDeliveryId)) {
-        return { deduplicated: true, dirtySeq: state.items[key]?.dirtySeq ?? 0, key, invalidatedMergeGroups: [] };
-      }
-      if (Object.keys(state.deliveries).length >= this.maxDeliveries) {
-        throw new InputError('seenDeliveries.capacityExceeded');
+      const ephemeral = options?.ephemeralDelivery === true;
+      if (ephemeral) {
+        const existingOpen = state.items[key];
+        if (hasAllIncomingPrs(existingOpen, target, taskKind)) {
+          return { deduplicated: true, dirtySeq: existingOpen!.dirtySeq, key, invalidatedMergeGroups: [] };
+        }
+      } else {
+        if (Object.hasOwn(state.deliveries, normDeliveryId)) {
+          return { deduplicated: true, dirtySeq: state.items[key]?.dirtySeq ?? 0, key, invalidatedMergeGroups: [] };
+        }
+        if (Object.keys(state.deliveries).length >= this.maxDeliveries) {
+          throw new InputError('seenDeliveries.capacityExceeded');
+        }
       }
       let nextMgEntry: { mgKey: string; record: ActiveMergeGroupRecord } | null = null;
       let activeMg: ActiveMergeGroupRecord | null = null;
@@ -918,7 +1068,9 @@ export class FileOutboxStore implements OutboxStore {
               prNumber: mg.prNumbers[0],
               prNumbers: mg.prNumbers,
               baseBranch: mg.baseBranch,
-              expectedPrShas: mg.expectedPrShas,
+              expectedBaseSha: mg.expectedBaseSha,
+              expectedBaseShaPrefix: mg.expectedBaseShaPrefix,
+              pinnedPrShas: mg.pinnedPrShas,
               event: target.event,
             },
             state.items[mgItemKey],
@@ -937,7 +1089,9 @@ export class FileOutboxStore implements OutboxStore {
       for (const mgItem of crossUpdatedItems) {
         state.items[mgItem.key] = mgItem;
       }
-      state.deliveries[normDeliveryId] = nowMs;
+      if (!ephemeral) {
+        state.deliveries[normDeliveryId] = nowMs;
+      }
       this.saveState(state);
       return { deduplicated: false, dirtySeq: nextItem.dirtySeq, key, invalidatedMergeGroups };
     });
@@ -954,6 +1108,42 @@ export class FileOutboxStore implements OutboxStore {
         record.updatedAtMs || nowMs,
       );
       this.saveState(state);
+    });
+  }
+
+  public pinMergeGroupPrSha(
+    repository: string,
+    headSha: string,
+    prNumber: number,
+    prHeadSha: string,
+    nowMs = Date.now(),
+  ): Promise<boolean> {
+    return this.runSerialized(() => {
+      const state = this.loadState();
+      this.pruneExpiredState(state, nowMs);
+      const repo = validateRepositoryPath('github', repository, 'repository');
+      const mgSha = sha(headSha, 'headSha');
+      const prNum = integer(prNumber, 'prNumber', 1);
+      const pinnedSha = sha(prHeadSha, 'prHeadSha');
+      const mgKey = makeMergeGroupKey(repo, mgSha);
+      const existingMg = state.mergeGroups[mgKey];
+      if (!existingMg) return false;
+      const prevPinned = existingMg.pinnedPrShas?.[prNum];
+      if (prevPinned !== undefined) {
+        return prevPinned.toLowerCase() === pinnedSha;
+      }
+      const nextPinned: Record<number, string> = { ...(existingMg.pinnedPrShas ?? {}), [prNum]: pinnedSha };
+      state.mergeGroups[mgKey] = { ...existingMg, pinnedPrShas: nextPinned };
+      const itemKey = makeTargetKey(repo, mgSha, 'evaluate_head');
+      const existingItem = state.items[itemKey];
+      if (existingItem) {
+        state.items[itemKey] = {
+          ...existingItem,
+          pinnedPrShas: mergePinnedPrShas(existingItem.pinnedPrShas, nextPinned),
+        };
+      }
+      this.saveState(state);
+      return true;
     });
   }
 
@@ -1290,7 +1480,9 @@ export async function handleWebhookRequest(input: {
       prNumber: classified.target.prNumbers[0],
       prNumbers: classified.target.prNumbers,
       baseBranch: classified.target.baseBranch,
-      expectedPrShas: classified.target.expectedPrShas,
+      expectedBaseSha: classified.target.expectedBaseSha,
+      expectedBaseShaPrefix: classified.target.expectedBaseShaPrefix,
+      pinnedPrShas: classified.target.pinnedPrShas,
       event: classified.eventName,
     };
     if (

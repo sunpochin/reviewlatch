@@ -77,7 +77,9 @@ export type ActiveMergeGroupMapping = {
   readonly headSha: string;
   readonly prNumbers: readonly number[];
   readonly baseBranch: string | null;
-  readonly expectedPrShas?: Readonly<Record<number, string>>;
+  readonly expectedBaseSha?: string | null;
+  readonly expectedBaseShaPrefix?: string | null;
+  readonly pinnedPrShas?: Readonly<Record<number, string>>;
   readonly updatedAtMs: number;
 };
 
@@ -91,7 +93,9 @@ export type DirtyTargetDescriptor = {
   readonly repository: string;
   readonly headSha: string;
   readonly prNumbers: readonly number[];
-  readonly expectedPrShas?: Readonly<Record<number, string>>;
+  readonly expectedBaseSha?: string | null;
+  readonly expectedBaseShaPrefix?: string | null;
+  readonly pinnedPrShas?: Readonly<Record<number, string>>;
   readonly supersededHeadSha: string | null;
   readonly baseBranch: string | null;
   readonly actorLogin: string | null;
@@ -198,7 +202,9 @@ export type OutboxTargetState = {
   readonly headSha: string;
   readonly targetKind: DirtyTargetKind;
   readonly prNumbers: readonly number[];
-  readonly expectedPrShas?: Readonly<Record<number, string>>;
+  readonly expectedBaseSha?: string | null;
+  readonly expectedBaseShaPrefix?: string | null;
+  readonly pinnedPrShas?: Readonly<Record<number, string>>;
   readonly dirtySeq: number;
   readonly lastCompletedSeq: number;
   readonly lastCompletedConclusion: 'success' | 'failure' | null;
@@ -923,6 +929,10 @@ export function classifyGitHubWebhook(options: {
       throw new InputError('webhookBody.merge_group');
     }
     const headSha = assertGitSha40(payload.merge_group.head_sha, 'webhookBody.merge_group.head_sha');
+    // 真實 GitHub merge_group.head_ref 結尾雜湊為 base_sha（或其前綴），絕非 PR head.sha；優先驗證並儲存 base_sha。
+    const baseSha = payload.merge_group.base_sha !== undefined
+      ? assertGitSha40(payload.merge_group.base_sha, 'webhookBody.merge_group.base_sha')
+      : null;
     const rawBaseRef = typeof payload.merge_group.base_ref === 'string' ? payload.merge_group.base_ref : '';
     const baseBranch = rawBaseRef.startsWith('refs/heads/')
       ? rawBaseRef.slice('refs/heads/'.length)
@@ -930,15 +940,17 @@ export function classifyGitHubWebhook(options: {
     const rawHeadRef = typeof payload.merge_group.head_ref === 'string' ? payload.merge_group.head_ref : '';
     const headRefMatch = MERGE_GROUP_HEAD_REF_PR_RE.exec(rawHeadRef);
     const extractedPrs: number[] = [];
-    const expectedPrShas: Record<number, string> = {};
+    const headRefBasePrefix =
+      headRefMatch && headRefMatch[2] !== undefined ? headRefMatch[2].toLowerCase() : null;
     if (headRefMatch && headRefMatch[1] !== undefined) {
       const parsedPr = Number(headRefMatch[1]);
       if (Number.isSafeInteger(parsedPr) && parsedPr >= 1) {
         extractedPrs.push(parsedPr);
-        if (headRefMatch[2] !== undefined) {
-          expectedPrShas[parsedPr] = headRefMatch[2].toLowerCase();
-        }
       }
+    }
+    if (headRefBasePrefix !== null && baseSha !== null && !baseSha.startsWith(headRefBasePrefix)) {
+      // head_ref 結尾的 base 雜湊前綴與 payload.merge_group.base_sha 矛盾，直接 fail closed。
+      throw new InputError('webhookBody.merge_group.head_ref');
     }
     return {
       kind: 'enqueue_dirty',
@@ -950,7 +962,8 @@ export function classifyGitHubWebhook(options: {
         repository,
         headSha,
         prNumbers: extractedPrs,
-        ...(Object.keys(expectedPrShas).length > 0 ? { expectedPrShas } : {}),
+        expectedBaseSha: baseSha,
+        expectedBaseShaPrefix: baseSha ?? headRefBasePrefix,
         supersededHeadSha: null,
         baseBranch,
         actorLogin,
@@ -1017,6 +1030,72 @@ function computeExponentialBackoffMs(
   const exp = Math.min(20, Math.max(0, failures - 1));
   const raw = Math.min(max, base * (2 ** exp));
   return Math.min(max, Math.round(raw * (1 + jitter * 0.25)));
+}
+
+const BASE_SHA_PREFIX_RE = /^[0-9a-f]{7,64}$/i;
+
+function normalizeExpectedBaseSha(raw: string | null | undefined, field: string): string | null {
+  if (raw === undefined || raw === null) return null;
+  return assertGitSha40(raw, field);
+}
+
+function normalizeExpectedBaseShaPrefix(raw: string | null | undefined, field: string): string | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'string' || !BASE_SHA_PREFIX_RE.test(raw)) {
+    throw new InputError(field);
+  }
+  return raw.toLowerCase();
+}
+
+function mergeExpectedBasePair(
+  prevBase: string | null | undefined,
+  prevPrefix: string | null | undefined,
+  nextBase: string | null | undefined,
+  nextPrefix: string | null | undefined,
+): { expectedBaseSha: string | null; expectedBaseShaPrefix: string | null } {
+  const aBase = normalizeExpectedBaseSha(prevBase, 'target.expectedBaseSha');
+  const bBase = normalizeExpectedBaseSha(nextBase, 'target.expectedBaseSha');
+  if (aBase !== null && bBase !== null && aBase !== bBase) {
+    throw new InputError('target.expectedBaseSha');
+  }
+  const mergedBase = aBase ?? bBase;
+  const aPrefix = normalizeExpectedBaseShaPrefix(prevPrefix, 'target.expectedBaseShaPrefix');
+  const bPrefix = normalizeExpectedBaseShaPrefix(nextPrefix, 'target.expectedBaseShaPrefix');
+  let mergedPrefix = aPrefix ?? bPrefix;
+  if (aPrefix !== null && bPrefix !== null) {
+    if (!aPrefix.startsWith(bPrefix) && !bPrefix.startsWith(aPrefix)) {
+      throw new InputError('target.expectedBaseShaPrefix');
+    }
+    mergedPrefix = aPrefix.length >= bPrefix.length ? aPrefix : bPrefix;
+  }
+  if (mergedBase !== null) {
+    if (mergedPrefix !== null && !mergedBase.startsWith(mergedPrefix)) {
+      throw new InputError('target.expectedBaseShaPrefix');
+    }
+    mergedPrefix = mergedBase;
+  }
+  return { expectedBaseSha: mergedBase, expectedBaseShaPrefix: mergedPrefix };
+}
+
+function mergePinnedPrShasRecord(
+  existing: Readonly<Record<number, string>> | undefined,
+  incoming: Readonly<Record<number, string>> | undefined,
+): Record<number, string> | undefined {
+  if (!existing && !incoming) return undefined;
+  const out: Record<number, string> = {};
+  let count = 0;
+  // 既有已釘選的 PR HEAD SHA 保持不可變，防止後續事件覆寫而認證過期 merge_group 提交。
+  for (const src of [existing, incoming]) {
+    if (!src) continue;
+    for (const [k, v] of Object.entries(src)) {
+      const prNum = Number(k);
+      if (Number.isSafeInteger(prNum) && prNum >= 1 && !Object.hasOwn(out, prNum)) {
+        out[prNum] = assertGitSha40(v, `pinnedPrShas[${k}]`);
+        count += 1;
+      }
+    }
+  }
+  return count > 0 ? out : undefined;
 }
 
 function mergeSortedNumbers(existing: readonly number[], incoming: readonly number[]): number[] {
@@ -1095,6 +1174,17 @@ export function upsertDirtyTarget(
   const nextReadEligible = Math.max(previous?.snapshotReadEligibleAtMs ?? 0, nowMs + readCooldown);
 
   if (previous === null) {
+    const basePair = mergeExpectedBasePair(
+      null,
+      null,
+      target.expectedBaseSha,
+      target.expectedBaseShaPrefix,
+    );
+    const pinnedPrShas = mergePinnedPrShasRecord(undefined, target.pinnedPrShas);
+    const includeBaseFields =
+      target.targetKind === 'merge_group'
+      || basePair.expectedBaseSha !== null
+      || basePair.expectedBaseShaPrefix !== null;
     return {
       duplicateDelivery: false,
       state: {
@@ -1103,7 +1193,8 @@ export function upsertDirtyTarget(
         headSha,
         targetKind: target.targetKind,
         prNumbers: mergeSortedNumbers([], target.prNumbers),
-        ...(target.expectedPrShas ? { expectedPrShas: { ...target.expectedPrShas } } : {}),
+        ...(includeBaseFields ? basePair : {}),
+        ...(pinnedPrShas ? { pinnedPrShas } : {}),
         dirtySeq: 1,
         lastCompletedSeq: 0,
         lastCompletedConclusion: null,
@@ -1135,10 +1226,17 @@ export function upsertDirtyTarget(
     previous.targetKind === 'merge_group' && target.targetKind === 'commit_head'
       ? 'merge_group'
       : target.targetKind;
-  const mergedExpectedPrShas =
-    previous.expectedPrShas || target.expectedPrShas
-      ? { ...(previous.expectedPrShas ?? {}), ...(target.expectedPrShas ?? {}) }
-      : undefined;
+  const mergedBasePair = mergeExpectedBasePair(
+    previous.expectedBaseSha,
+    previous.expectedBaseShaPrefix,
+    target.expectedBaseSha,
+    target.expectedBaseShaPrefix,
+  );
+  const mergedPinnedPrShas = mergePinnedPrShasRecord(previous.pinnedPrShas, target.pinnedPrShas);
+  const includeBaseFields =
+    mergedTargetKind === 'merge_group'
+    || mergedBasePair.expectedBaseSha !== null
+    || mergedBasePair.expectedBaseShaPrefix !== null;
 
   return {
     duplicateDelivery: false,
@@ -1146,7 +1244,8 @@ export function upsertDirtyTarget(
       ...previous,
       targetKind: mergedTargetKind,
       prNumbers: mergeSortedNumbers(previous.prNumbers, target.prNumbers),
-      ...(mergedExpectedPrShas ? { expectedPrShas: mergedExpectedPrShas } : {}),
+      ...(includeBaseFields ? mergedBasePair : {}),
+      ...(mergedPinnedPrShas ? { pinnedPrShas: mergedPinnedPrShas } : {}),
       dirtySeq: previous.dirtySeq + 1,
       needsInvalidation: requiresFreshInvalidation,
       activeInProgressCheckRunId: hadExpiredLease ? null : previous.activeInProgressCheckRunId,

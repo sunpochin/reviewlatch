@@ -135,38 +135,37 @@ export class ServerGateApp {
     if (completed) {
       return true;
     }
-    // 若 completeCheckRun 因網路延遲耗時超過圍欄寬限視窗，期間其他 Worker 已完成並刪除 Outbox 紀錄（getDirtySeq === null），
-    // 必須立即補入一筆修復重評項目，使全新 POST in_progress Check Run 覆蓋本 Worker 遲到的 PATCH 結論。
-    const remainingDirtySeq = await this.store.getDirtySeq(item.key);
-    if (remainingDirtySeq === null) {
-      const now = this.nowMs();
-      if (item.targetKind === 'merge_group' && this.store.getActiveMergeGroup) {
-        const activeMg = await this.store.getActiveMergeGroup(item.repository, item.headSha, now);
-        if (activeMg === null) {
-          // 該 merge_group 已於佇列中被明確 destroyed 移除，不得因遲到寫入重新復活已銷毀之映射。
-          return false;
-        }
+    // 只要 completeCheckRun 已送出且 ackComplete 失敗（無論當下 getDirtySeq 是否為 null），都必須無條件補入修復重評項目，
+    // 推進 dirtySeq 迫使同時在飛但尚未 ackComplete 的 Worker B 也無法刪除項目，杜絕遲到 PATCH 成為最終可見結論之競態視窗。
+    const now = this.nowMs();
+    if (item.targetKind === 'merge_group' && this.store.getActiveMergeGroup) {
+      const activeMg = await this.store.getActiveMergeGroup(item.repository, item.headSha, now);
+      if (activeMg === null) {
+        // 該 merge_group 已於佇列中被明確 destroyed 移除，不得因遲到寫入重新復活已銷毀之映射。
+        return false;
       }
-      const repairUuid = deriveSyntheticDeliveryUuid(
-        `late_write_repair:${item.key}:${item.leaseEpoch}:${leaseToken}:${now}`,
-      );
-      await this.store.enqueueDirty(
-        {
-          taskKind: item.taskKind,
-          targetKind: item.targetKind,
-          installationId: item.installationId,
-          repository: item.repository,
-          headSha: item.headSha,
-          prNumber: item.prNumber,
-          prNumbers: item.prNumbers,
-          expectedPrShas: item.expectedPrShas,
-          event: 'late_write_repair',
-        },
-        repairUuid,
-        now,
-        item.targetKind === 'merge_group' ? { onlyIfActiveMergeGroup: true } : undefined,
-      );
     }
+    const repairUuid = deriveSyntheticDeliveryUuid(
+      `late_write_repair:${item.key}:${item.leaseEpoch}:${leaseToken}:${now}`,
+    );
+    await this.store.enqueueDirty(
+      {
+        taskKind: item.taskKind,
+        targetKind: item.targetKind,
+        installationId: item.installationId,
+        repository: item.repository,
+        headSha: item.headSha,
+        prNumber: item.prNumber,
+        prNumbers: item.prNumbers,
+        expectedBaseSha: item.expectedBaseSha,
+        expectedBaseShaPrefix: item.expectedBaseShaPrefix,
+        pinnedPrShas: item.pinnedPrShas,
+        event: 'late_write_repair',
+      },
+      repairUuid,
+      now,
+      item.targetKind === 'merge_group' ? { onlyIfActiveMergeGroup: true } : undefined,
+    );
     return false;
   }
 
@@ -229,7 +228,9 @@ export class ServerGateApp {
               prNumber: mg.prNumbers[0],
               prNumbers: mg.prNumbers,
               baseBranch: mg.baseBranch,
-              expectedPrShas: mg.expectedPrShas,
+              expectedBaseSha: mg.expectedBaseSha,
+              expectedBaseShaPrefix: mg.expectedBaseShaPrefix,
+              pinnedPrShas: mg.pinnedPrShas,
               event: 'issue_comment',
             },
             mgSyntheticId,
@@ -307,7 +308,9 @@ export class ServerGateApp {
               prNumber: mg.prNumbers[0],
               prNumbers: mg.prNumbers,
               baseBranch: mg.baseBranch,
-              expectedPrShas: mg.expectedPrShas,
+              expectedBaseSha: mg.expectedBaseSha,
+              expectedBaseShaPrefix: mg.expectedBaseShaPrefix,
+              pinnedPrShas: mg.pinnedPrShas,
               event: 'policy_fanout',
             },
             mgSyntheticId,
@@ -451,10 +454,12 @@ export class ServerGateApp {
       } else {
         const decisions: Decision[] = [];
         let supersededInMergeGroup = false;
+        let unverifiedInMergeGroup = false;
         // merge_group 合成合併提交的 requiredChecks 跑在 item.headSha 上而非原 PR head；必須以 item.headSha 的檢查狀態做放行裁決。
         const mergeGroupChecks = item.targetKind === 'merge_group'
           ? await this.client.listCombinedChecksForCommit(item.repository, item.headSha, token)
           : null;
+        const expectedBase = item.expectedBaseSha ?? item.expectedBaseShaPrefix ?? null;
 
         for (const prNum of targetPrs) {
           const rawSnapshot = await reader.collectSnapshot(item.repository, prNum, policy, {
@@ -472,14 +477,45 @@ export class ServerGateApp {
             const evalSnapshot = this.prepareSnapshotForGateEvaluation(rawSnapshot);
             decisions.push(evaluate(evalSnapshot, policy, { purpose: 'merge', releaseAuthorized: false }));
           } else {
-            const expectedPrefix = item.expectedPrShas?.[prNum]?.toLowerCase();
-            if (expectedPrefix && !rawSnapshot.head.toLowerCase().startsWith(expectedPrefix)) {
-              // merge_group 入列時的預期 PR commit 前綴已與當前 PR HEAD 不符，代表 PR 已推進至新提交，舊合成合併提交必須立即 fail closed。
+            const snapshotPrHeadSha = rawSnapshot.head.toLowerCase();
+            const pinnedPrSha = item.pinnedPrShas?.[prNum]?.toLowerCase();
+            if (pinnedPrSha && snapshotPrHeadSha !== pinnedPrSha) {
+              // 同一 merge_group 提交先前已釘選特定 PR HEAD SHA，PR 推進後必須立即以 head_superseded fail closed。
               supersededInMergeGroup = true;
               break;
             }
+            const binding = await this.client.verifyMergeGroupCommitBinding(
+              item.repository,
+              prNum,
+              item.headSha,
+              expectedBase,
+              snapshotPrHeadSha,
+              token,
+            );
+            if (binding === 'unverified') {
+              unverifiedInMergeGroup = true;
+              break;
+            }
+            if (binding !== 'verified') {
+              supersededInMergeGroup = true;
+              break;
+            }
+            if (this.store.pinMergeGroupPrSha) {
+              const pinnedOk = await this.store.pinMergeGroupPrSha(
+                item.repository,
+                item.headSha,
+                prNum,
+                snapshotPrHeadSha,
+                this.nowMs(),
+              );
+              if (!pinnedOk) {
+                // 併發期間該 PR 已被釘選至其他 SHA 或 merge_group 已被銷毀，維持 fail closed 不予放行。
+                supersededInMergeGroup = true;
+                break;
+              }
+            }
             const snapshotForMergeGroup: Snapshot =
-              mergeGroupChecks !== null && rawSnapshot.head.toLowerCase() !== normalizedTargetSha
+              mergeGroupChecks !== null && snapshotPrHeadSha !== normalizedTargetSha
                 ? { ...rawSnapshot, checks: mergeGroupChecks }
                 : rawSnapshot;
             const evalSnapshot = this.prepareSnapshotForGateEvaluation(snapshotForMergeGroup);
@@ -487,7 +523,11 @@ export class ServerGateApp {
           }
         }
 
-        if (supersededInMergeGroup || decisions.length === 0) {
+        if (unverifiedInMergeGroup) {
+          gateFailureTitle = 'ReviewLatch gate blocked (merge_group_unverified)';
+          gateFailureSummary =
+            'not_ready: merge_group_unverified (unable to verify merge_group commit parent binding).';
+        } else if (supersededInMergeGroup || decisions.length === 0) {
           gateFailureTitle = 'ReviewLatch gate blocked (head_superseded)';
           gateFailureSummary =
             'not_ready: head_superseded (pull request head moved past evaluated commit).';
@@ -604,6 +644,8 @@ export class ServerGateApp {
         },
         syntheticDelivery,
         now,
+        // 定期對帳已有佇列狀態去重，不寫入 24h deliveries 快取以免大量開放 PR 排擠真實 Webhook 配額。
+        { ephemeralDelivery: true },
       );
       if (!res.deduplicated) {
         enqueued += 1;

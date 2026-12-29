@@ -50,11 +50,15 @@ function parsePort(raw: string | undefined): number {
 function parsePositiveIntervalMs(raw: string | undefined, fallbackMs: number, name: string): number {
   const trimmed = raw?.trim();
   if (!trimmed) return fallbackMs;
-  const num = Number(trimmed);
-  if (!Number.isFinite(num) || num <= 0) {
+  // 嚴格驗證純正整數十進位字串並確認為安全整數，防止 "0.5" 遭 Math.floor 截斷為 0 ms。
+  if (!/^[1-9]\d*$/.test(trimmed)) {
     throw new Error(`Invalid positive interval in ${name}`);
   }
-  return Math.floor(num);
+  const num = Number(trimmed);
+  if (!Number.isSafeInteger(num) || num <= 0) {
+    throw new Error(`Invalid positive interval in ${name}`);
+  }
+  return num;
 }
 
 const defaultScheduleInterval: IntervalScheduleFn = (callback, intervalMs) => {

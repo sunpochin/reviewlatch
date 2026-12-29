@@ -42,9 +42,28 @@ export const DEFAULT_CHECK_NAME = 'reviewlatch/gate';
 
 const MAX_PAGINATION_PAGES = 100;
 const DELIVERY_UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+const BASE_SHA_PREFIX_RE = /^[0-9a-f]{7,64}$/i;
 const INVISIBLE_STRIP_RE = /[\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g;
 const CODEX_ISSUE_FAILURE_RE =
   /reached your Codex usage limit|(?:quota|usage|rate)\s+limit(?:s)?\s+(?:has\s+been\s+|have\s+been\s+)?(?:reached|exceeded)|(?:unable|could not|failed) to (?:complete|perform|generate) (?:the |this )?(?:code )?review|code review (?:was )?(?:skipped|aborted|failed|incomplete)/i;
+
+export type MergeGroupBindingOutcome = 'verified' | 'superseded' | 'unverified';
+
+const MERGE_QUEUE_ENTRY_QUERY = [
+  'query($owner:String!,$name:String!,$pr:Int!){',
+  '  repository(owner:$owner,name:$name){',
+  '    nameWithOwner',
+  '    pullRequest(number:$pr){',
+  '      number',
+  '      headRefOid',
+  '      mergeQueueEntry{',
+  '        headCommit{ oid }',
+  '        baseCommit{ oid }',
+  '      }',
+  '    }',
+  '  }',
+  '}',
+].join('\n');
 
 const REVIEW_THREADS_QUERY = [
   'query($owner:String!,$name:String!,$pr:Int!,$cursor:String){',
@@ -583,6 +602,73 @@ export class GitHubAppClient {
     return await this.requestJson('GET', restPath, token);
   }
 
+  public async verifyMergeGroupCommitBinding(
+    repoFullName: string,
+    prNumber: number,
+    mergeGroupHeadSha: string,
+    expectedBaseShaOrPrefix: string | null | undefined,
+    snapshotPrHeadSha: string,
+    token: string,
+  ): Promise<MergeGroupBindingOutcome> {
+    const repo = validateRepositoryPath('github', repoFullName);
+    const prNum = integer(prNumber, 'prNumber', 1);
+    const mgSha = sha(mergeGroupHeadSha, 'mergeGroupHeadSha');
+    const prHeadSha = sha(snapshotPrHeadSha, 'snapshotPrHeadSha');
+    const authToken = nonBlankString(token, 'token');
+    let expectedBase: string | null = null;
+    if (expectedBaseShaOrPrefix !== null && expectedBaseShaOrPrefix !== undefined && expectedBaseShaOrPrefix !== '') {
+      if (typeof expectedBaseShaOrPrefix !== 'string' || !BASE_SHA_PREFIX_RE.test(expectedBaseShaOrPrefix)) {
+        throw new InputError('expectedBaseShaOrPrefix');
+      }
+      expectedBase = expectedBaseShaOrPrefix.toLowerCase();
+    }
+
+    // 驗證合成 merge_group 提交之父節點與目標 PR HEAD 的權威綁定，避免 PR force-push 後以新核准認證舊佇列提交。
+    const commitObj = object(await this.getRestJson(`/repos/${repo}/commits/${mgSha}`, authToken), 'merge_group.commit');
+    if (commitObj.sha !== undefined && sha(commitObj.sha, 'merge_group.commit.sha') !== mgSha) {
+      throw new OperationError('github');
+    }
+    const rawParents = array(commitObj.parents, 'merge_group.commit.parents');
+    if (rawParents.length === 0) {
+      return 'unverified';
+    }
+    const parentShas = rawParents.map((p) => sha(object(p, 'merge_group.commit.parent').sha, 'merge_group.commit.parent.sha'));
+    const baseParentSha = parentShas[0]!;
+    if (expectedBase !== null && !baseParentSha.startsWith(expectedBase)) {
+      return 'superseded';
+    }
+    if (parentShas.length >= 2) {
+      return parentShas.slice(1).includes(prHeadSha) ? 'verified' : 'superseded';
+    }
+
+    // 單親提交（squash / rebase 合併佇列策略）無法單靠 parents[1] 證明來源 PR commit，改由 GraphQL mergeQueueEntry 核對。
+    const [owner, name] = repo.split('/');
+    if (!owner || !name) throw new InputError('repository');
+    const data = await this.postGraphql(MERGE_QUEUE_ENTRY_QUERY, { owner, name, pr: prNum }, authToken);
+    const repoObj = object(data.repository, 'graphql.repository');
+    if (repoObj.nameWithOwner !== undefined && !matchesRepoAscii(repoObj.nameWithOwner, repo)) {
+      throw new OperationError('github');
+    }
+    const prObj = object(repoObj.pullRequest, 'graphql.pullRequest');
+    if (prObj.number !== undefined && prObj.number !== prNum) {
+      throw new OperationError('github');
+    }
+    if (prObj.mergeQueueEntry === null || prObj.mergeQueueEntry === undefined) {
+      return 'superseded';
+    }
+    const entry = object(prObj.mergeQueueEntry, 'graphql.pullRequest.mergeQueueEntry');
+    const entryHeadOid = sha(object(entry.headCommit, 'mergeQueueEntry.headCommit').oid, 'mergeQueueEntry.headCommit.oid');
+    const entryBaseOid = sha(object(entry.baseCommit, 'mergeQueueEntry.baseCommit').oid, 'mergeQueueEntry.baseCommit.oid');
+    const gqlPrHeadOid = sha(prObj.headRefOid, 'graphql.pullRequest.headRefOid');
+    if (entryHeadOid !== mgSha || gqlPrHeadOid !== prHeadSha) {
+      return 'superseded';
+    }
+    if (expectedBase !== null && !entryBaseOid.startsWith(expectedBase)) {
+      return 'superseded';
+    }
+    return 'verified';
+  }
+
   public async listCombinedChecksForCommit(repoFullName: string, headSha: string, token: string): Promise<Check[]> {
     const repo = validateRepositoryPath('github', repoFullName);
     const targetSha = sha(headSha, 'headSha');
@@ -613,7 +699,11 @@ export class GitHubAppClient {
           throw new OperationError('github');
         }
         const appObj = isPlainObject(cr.app) ? cr.app : null;
-        const appId = appObj && typeof appObj.id === 'number' ? integer(appObj.id, 'check_run.app.id', 1) : null;
+        // 與 src/github.ts 對齊：缺少 app 或 app.id 非正安全整數時必須 fail closed 拋出 OperationError('github')。
+        if (!appObj || typeof appObj.id !== 'number' || !Number.isSafeInteger(appObj.id) || appObj.id < 1) {
+          throw new OperationError('github');
+        }
+        const appId = appObj.id;
         checks.push({
           name: nonBlankString(cr.name, 'check_run.name'),
           state: mapGitHubCheckConclusion(cr.status, cr.conclusion),

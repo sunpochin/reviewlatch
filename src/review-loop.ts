@@ -1150,6 +1150,9 @@ export function deriveReviewLoopState(
 }
 
 const MAX_ANCHOR_EXTERNAL_BLOCKERS = 10;
+const MAX_ANCHOR_URL_LENGTH = 512;
+const GITHUB_COMMENT_PATH_RE = /^\/[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\/[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9_-])?\/(?:pull|issues)\/[1-9]\d*$/;
+const GITHUB_COMMENT_HASH_RE = /^#(?:issuecomment-\d+|pullrequestreview-\d+|discussion_r\d+)$/;
 
 function sanitizeExternalBlockerLogin(login: string | null): string {
   if (login === null) return 'unknown';
@@ -1159,6 +1162,10 @@ function sanitizeExternalBlockerLogin(login: string | null): string {
 
 function sanitizeExternalBlockerUrl(rawUrl: string): string {
   const fallback = 'https://github.com (url redacted)';
+  // 先限制長度以防超長 query string 撐爆 MAX_BODY_FILE_BYTES（64 KiB）導致 --anchor-out 寫檔失敗。
+  if (typeof rawUrl !== 'string' || rawUrl.length === 0 || rawUrl.length > MAX_ANCHOR_URL_LENGTH) {
+    return fallback;
+  }
   try {
     const parsed = new URL(rawUrl);
     if (
@@ -1167,52 +1174,17 @@ function sanitizeExternalBlockerUrl(rawUrl: string): string {
       || parsed.port !== ''
       || parsed.username !== ''
       || parsed.password !== ''
-      || parsed.pathname.length <= 1
-      || parsed.pathname.startsWith('//')
+      || parsed.pathname.includes('..')
+      || !GITHUB_COMMENT_PATH_RE.test(parsed.pathname)
     ) {
       return fallback;
     }
-    const isSafeText = (candidate: string): boolean => {
-      if (
-        /[\s\u0000-\u001f\u007f-\u009f()<>[\]{}"'\\`]/.test(candidate)
-        || hasInvisibleChars(candidate)
-        || /<!--|-->|agy-review-state:|\*\*reviewed commit:\*\*/i.test(candidate)
-      ) {
-        return false;
-      }
-      try {
-        let decoded = candidate;
-        for (let pass = 0; pass < 3; pass++) {
-          const next = decodeURIComponent(decoded);
-          if (next === decoded) break;
-          decoded = next;
-        }
-        if (
-          hasInvisibleChars(decoded)
-          || /[\u0000-\u001f\u007f-\u009f]/.test(decoded)
-          || /<!--|-->|agy-review-state:|\*\*reviewed commit:\*\*/i.test(decoded)
-        ) {
-          return false;
-        }
-        // 將 URL 查詢與片段分隔字元視為空白邊界，防堵 ?q=/gemini%20review 或 #%2Fgemini%20review 繞過指令檢查。
-        const delimited = decoded.replace(/[?=&#;,]/g, ' ');
-        assertNoCodexMention(candidate, 'url');
-        assertNoCodexMention(decoded, 'url');
-        assertNoGeminiCommand(candidate, 'url');
-        assertNoGeminiCommand(decoded, 'url');
-        assertNoGeminiCommand(delimited, 'url');
-        assertNoCodeRabbitMention(candidate, 'url');
-        assertNoCodeRabbitMention(decoded, 'url');
-        return true;
-      } catch {
-        return false;
-      }
-    };
-    const normalized = parsed.toString();
-    if (isSafeText(normalized)) return normalized;
-    const stripped = `https://github.com${parsed.pathname}`;
-    if (isSafeText(stripped)) return `${stripped} (query/fragment redacted)`;
-    return fallback;
+    // 改採嚴格白名單：僅保留標準 PR/issue 路徑與 #issuecomment-N / #pullrequestreview-N / #discussion_rN 片段，
+    // 徹底阻斷 %20 提示注入、+ 空白編碼、| 欄位偽造、多層 URL 編碼與 HTML 實體標記繞過。
+    const base = `https://github.com${parsed.pathname}`;
+    if (parsed.search === '' && parsed.hash === '') return base;
+    if (parsed.search === '' && GITHUB_COMMENT_HASH_RE.test(parsed.hash)) return `${base}${parsed.hash}`;
+    return `${base} (query/fragment redacted)`;
   } catch {
     return fallback;
   }
@@ -1238,18 +1210,27 @@ export function buildHandoffPlan(input: {
   worktreePath?: string;
 }): HandoffPlan {
   if (!isPlainObject(input)) throw new InputError('handoffPlanInput');
-  const snapshot = parseSnapshot(input.snapshot);
-  const policy = input.policy === undefined || input.policy === null ? null : parsePolicy(input.policy);
-  if (input.autoContinueEnabled !== undefined && typeof input.autoContinueEnabled !== 'boolean') {
+  // 每個 input 欄位只讀取一次，防範直接呼叫端傳入 getter 造成 TOCTOU 差異。
+  const rawSnapshot = input.snapshot;
+  const rawComments = input.comments;
+  const rawPolicy = input.policy;
+  const rawAutoContinue = input.autoContinueEnabled;
+  const rawDisputedCount = input.disputedCount;
+  const rawMaxRounds = input.maxRounds;
+  const rawWorktreePath = input.worktreePath;
+
+  const snapshot = parseSnapshot(rawSnapshot);
+  const policy = rawPolicy === undefined || rawPolicy === null ? null : parsePolicy(rawPolicy);
+  if (rawAutoContinue !== undefined && typeof rawAutoContinue !== 'boolean') {
     throw new InputError('autoContinueEnabled');
   }
-  const disputedCount = input.disputedCount ?? 0;
+  const disputedCount = rawDisputedCount ?? 0;
   if (typeof disputedCount !== 'number' || !Number.isSafeInteger(disputedCount) || disputedCount < 0) {
     throw new InputError('disputedCount');
   }
   let worktreePath: string | undefined;
-  if (input.worktreePath !== undefined) {
-    const wt = requireNonEmptyString(input.worktreePath, 'worktreePath');
+  if (rawWorktreePath !== undefined) {
+    const wt = requireNonEmptyString(rawWorktreePath, 'worktreePath');
     if (hasInvisibleChars(wt) || /[\u0000-\u001f\u007f]/.test(wt)) throw new InputError('worktreePath');
     // 除 @codex 外亦須攔截 /gemini 斜線指令與 @coderabbitai 提及，防止交接摘要或 worktree 路徑將 bot 觸發指令帶入後續對話。
     assertNoCodexMention(wt, 'worktreePath');
@@ -1258,13 +1239,13 @@ export function buildHandoffPlan(input: {
     worktreePath = wt;
   }
 
-  const loopState = deriveReviewLoopState(input.comments, {
+  const loopState = deriveReviewLoopState(rawComments, {
     currentHeadSha: snapshot.head,
     currentBaseBranch: snapshot.baseBranch,
     lastBaseChange: snapshot.lastBaseChange,
     prAuthor: snapshot.author,
     trustedLogins: policy?.review.logins,
-    maxRounds: input.maxRounds,
+    maxRounds: rawMaxRounds,
   });
 
   // 僅在政策明確啟用，或未傳政策但快照已夾帶 externalComments 時執行外部留言門閂：
@@ -1285,6 +1266,7 @@ export function buildHandoffPlan(input: {
     : inspectExternalComments(snapshot.externalComments, externalPolicy);
   const externalIncomplete = externalResult?.reasons.some((r) => r.code === 'externalCommentsIncomplete') ?? false;
   const externalBlockers = externalResult?.blockers ?? [];
+  const externalScopeText = externalPolicy?.includeLinkedIssues === false ? 'PR' : 'PR and linked-issue';
 
   // 優先序：
   // 1. corrupted_receipt / stop_loss / needs_owner_decision 為迴圈完整性與停損硬停，不可被外部留言覆蓋而掩蓋停損或竄改跡象（外部留言仍會寫入 anchorMarkdown 與 externalCommentBlockers）。
@@ -1314,7 +1296,7 @@ export function buildHandoffPlan(input: {
   } else if (snapshot.state !== 'OPEN' || snapshot.draft !== false) {
     relayMode = 'idle';
     idleReason = 'pr_not_open_or_draft';
-  } else if (input.autoContinueEnabled !== true) {
+  } else if (rawAutoContinue !== true) {
     relayMode = 'idle';
     idleReason = 'auto_continue_disabled';
   }
@@ -1333,7 +1315,7 @@ export function buildHandoffPlan(input: {
   let nextActionText: string;
   if (relayMode === 'idle') {
     if (idleReason === 'external_comments_incomplete') {
-      nextActionText = 'Stop in IDLE mode (external_comments_incomplete); external comment evidence is missing or incomplete. Collect complete PR and linked-issue comment evidence before resuming, approving, replying, resolving threads, pushing fixes, or merging.';
+      nextActionText = `Stop in IDLE mode (external_comments_incomplete); external comment evidence is missing or incomplete. Collect complete ${externalScopeText} comment evidence before resuming, approving, replying, resolving threads, pushing fixes, or merging.`;
     } else if (idleReason === 'external_human_comment') {
       nextActionText = 'Stop in IDLE mode (external_human_comment); present a 5-item handoff summary (login/type, comment URL, plain-language summary, PR coverage/impact, suggested next step) for each external human/ambiguous comment and wait for explicit user direction. Do not auto-fix, push, reply, resolve threads, approve, or merge.';
     } else if (idleReason === 'awaiting_delivery_gate') {
@@ -1356,7 +1338,7 @@ export function buildHandoffPlan(input: {
 
   const externalAnchorLines: string[] = [];
   if (externalIncomplete) {
-    externalAnchorLines.push('- External comment gate: INCOMPLETE (fail-closed; collect complete PR and linked-issue comment evidence before continuing)');
+    externalAnchorLines.push(`- External comment gate: INCOMPLETE (fail-closed; collect complete ${externalScopeText} comment evidence before continuing)`);
   }
   if (externalBlockers.length > 0) {
     externalAnchorLines.push(`- External human/ambiguous comments (${externalBlockers.length}):`);

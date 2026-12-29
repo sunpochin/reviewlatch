@@ -1197,6 +1197,10 @@ test('handles quoted attr href false positives, multiline YAML scalars, command 
       ].join('\n'),
     );
     const stressTicks = Array.from({ length: 800 }, (_, i) => '`'.repeat(i + 1)).join(' ');
+    const longTitle2200 = 'a'.repeat(2200);
+    const longTitleNearCap = 'b'.repeat(4000);
+    const proseParagraphs = Array.from({ length: 25000 }, (_, idx) => `p${idx}`).join('\n\n');
+
     writeFixture(
       dir,
       'docs/edge-cases.md',
@@ -1205,10 +1209,16 @@ test('handles quoted attr href false positives, multiline YAML scalars, command 
         '# Edge Cases',
         '',
         '<a title="example href=missing.md">No link</a>',
+        `<a title="${longTitle2200} href=missing.md">Long title 2200</a>`,
+        `<a title='${longTitleNearCap} href=missing.md'>Long title near cap</a>`,
         '',
         '```sh',
         'result=$(reviewlatch status 1 --repo acme/api --config config.json --json)',
         'reviewlatch status 1 --reply "a)b && c" && reviewlatch ghost --bad',
+        'reviewlatch status 1 --json # explanatory comment; reviewlatch phantom-after-comment',
+        'reviewlatch status 1 --reply "# quoted hash; not comment" && reviewlatch status 1 --repo acme/app#1',
+        'reviewlatch status 1 \\#literal; reviewlatch escaped-hash-cmd',
+        'reviewlatch status 1 docs/foo#bar; reviewlatch word-hash-cmd',
         '```',
         '',
         'Run `reviewlatch threads 1',
@@ -1217,6 +1227,10 @@ test('handles quoted attr href false positives, multiline YAML scalars, command 
         'Declared script with .js suffix: `bun run check.js`.',
         '',
         `x ${stressTicks}`,
+        '',
+        proseParagraphs,
+        '',
+        'Trailing <!-- comment --> and `code`.',
       ].join('\n'),
     );
 
@@ -1224,21 +1238,34 @@ test('handles quoted attr href false positives, multiline YAML scalars, command 
     const report = runGardenCheck(dir);
     const elapsedMs = performance.now() - startMs;
 
-    expect(elapsedMs).toBeLessThan(800);
-    // title 內的 href=missing.md 不可誤報為斷連。
+    expect(elapsedMs).toBeLessThan(1500);
+    // title 內的 href=missing.md（含超過 2048 與接近 4096 上限的引號屬性）不可誤報為斷連。
     expect(report.findings.some((f: { code: string }) => f.code === 'BROKEN_RELATIVE_LINK')).toBe(false);
     // config: | 底下縮排的 nested: true 不可誤報為 Action input。
     expect(report.findings.some((f: { code: string }) => f.code === 'DOC_ACTION_INPUT_DRIFT')).toBe(false);
     // package.json 已宣告 check.js 時，bun run check.js 不可誤報為缺檔。
     expect(report.findings.some((f: { code: string }) => f.code === 'DOC_SCRIPT_DRIFT')).toBe(false);
 
-    const cliDrifts = report.findings
-      .filter((f: { code: string }) => f.code === 'DOC_CLI_DRIFT')
-      .map((f: { message: string }) => f.message);
-    // --json) 不可誤報、&& 後的 ghost 必須報錯、跨行 inline code span 的 --ghost 必須報錯。
+    const cliDriftFindings = report.findings.filter((f: { code: string }) => f.code === 'DOC_CLI_DRIFT');
+    const cliDrifts = cliDriftFindings.map((f: { message: string }) => f.message);
+    // --json) 與 # 註解後的 phantom-after-comment 不可誤報；保留字詞內/跳脫的 # 後續分號指令仍須檢查。
     expect(cliDrifts.some((m: string) => m.includes('--json)'))).toBe(false);
-    expect(cliDrifts.some((m: string) => m.includes('ghost'))).toBe(true);
-    expect(cliDrifts.some((m: string) => m.includes('--ghost'))).toBe(true);
+    expect(cliDrifts.some((m: string) => m.includes('phantom-after-comment'))).toBe(false);
+    // && 後的 ghost、跳脫 \# 後的 escaped-hash-cmd 與字詞內 # 後的 word-hash-cmd 皆須觸發 docCliSubcommandDrift。
+    for (const expectedSub of ['ghost', 'escaped-hash-cmd', 'word-hash-cmd']) {
+      expect(
+        cliDriftFindings.some(
+          (f: { messageKey?: string; params?: { subcommand?: string } }) =>
+            f.messageKey === 'docCliSubcommandDrift' && f.params?.subcommand === expectedSub,
+        ),
+      ).toBe(true);
+    }
+    expect(
+      cliDriftFindings.some(
+        (f: { messageKey?: string; params?: { flag?: string } }) =>
+          f.messageKey === 'docCliFlagDrift' && f.params?.flag === '--ghost',
+      ),
+    ).toBe(true);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

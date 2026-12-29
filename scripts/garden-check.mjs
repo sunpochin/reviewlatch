@@ -1133,15 +1133,18 @@ function splitParagraphRanges(text) {
 
 // 在指定區間 [start, end) 內單趟 O(n) 預先索引所有反引號區段與單調遞增指標，供段落遮罩與行內指令抽取共用，徹底消除遞增未閉合反引號造成的 O(n^1.5) / O(n^2) 重複掃描。
 function createBacktickMatcher(text, start, end) {
+  // 僅針對 [start, end) 切片建立索引，避免 indexOf 掃過剩餘全文導致大量短段落退化成 O(n^2)。
+  const local = start === 0 && end === text.length ? text : text.slice(start, end);
+  const localLen = local.length;
   const tickRunsByLen = new Map();
   const tickPtrByLen = new Map();
   // 先建立區間內的反斜線跳脫遮罩：位於 code span 外時，跳脫的反引號不可作為 opener，但仍須留在候選清單中作為已開啟 span（如 `` `a\` ``）的 closer。
-  const escMask = computeEscapedMaskRange(text, start, end);
+  const escMask = computeEscapedMaskRange(local, 0, localLen);
 
-  let scan = text.indexOf('`', start);
-  while (scan !== -1 && scan < end) {
+  let scan = local.indexOf('`');
+  while (scan !== -1) {
     let runLen = 1;
-    while (scan + runLen < end && text[scan + runLen] === '`') {
+    while (scan + runLen < localLen && local[scan + runLen] === '`') {
       runLen += 1;
     }
     let arr = tickRunsByLen.get(runLen);
@@ -1149,8 +1152,8 @@ function createBacktickMatcher(text, start, end) {
       arr = [];
       tickRunsByLen.set(runLen, arr);
     }
-    arr.push(scan);
-    scan = text.indexOf('`', scan + runLen);
+    arr.push(start + scan);
+    scan = local.indexOf('`', scan + runLen);
   }
 
   function matchCodeSpanAt(i) {
@@ -1184,41 +1187,44 @@ function createBacktickMatcher(text, start, end) {
 
 // 在單一段落內以 O(pLen) 預先索引所有反引號區段與 `-->` 位置，徹底消除未閉合 `<!--` 或遞增反引號造成的 O(n^2) / O(n^1.5) 重複掃描。
 function maskParagraphInlineLinear(text, pStart, pEnd, maskCodeSpans, collectedCodeSpans = null) {
-  const firstComment = text.indexOf('<!--', pStart);
-  const hasComment = firstComment !== -1 && firstComment < pEnd;
-  const firstTick = maskCodeSpans ? text.indexOf('`', pStart) : -1;
-  const hasTick = firstTick !== -1 && firstTick < pEnd;
+  // 先切出當前段落再搜尋 `<!--` 與反引號，防止檔案後方有註解或反引號時每個無害段落都重掃至檔尾。
+  const para = text.slice(pStart, pEnd);
+  const pLen = para.length;
+  const firstComment = para.indexOf('<!--');
+  const hasComment = firstComment !== -1;
+  const firstTick = maskCodeSpans ? para.indexOf('`') : -1;
+  const hasTick = firstTick !== -1;
   if (!hasComment && !hasTick) {
-    return text.slice(pStart, pEnd);
+    return para;
   }
 
-  const backtickMatcher = hasTick ? createBacktickMatcher(text, pStart, pEnd) : null;
+  const backtickMatcher = hasTick ? createBacktickMatcher(para, 0, pLen) : null;
   const commentClosers = [];
   if (hasComment) {
-    let cPos = text.indexOf('-->', firstComment + 2);
-    while (cPos !== -1 && cPos + 2 < pEnd) {
+    let cPos = para.indexOf('-->', firstComment + 2);
+    while (cPos !== -1) {
       commentClosers.push(cPos);
-      cPos = text.indexOf('-->', cPos + 3);
+      cPos = para.indexOf('-->', cPos + 3);
     }
   }
 
   let closerIdx = 0;
   const chunks = [];
-  let plainStart = pStart;
-  let i = pStart;
+  let plainStart = 0;
+  let i = 0;
 
-  while (i < pEnd) {
-    const ch = text[i];
+  while (i < pLen) {
+    const ch = para[i];
 
     if (backtickMatcher !== null && ch === '`') {
       const { tickLen, closeStart } = backtickMatcher.matchCodeSpanAt(i);
       if (closeStart !== -1) {
         if (collectedCodeSpans) {
-          collectedCodeSpans.push({ offset: i, text: text.slice(i + tickLen, closeStart) });
+          collectedCodeSpans.push({ offset: pStart + i, text: para.slice(i + tickLen, closeStart) });
         }
-        if (i > plainStart) chunks.push(text.slice(plainStart, i));
+        if (i > plainStart) chunks.push(para.slice(plainStart, i));
         const spanEnd = closeStart + tickLen;
-        chunks.push(blankPreservingNewlines(text, i, spanEnd));
+        chunks.push(blankPreservingNewlines(para, i, spanEnd));
         i = spanEnd;
         plainStart = i;
         continue;
@@ -1227,16 +1233,16 @@ function maskParagraphInlineLinear(text, pStart, pEnd, maskCodeSpans, collectedC
       continue;
     }
 
-    if (hasComment && ch === '<' && i + 3 < pEnd && text[i + 1] === '!' && text[i + 2] === '-' && text[i + 3] === '-') {
+    if (hasComment && ch === '<' && i + 3 < pLen && para[i + 1] === '!' && para[i + 2] === '-' && para[i + 3] === '-') {
       // CommonMark 0.31.2 §6.6 允許空自閉合註解 `<!-->`（`-->` 始於 i + 2）與 `<!--->`（始於 i + 3），用 + 4 會漏掉閉合而吞沒後續全文。
       while (closerIdx < commentClosers.length && commentClosers[closerIdx] < i + 2) {
         closerIdx += 1;
       }
       if (closerIdx < commentClosers.length) {
         const closeComment = commentClosers[closerIdx];
-        if (i > plainStart) chunks.push(text.slice(plainStart, i));
+        if (i > plainStart) chunks.push(para.slice(plainStart, i));
         const commentEnd = closeComment + 3;
-        chunks.push(blankPreservingNewlines(text, i, commentEnd));
+        chunks.push(blankPreservingNewlines(para, i, commentEnd));
         i = commentEnd;
         plainStart = i;
         continue;
@@ -1249,8 +1255,8 @@ function maskParagraphInlineLinear(text, pStart, pEnd, maskCodeSpans, collectedC
     i += 1;
   }
 
-  if (pEnd > plainStart) {
-    chunks.push(text.slice(plainStart, pEnd));
+  if (pLen > plainStart) {
+    chunks.push(para.slice(plainStart, pLen));
   }
   return chunks.join('');
 }
@@ -1435,19 +1441,21 @@ export function maskInactiveMarkdown(markdown) {
 }
 
 function computeEscapedMaskRange(text, start, end) {
-  const firstSlash = text.indexOf('\\', start);
-  if (firstSlash === -1 || firstSlash >= end) {
+  // 先限制在 [start, end) 範圍內再找反斜線，避免掃過整個大檔案的剩餘區段。
+  const local = start === 0 && end === text.length ? text : text.slice(start, end);
+  const firstSlash = local.indexOf('\\');
+  if (firstSlash === -1) {
     return null;
   }
-  const mask = new Uint8Array(end - start);
+  const mask = new Uint8Array(local.length);
   let escaped = false;
-  for (let i = firstSlash; i < end; i += 1) {
+  for (let i = firstSlash; i < local.length; i += 1) {
     if (escaped) {
-      mask[i - start] = 1;
+      mask[i] = 1;
       escaped = false;
       continue;
     }
-    if (text[i] === '\\') {
+    if (local[i] === '\\') {
       escaped = true;
     }
   }
@@ -1745,7 +1753,8 @@ export function extractMarkdownLinks(markdown) {
     }
     const attrs = tagMatch[1];
     // 逐個完整屬性掃描，僅檢查真正的 href/src 屬性，避免將 title="... href=missing.md" 等引號內容誤當成連結屬性。
-    const attrRe = /(?:^|[\s/]|(?<=["']))([a-zA-Z_:][a-zA-Z0-9_.:-]*)(?:[ \t]*=[ \t]*(?:"([^"]{0,2048})"|'([^']{0,2048})'|([^\s"'=<>`]{1,2048})))?/g;
+    // 引號屬性上限與外層 tagRe 的 4096 字元上界一致，防止超長引號值失配後回退成可選群組而把內部文字誤判為獨立屬性。
+    const attrRe = /(?:^|[\s/]|(?<=["']))([a-zA-Z_:][a-zA-Z0-9_.:-]*)(?:[ \t]*=[ \t]*(?:"([^"]{0,4096})"|'([^']{0,4096})'|([^\s"'=<>`]{1,4096})))?/g;
     let attrMatch;
     while ((attrMatch = attrRe.exec(attrs)) !== null) {
       const attrName = attrMatch[1].toLowerCase();
@@ -2700,7 +2709,7 @@ function tokenizeShellArgs(text) {
 }
 
 function splitShellCommandStrings(text) {
-  // 在引號與跳脫字元之外切分 shell 命令分隔符（|, &, ;, (, )），確保串接命令與 $(...) 內外都能獨立驗證。
+  // 在引號與跳脫字元之外切分 shell 命令分隔符（|, &, ;, (, )），並遵守 POSIX shell `#` 註解邊界，確保註解內的 `;` 與文字不會誤判為指令。
   const segments = [];
   let quote = null;
   let segStart = 0;
@@ -2725,6 +2734,33 @@ function splitShellCommandStrings(text) {
     if (ch === '\'' || ch === '"') {
       quote = ch;
       continue;
+    }
+    if (ch === '#') {
+      const prev = i === 0 ? '' : text[i - 1];
+      const isCommentStart =
+        i === 0
+        || prev === ' '
+        || prev === '\t'
+        || prev === '\r'
+        || prev === '\n'
+        || prev === '|'
+        || prev === '&'
+        || prev === ';'
+        || prev === '('
+        || prev === ')'
+        || prev === '<'
+        || prev === '>';
+      if (isCommentStart) {
+        if (i > segStart) segments.push(text.slice(segStart, i));
+        const nl = text.indexOf('\n', i + 1);
+        if (nl === -1) {
+          segStart = text.length;
+          break;
+        }
+        i = nl;
+        segStart = nl + 1;
+        continue;
+      }
     }
     if (ch === '|' || ch === '&' || ch === ';' || ch === '(' || ch === ')') {
       if (i > segStart) segments.push(text.slice(segStart, i));

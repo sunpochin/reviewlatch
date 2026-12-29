@@ -119,8 +119,10 @@ export class GhesForgeReader implements ForgeReader {
     if (opts.asOfInstant !== undefined) {
       throw new InputError('asOfInstant');
     }
-    // 透過 collectOptionalPolicySnapshot 支援 policy === null，並避免傳入被忽略的第 5 參數。
-    return collectOptionalPolicySnapshot(this.run, repo, prNumber, policy);
+    // 透過 collectOptionalPolicySnapshot 支援 policy === null，並忠實轉發 opts.includeDependents。
+    return collectOptionalPolicySnapshot(this.run, repo, prNumber, policy, {
+      includeDependents: opts.includeDependents,
+    });
   }
 }
 

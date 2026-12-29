@@ -163,6 +163,12 @@ export interface OutboxStore {
     checkRunId: number | null,
     nowMs?: number,
   ): Promise<boolean>;
+  // 原子讀取並清除暫掛的 merge_group Check Run ID，防止過期租約接手或失敗路徑重複沿用已完成 Check Run。
+  takePendingMergeGroupCheckRun?(
+    repository: string,
+    headSha: string,
+    nowMs?: number,
+  ): Promise<number | null>;
   destroyMergeGroup?(
     repository: string,
     headSha: string,
@@ -722,6 +728,30 @@ export class InMemoryOutboxStore implements OutboxStore {
     return true;
   }
 
+  public async takePendingMergeGroupCheckRun(
+    repository: string,
+    headSha: string,
+    nowMs = Date.now(),
+  ): Promise<number | null> {
+    this.pruneDeliveries(nowMs);
+    const repo = validateRepositoryPath('github', repository, 'repository');
+    const mgSha = sha(headSha, 'headSha');
+    const mgKey = makeMergeGroupKey(repo, mgSha);
+    const existingMg = this.mergeGroups.get(mgKey);
+    if (!existingMg) return null;
+    const pendingId =
+      existingMg.pendingCheckRunId !== undefined
+      && Number.isSafeInteger(existingMg.pendingCheckRunId)
+      && existingMg.pendingCheckRunId >= 1
+        ? existingMg.pendingCheckRunId
+        : null;
+    if (existingMg.pendingCheckRunId !== undefined) {
+      const { pendingCheckRunId: _removed, ...rest } = existingMg;
+      this.mergeGroups.set(mgKey, rest);
+    }
+    return pendingId;
+  }
+
   public async destroyMergeGroup(
     repository: string,
     headSha: string,
@@ -776,6 +806,15 @@ export class InMemoryOutboxStore implements OutboxStore {
     // 若重新領取逾時過期之租約（leaseToken !== null）或帶有上一世代殘留的 checkRunId，
     // 強制設為 needsInvalidation = true 與 checkRunId = null，確保新租約必定建立全新 Check Run ID。
     const hadPriorLeaseOrCheck = best.leaseToken !== null || best.checkRunId !== null;
+    // 回收過期租約或舊 Check Run 時同步清除 merge_group 暫掛 ID，確保新租約必定簽發全新 Check Run 避免殭屍 Worker 覆寫成功。
+    if (hadPriorLeaseOrCheck && best.targetKind === 'merge_group') {
+      const mgKey = makeMergeGroupKey(best.repository, best.headSha);
+      const existingMg = this.mergeGroups.get(mgKey);
+      if (existingMg && existingMg.pendingCheckRunId !== undefined) {
+        const { pendingCheckRunId: _removed, ...rest } = existingMg;
+        this.mergeGroups.set(mgKey, rest);
+      }
+    }
     const claimed: OutboxItem = {
       ...best,
       needsInvalidation: best.needsInvalidation || hadPriorLeaseOrCheck,
@@ -1345,6 +1384,34 @@ export class FileOutboxStore implements OutboxStore {
     });
   }
 
+  public takePendingMergeGroupCheckRun(
+    repository: string,
+    headSha: string,
+    nowMs = Date.now(),
+  ): Promise<number | null> {
+    return this.runSerialized(() => {
+      const state = this.loadState();
+      this.pruneExpiredState(state, nowMs);
+      const repo = validateRepositoryPath('github', repository, 'repository');
+      const mgSha = sha(headSha, 'headSha');
+      const mgKey = makeMergeGroupKey(repo, mgSha);
+      const existingMg = state.mergeGroups[mgKey];
+      if (!existingMg) return null;
+      const pendingId =
+        existingMg.pendingCheckRunId !== undefined
+        && Number.isSafeInteger(existingMg.pendingCheckRunId)
+        && existingMg.pendingCheckRunId >= 1
+          ? existingMg.pendingCheckRunId
+          : null;
+      if (existingMg.pendingCheckRunId !== undefined) {
+        const { pendingCheckRunId: _removed, ...rest } = existingMg;
+        state.mergeGroups[mgKey] = rest;
+        this.saveState(state);
+      }
+      return pendingId;
+    });
+  }
+
   public destroyMergeGroup(
     repository: string,
     headSha: string,
@@ -1409,6 +1476,15 @@ export class FileOutboxStore implements OutboxStore {
       const best = selectBestClaimable(Object.values(state.items), nowMs);
       if (!best) return null;
       const hadPriorLeaseOrCheck = best.leaseToken !== null || best.checkRunId !== null;
+      // 與記憶體版本一致：過期租約回收時原子清除 merge_group 暫掛 ID，確保新世代租約與殭屍 Worker 的 Check Run 完全隔離。
+      if (hadPriorLeaseOrCheck && best.targetKind === 'merge_group') {
+        const mgKey = makeMergeGroupKey(best.repository, best.headSha);
+        const existingMg = state.mergeGroups[mgKey];
+        if (existingMg && existingMg.pendingCheckRunId !== undefined) {
+          const { pendingCheckRunId: _removed, ...rest } = existingMg;
+          state.mergeGroups[mgKey] = rest;
+        }
+      }
       const claimed: OutboxItem = {
         ...best,
         needsInvalidation: best.needsInvalidation || hadPriorLeaseOrCheck,

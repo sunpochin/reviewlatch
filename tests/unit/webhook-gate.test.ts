@@ -1140,5 +1140,29 @@ describe('zero-I/O & Node strip-types compatibility for src/adapters/webhook-gat
     });
     expect(plan.redeliverDeliveryIds).toEqual([]);
     expect(plan.permanentFailureAlerts.map((a) => a.guid)).toEqual([d1]);
+
+    // pull_request opened 若缺少 repository.default_branch，須 fail closed 觸發 stacked-PR repo_fanout。
+    const missingDefaultRes = classifyGitHubWebhook({
+      eventName: 'pull_request',
+      deliveryId: d2,
+      ownAppId,
+      rawBody: encodeUtf8Strict(
+        JSON.stringify({
+          action: 'opened',
+          installation: { id: 9001 },
+          repository: { full_name: 'acme-corp/billing-api' },
+          pull_request: {
+            number: 12,
+            head: { sha: headSha, repo: { id: 100 } },
+            base: { ref: 'feat/parent', repo: { id: 100 } },
+          },
+          sender: { login: 'alice' },
+        }),
+      ),
+    });
+    expect(missingDefaultRes.kind).toBe('enqueue_dirty');
+    if (missingDefaultRes.kind === 'enqueue_dirty') {
+      expect(missingDefaultRes.target.triggerRepoFanout).toBe(true);
+    }
   });
 });

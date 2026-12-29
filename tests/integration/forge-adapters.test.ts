@@ -3,6 +3,7 @@ import { describe, expect, test } from 'bun:test';
 import { assertNoSmuggledHostFlag, buildGhEnv, GhesForgeAdapter, GhesForgeReader } from '../../src/adapters/ghes.ts';
 import { ForgeContractError, GiteaForgeAdapter, GiteaForgeReader } from '../../src/adapters/gitea.ts';
 import { GitLabForgeAdapter, GitLabForgeReader } from '../../src/adapters/gitlab.ts';
+import { StrictHttpClient } from '../../src/adapters/http.ts';
 import { evaluate } from '../../src/gate.ts';
 import { OperationError } from '../../src/github.ts';
 import { InputError, object, parseStrictJson, UNKNOWN_COMMIT_SHA } from '../../src/model.ts';
@@ -1241,5 +1242,200 @@ describe('Gitea ForgeReader & ForgeAdapter', () => {
     expect(() =>
       reader.collectSnapshot('acme-corp/billing', 5, null, { includeDependents: true, asOfInstant: 1_000 }),
     ).toThrow(InputError);
+  });
+
+  test('Round 2 regressions: Gitea order-independent status dedup, issue comment bot failures, asOfInstant, and GitLab note hygiene', async () => {
+    const codexPolicy = parsePolicy({
+      schemaVersion: 1,
+      baseBranches: ['main'],
+      releaseBranches: [],
+      requiredChecks: [{ name: 'ci/gitea', appId: null }],
+      review: { kind: 'codex', logins: ['codex-bot'], minimum: 1 },
+      mergeMethod: 'squash',
+    });
+
+    // 1) Gitea 狀態去重須與陣列順序無關：混合無時間戳紀錄與同秒缺 id 矛盾紀錄一律 fail closed 為 FAILURE。
+    const makeGiteaStatusReader = (statuses: unknown[], issueComments: unknown[] = []) =>
+      new GiteaForgeReader({
+        host: 'gitea.corp.example',
+        allowedHosts: ['gitea.corp.example'],
+        transport: async ({ path }) => {
+          if (path.includes('/pulls/5') && !path.includes('/reviews')) {
+            return {
+              status: 200,
+              headers: {},
+              body: JSON.stringify({
+                number: 5,
+                state: 'open',
+                merged: false,
+                draft: false,
+                mergeable: true,
+                html_url: 'https://gitea.corp.example/acme-corp/billing/pulls/5',
+                user: { login: 'jane.doe' },
+                head: { sha: HEAD_SHA, ref: 'feat/r2', repo: { id: 1, full_name: 'acme-corp/billing', html_url: 'https://gitea.corp.example/acme-corp/billing' } },
+                base: { sha: BASE_SHA, ref: 'main', repo: { id: 1, full_name: 'acme-corp/billing', html_url: 'https://gitea.corp.example/acme-corp/billing' } },
+              }),
+            };
+          }
+          if (path.includes('/statuses')) return { status: 200, headers: {}, body: JSON.stringify(statuses) };
+          if (path.includes('/reviews')) return { status: 200, headers: {}, body: '[]' };
+          if (path.includes('/timeline')) return { status: 200, headers: {}, body: '[]' };
+          if (path.includes('/issues/5/comments')) return { status: 200, headers: {}, body: JSON.stringify(issueComments) };
+          return { status: 404, headers: {}, body: '{}' };
+        },
+      });
+
+    const mixedA = [
+      { id: 1, context: 'ci/gitea', status: 'success', created_at: '2026-12-28T10:00:00Z' },
+      { id: 2, context: 'ci/gitea', status: 'failure', created_at: null },
+      { id: 3, context: 'ci/gitea', status: 'success', created_at: '2026-12-28T10:01:00Z' },
+    ];
+    const mixedB = [mixedA[0], mixedA[2], mixedA[1]];
+    const snapA = await makeGiteaStatusReader(mixedA).collectSnapshot('acme-corp/billing', 5, null, { includeDependents: false });
+    const snapB = await makeGiteaStatusReader(mixedB).collectSnapshot('acme-corp/billing', 5, null, { includeDependents: false });
+    expect(snapA.checks).toEqual([{ name: 'ci/gitea', state: 'FAILURE', appId: null }]);
+    expect(snapB.checks).toEqual([{ name: 'ci/gitea', state: 'FAILURE', appId: null }]);
+
+    const tiedMissingId = [
+      { id: 1, context: 'ci/gitea', status: 'pending', created_at: '2026-12-28T10:00:00Z' },
+      { context: 'ci/gitea', status: 'failure', created_at: '2026-12-28T10:00:00Z' },
+      { id: 2, context: 'ci/gitea', status: 'success', created_at: '2026-12-28T10:00:00Z' },
+    ];
+    const snapTie = await makeGiteaStatusReader(tiedMissingId).collectSnapshot('acme-corp/billing', 5, null, { includeDependents: false });
+    expect(snapTie.checks).toEqual([{ name: 'ci/gitea', state: 'FAILURE', appId: null }]);
+
+    // 2) Gitea 拒絕 asOfInstant，且會讀取 /issues/{pr}/comments 保留受信任 Codex 配額失敗留言。
+    const giteaWithFailureComment = makeGiteaStatusReader(
+      [{ id: 10, context: 'ci/gitea', status: 'success', created_at: '2026-12-28T10:00:00Z' }],
+      [
+        {
+          id: 99,
+          user: { login: 'codex-bot' },
+          body: 'You have reached your Codex usage limit for today.',
+          created_at: '2026-12-28T10:05:00Z',
+          updated_at: '2026-12-28T10:06:00Z',
+        },
+      ],
+    );
+    await expect(
+      giteaWithFailureComment.collectSnapshot('acme-corp/billing', 5, codexPolicy, { includeDependents: false, asOfInstant: 1_000 }),
+    ).rejects.toThrow(InputError);
+    const snapGiteaCodex = await giteaWithFailureComment.collectSnapshot('acme-corp/billing', 5, codexPolicy, { includeDependents: false });
+    expect(snapGiteaCodex.author).toBe('jane.doe');
+    expect(snapGiteaCodex.reviews.length).toBe(1);
+    expect(snapGiteaCodex.reviews[0]?.body).toContain('<!-- codex-pull-request-review-summary -->');
+    expect(snapGiteaCodex.reviews[0]?.at).toBe('2026-12-28T10:06:00.000Z');
+
+    // 3) GitLab 拒絕 asOfInstant、乾淨留言嚴格採用 created_at、解析受信任短 SHA 且不輸出非法短 SHA commit、並保留純文字 Codex 配額失敗留言。
+    const shortSha = HEAD_SHA.slice(0, 7);
+    const glReader = new GitLabForgeReader({
+      host: 'gitlab.corp.example',
+      allowedHosts: ['gitlab.corp.example'],
+      transport: async ({ path }) => {
+        if (path.endsWith('/api/v4/projects/acme-corp%2Fbilling-api')) {
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify({
+              id: 1,
+              path_with_namespace: 'acme-corp/billing-api',
+              web_url: 'https://gitlab.corp.example/acme-corp/billing-api',
+            }),
+          };
+        }
+        if (path.endsWith('/merge_requests/9')) {
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify({
+              iid: 9,
+              state: 'opened',
+              draft: false,
+              work_in_progress: false,
+              sha: HEAD_SHA,
+              source_branch: 'feat/gl',
+              target_branch: 'main',
+              source_project_id: 1,
+              target_project_id: 1,
+              merge_status: 'can_be_merged',
+              detailed_merge_status: 'mergeable',
+              has_conflicts: false,
+              merge_commit_sha: null,
+              web_url: 'https://gitlab.corp.example/acme-corp/billing-api/-/merge_requests/9',
+              author: { username: 'project_42_bot_1a2b' },
+              updated_at: '2026-12-28T10:00:00Z',
+              reviewers: [],
+              diff_refs: { base_sha: BASE_SHA, head_sha: HEAD_SHA },
+            }),
+          };
+        }
+        if (path.endsWith(`/repository/commits/${shortSha}`)) {
+          return { status: 200, headers: {}, body: JSON.stringify({ id: HEAD_SHA }) };
+        }
+        if (path.includes('/approvals')) return { status: 200, headers: {}, body: JSON.stringify({ approved_by: [] }) };
+        if (path.includes('/notes')) {
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify([
+              {
+                id: 1,
+                system: false,
+                author: { username: 'random_user' },
+                body: `**Reviewed commit:** \`1234567\``,
+                created_at: '2026-12-28T09:00:00Z',
+                updated_at: '2026-12-28T12:00:00Z',
+              },
+              {
+                id: 2,
+                system: false,
+                author: { username: 'codex-bot' },
+                body: `**Reviewed commit:** \`${shortSha}\``,
+                created_at: '2026-12-28T09:30:00Z',
+                updated_at: '2026-12-28T12:30:00Z',
+              },
+              {
+                id: 3,
+                system: false,
+                author: { username: 'codex-bot' },
+                body: 'You have reached your Codex usage limits.',
+                created_at: '2026-12-28T10:15:00Z',
+                updated_at: '2026-12-28T10:20:00Z',
+              },
+            ]),
+          };
+        }
+        if (path.includes('/discussions') || path.includes('/statuses') || path.includes('/reviewers')) {
+          return { status: 200, headers: {}, body: '[]' };
+        }
+        return { status: 404, headers: {}, body: '{}' };
+      },
+    });
+    await expect(
+      glReader.collectSnapshot('acme-corp/billing-api', 9, codexPolicy, { includeDependents: false, asOfInstant: 1_000 }),
+    ).rejects.toThrow(InputError);
+    const glSnap = await glReader.collectSnapshot('acme-corp/billing-api', 9, codexPolicy, { includeDependents: false });
+    expect(glSnap.author).toBe('project_42_bot_1a2b');
+    expect(glSnap.reviews).toHaveLength(2);
+    expect(glSnap.reviews[0]).toEqual({
+      login: 'codex-bot',
+      state: 'COMMENTED',
+      commit: HEAD_SHA,
+      body: `**Reviewed commit:** \`${shortSha}\``,
+      at: '2026-12-28T09:30:00Z',
+    });
+    expect(glSnap.reviews[1]?.commit).toBe(UNKNOWN_COMMIT_SHA);
+    expect(glSnap.reviews[1]?.body).toContain('<!-- codex-pull-request-review-summary -->');
+    expect(glSnap.reviews[1]?.at).toBe('2026-12-28T10:20:00Z');
+
+    // 4) StrictHttpClient 須將卡死的 DNS 解析納入 timeoutMs 期限。
+    const dnsTimeoutClient = new StrictHttpClient({
+      allowedHosts: ['api.example.com'],
+      timeoutMs: 30,
+      resolveHost: async () => await new Promise<string[]>(() => {}),
+    });
+    await expect(
+      dnsTimeoutClient.request({ host: 'api.example.com', path: '/health' }),
+    ).rejects.toMatchObject({ code: 'timeout' });
   });
 });

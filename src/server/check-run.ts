@@ -1,7 +1,10 @@
 // 檔案用途：實作最小權限 GitHub App JWT 簽章、單一儲存庫安裝權杖交換、Check Run POST/PATCH 發佈、GraphQL 討論串分頁與唯讀快照蒐集；所在層：伺服器端閘門層（不匯入至 src/index.ts）；主要關聯：src/adapters/contract.ts、src/adapters/http.ts、src/adapters/webhook-gate.ts、src/server/app.ts、src/gate.ts。
 import { createSign } from 'node:crypto';
 import {
+  CODEX_ISSUE_FAILURE_RE,
+  INVISIBLE_STRIP_RE,
   normalizeAllowedHost,
+  normalizeParticipantLogin,
   validateRepositoryPath,
   type AsyncForgeReader,
   type RevisionIdentity,
@@ -20,7 +23,6 @@ import {
 import { OperationError } from '../github.ts';
 import {
   array,
-  ASCII_LOGIN_RE,
   boolean,
   InputError,
   integer,
@@ -43,9 +45,6 @@ export const DEFAULT_CHECK_NAME = 'reviewlatch/gate';
 const MAX_PAGINATION_PAGES = 100;
 const DELIVERY_UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 const BASE_SHA_PREFIX_RE = /^[0-9a-f]{7,64}$/i;
-const INVISIBLE_STRIP_RE = /[\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g;
-const CODEX_ISSUE_FAILURE_RE =
-  /reached your Codex usage limit|(?:quota|usage|rate)\s+limit(?:s)?\s+(?:has\s+been\s+|have\s+been\s+)?(?:reached|exceeded)|(?:unable|could not|failed) to (?:complete|perform|generate) (?:the |this )?(?:code )?review|code review (?:was )?(?:skipped|aborted|failed|incomplete)/i;
 
 export type MergeGroupBindingOutcome = 'verified' | 'superseded' | 'unverified';
 
@@ -163,9 +162,10 @@ function extractGitHubUserLogin(rawUser: unknown, field: string): string {
     return 'ghost';
   }
   const userObj = object(rawUser, field);
-  const login = nonBlankString(userObj.login, `${field}.login`);
-  if (!ASCII_LOGIN_RE.test(login)) throw new OperationError('github');
-  return login.toLowerCase();
+  // 允許含 '_' 或 '.' 的合法 EMU／企業帳號參與 PR（受信任核准仍嚴格受限於 policy.review.logins），同時拒絕不可見與控制字元。
+  const login = normalizeParticipantLogin(userObj.login);
+  if (login === null) throw new OperationError('github');
+  return login;
 }
 
 function parseOptionalInstant(raw: unknown): number | null {
@@ -190,10 +190,15 @@ function extractNextSameOriginRestPath(
   allowedPathRe: RegExp,
 ): string | null {
   if (typeof linkHeader !== 'string' || !linkHeader.length) return null;
-  for (const segment of linkHeader.split(',')) {
-    const relNext = /<([^>]+)>;\s*rel="next"/i.exec(segment);
-    if (!relNext || relNext[1] === undefined) continue;
-    const rawTarget = relNext[1].trim();
+  // 依 RFC 8288 逐段解析 <URI> 與參數（避免 URI 內含逗號或未加引號之 rel=next 造成截斷／漏判）。
+  const linkEntryRe = /<([^>]+)>([^,]*)/g;
+  let match: RegExpExecArray | null;
+  while ((match = linkEntryRe.exec(linkHeader)) !== null) {
+    const rawTarget = match[1]?.trim() ?? '';
+    const params = match[2] ?? '';
+    const relMatch = /(?:^|;)\s*rel\s*=\s*(?:"([^"]+)"|([^\s;]+))/i.exec(params);
+    const relTokens = (relMatch?.[1] ?? relMatch?.[2] ?? '').toLowerCase().split(/\s+/);
+    if (!relTokens.includes('next') || !rawTarget.length) continue;
     if (rawTarget.startsWith('//')) {
       throw new OperationError('github');
     }
@@ -383,7 +388,8 @@ export class GitHubAppClient {
         nextInstPath = linkNext;
         continue;
       }
-      if (rows.length < 100) {
+      // 伺服器已明確回傳非空 Link 標頭但無 rel=next 時代表抵達終頁，不可再硬拚 &page=N。
+      if (rows.length < 100 || (typeof headers.link === 'string' && headers.link.trim().length > 0)) {
         nextInstPath = null;
         break;
       }
@@ -553,7 +559,7 @@ export class GitHubAppClient {
         nextPath = linkNext;
         continue;
       }
-      if (rows.length < 100) {
+      if (rows.length < 100 || (typeof headers.link === 'string' && headers.link.trim().length > 0)) {
         return [...seen].sort((a, b) => a - b);
       }
       nextPath = `${basePath}?per_page=100&page=${page + 1}`;
@@ -599,7 +605,7 @@ export class GitHubAppClient {
         nextPath = linkNext;
         continue;
       }
-      if (rows.length < limit) {
+      if (rows.length < limit || (typeof headers.link === 'string' && headers.link.trim().length > 0)) {
         return result;
       }
       nextPath = `${basePath}?state=open&sort=updated&direction=desc&per_page=${limit}&page=${page + 1}`;
@@ -724,13 +730,15 @@ export class GitHubAppClient {
     const parentShas = rawParents.map((p) => sha(object(p, 'merge_group.commit.parent').sha, 'merge_group.commit.parent.sha'));
     if (parentShas.length >= 2) {
       const baseParentSha = parentShas[0]!;
-      // 單筆合併佇列時 parent[0] 等於 expectedBase；批次 merge-commit 佇列中第 2 筆起 parent[0] 為前序佇列提交，改走下方權威 GraphQL mergeQueueEntry 核驗。
-      if ((expectedBase === null || baseParentSha.startsWith(expectedBase)) && parentShas.slice(1).includes(prHeadSha)) {
+      // 多親 merge 提交僅於 parent[0] 相符 expectedBase 且包含 prHeadSha 時才視作單筆已驗證；
+      // 批次 merge-commit 佇列第 2 筆起 parent[0] 為前序佇列提交，若僅檢驗尾端 PR 會放行前序遭阻擋 PR，必須 fail closed 為 unverified。
+      if (baseParentSha.startsWith(expectedBase) && parentShas.slice(1).includes(prHeadSha)) {
         return 'verified';
       }
+      return 'unverified';
     }
 
-    // 單親提交（squash 或多 commit rebase 合併佇列，後者頂端 c2' 之 parent 為前序 c1' 而非 base）統一交由權威 GraphQL mergeQueueEntry 一併核對 headCommit、PR headRefOid 與 baseCommit。
+    // 單親提交（單筆 squash 或多 commit rebase 合併佇列，後者頂端 c2' 之 parent 為前序 c1' 而非 base）統一交由權威 GraphQL mergeQueueEntry 核對 headCommit、PR headRefOid 與 baseCommit。
     const [owner, name] = repo.split('/');
     if (!owner || !name) throw new InputError('repository');
     const data = await this.postGraphql(MERGE_QUEUE_ENTRY_QUERY, { owner, name, pr: prNum }, authToken);
@@ -752,7 +760,7 @@ export class GitHubAppClient {
     if (entryHeadOid !== mgSha || gqlPrHeadOid !== prHeadSha) {
       return 'superseded';
     }
-    if (expectedBase !== null && !entryBaseOid.startsWith(expectedBase)) {
+    if (!entryBaseOid.startsWith(expectedBase)) {
       return 'superseded';
     }
     return 'verified';
@@ -969,7 +977,7 @@ class GitHubAppForgeReader implements AsyncForgeReader {
         nextPath = linkNext;
         continue;
       }
-      if (rows.length < 100) return out;
+      if (rows.length < 100 || (typeof headers.link === 'string' && headers.link.trim().length > 0)) return out;
       nextPath = `${restPath}${joiner}per_page=100&page=${page + 1}`;
     }
     throw new OperationError('github');
@@ -1031,6 +1039,10 @@ class GitHubAppForgeReader implements AsyncForgeReader {
   ): Promise<Snapshot> {
     const repo = validateRepositoryPath('github', target);
     const prNumber = integer(number, 'number', 1);
+    // GitHubAppForgeReader 不支援歷史時點 asOfInstant；必須 fail closed 拒絕，避免將合併後即時狀態誤充歷史證據。
+    if (opts.asOfInstant !== undefined) {
+      throw new InputError('asOfInstant');
+    }
     const pr = object(await this.client.getRestJson(`/repos/${repo}/pulls/${prNumber}`, this.token), 'pull');
     const rev1 = await this.readRevision(repo, prNumber);
     const author = extractGitHubUserLogin(pr.user, 'pr.user');

@@ -794,10 +794,15 @@ export function classifyGitHubWebhook(options: {
         ? payload.repository.default_branch
         : null;
     const hasBaseChange = isPlainObject(payload.changes) && Object.hasOwn(payload.changes, 'base');
-    // 堆疊 PR 開啟、重開或改動目標分支時，可能阻擋父 PR 與其活躍 merge_group，必須同步觸發 repo_fanout 重驗。
+    // 堆疊 PR 開啟、重開或改動目標分支時，可能阻擋父 PR 與其活躍 merge_group，必須同步觸發 repo_fanout 重驗；
+    // opened / reopened 若缺少 repository.default_branch 或 base.ref，亦須 fail closed 觸發 fanout。
     const triggersDependentFanout =
       (action === 'opened' || action === 'reopened' || action === 'edited')
-      && (hasBaseChange || (defaultBranch !== null && baseBranch !== null && baseBranch !== defaultBranch));
+      && (
+        hasBaseChange
+        || ((action === 'opened' || action === 'reopened') && (defaultBranch === null || baseBranch === null))
+        || (defaultBranch !== null && baseBranch !== null && baseBranch !== defaultBranch)
+      );
 
     return {
       kind: 'enqueue_dirty',

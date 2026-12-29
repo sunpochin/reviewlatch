@@ -243,6 +243,7 @@ export class StrictHttpClient {
     let useHttp = false;
     let port: number;
 
+    const deadlineAtMs = Date.now() + this.timeoutMs;
     if (this.allowInsecureTestLoopback && (input.host === '127.0.0.1' || input.host === 'localhost')) {
       connectIp = '127.0.0.1';
       port = input.port ?? 80;
@@ -255,7 +256,28 @@ export class StrictHttpClient {
         throw new HttpTransportError('ssrfBlocked', `Disallowed outbound port ${port}`);
       }
       const canonicalHost = normalizeAllowedHost(input.host, this.allowedHosts);
-      const ips = await this.resolveHost(canonicalHost);
+      // 將 DNS 解析納入同一條請求牆上時鐘上限，避免卡死的 DNS 查詢繞過 timeoutMs 霸佔 Worker 租約。
+      let dnsTimer: ReturnType<typeof setTimeout> | null = null;
+      let ips: string[];
+      try {
+        const remainingDnsMs = deadlineAtMs - Date.now();
+        if (remainingDnsMs <= 0) {
+          throw new HttpTransportError('timeout', `Request deadline exceeded after ${this.timeoutMs}ms`);
+        }
+        ips = await Promise.race([
+          this.resolveHost(canonicalHost),
+          new Promise<never>((_, reject) => {
+            dnsTimer = setTimeout(() => {
+              reject(new HttpTransportError('timeout', `DNS lookup deadline exceeded after ${this.timeoutMs}ms`));
+            }, remainingDnsMs);
+          }),
+        ]);
+      } finally {
+        if (dnsTimer !== null) {
+          clearTimeout(dnsTimer);
+          dnsTimer = null;
+        }
+      }
       if (!ips.length) {
         throw new HttpTransportError('ssrfBlocked', `DNS resolution returned no addresses for ${canonicalHost}`);
       }
@@ -268,6 +290,11 @@ export class StrictHttpClient {
       connectIp = ips[0]!;
       tlsServername = canonicalHost;
       hostHeader = port === 443 ? canonicalHost : `${canonicalHost}:${port}`;
+    }
+
+    const remainingTimeoutMs = deadlineAtMs - Date.now();
+    if (remainingTimeoutMs <= 0) {
+      throw new HttpTransportError('timeout', `Request deadline exceeded after ${this.timeoutMs}ms`);
     }
 
     // 先剔除呼叫端可能夾帶的任何大小寫 host 標頭，防止重複或偽造 Host 標頭繞過白名單主機綁定。
@@ -298,11 +325,11 @@ export class StrictHttpClient {
         clearDeadline();
         rejectPromise(err);
       };
-      // Node 的 socket timeout 僅偵測閒置，另設總執行時間牆上時鐘上限以防慢滴回應長期霸佔連線與租約。
+      // Node 的 socket timeout 僅偵測閒置，另設扣除 DNS 耗時後的總執行時間上限以防慢滴回應長期霸佔連線與租約。
       let deadlineTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
         if (req) req.destroy();
         fail(new HttpTransportError('timeout', `Request deadline exceeded after ${this.timeoutMs}ms`));
-      }, this.timeoutMs);
+      }, remainingTimeoutMs);
 
       const onResponse = (res: http.IncomingMessage) => {
         const status = res.statusCode ?? 0;
@@ -336,33 +363,39 @@ export class StrictHttpClient {
         res.on('error', (err) => fail(new HttpTransportError('network', err.message)));
       };
 
-      // 直接連接已驗證的 IP（socket IP pinning），並為 TLS 綁定白名單主機名稱作為 SNI 與憑證驗證目標。
-      req = useHttp
-        ? http.request({ host: connectIp, port, path: input.path, method, headers: reqHeaders, timeout: this.timeoutMs }, onResponse)
-        : https.request(
-            {
-              host: connectIp,
-              port,
-              path: input.path,
-              method,
-              headers: reqHeaders,
-              servername: tlsServername,
-              rejectUnauthorized: true,
-              timeout: this.timeoutMs,
-            },
-            onResponse,
-          );
+      // 捕捉 http/https.request、write 或 end 的同步例外（例如非法標頭值），確保 deadlineTimer 必定被清除。
+      try {
+        // 直接連接已驗證的 IP（socket IP pinning），並為 TLS 綁定白名單主機名稱作為 SNI 與憑證驗證目標。
+        req = useHttp
+          ? http.request({ host: connectIp, port, path: input.path, method, headers: reqHeaders, timeout: remainingTimeoutMs }, onResponse)
+          : https.request(
+              {
+                host: connectIp,
+                port,
+                path: input.path,
+                method,
+                headers: reqHeaders,
+                servername: tlsServername,
+                rejectUnauthorized: true,
+                timeout: remainingTimeoutMs,
+              },
+              onResponse,
+            );
 
-      req.on('timeout', () => {
-        req.destroy();
-        fail(new HttpTransportError('timeout', `Request timed out after ${this.timeoutMs}ms`));
-      });
-      req.on('error', (err) => fail(new HttpTransportError('network', err.message)));
+        req.on('timeout', () => {
+          req?.destroy();
+          fail(new HttpTransportError('timeout', `Request timed out after ${this.timeoutMs}ms`));
+        });
+        req.on('error', (err) => fail(new HttpTransportError('network', err.message)));
 
-      if (input.body !== undefined) {
-        req.write(input.body);
+        if (input.body !== undefined) {
+          req.write(input.body);
+        }
+        req.end();
+      } catch (err) {
+        req?.destroy();
+        fail(err instanceof Error ? err : new HttpTransportError('network', String(err)));
       }
-      req.end();
     });
   }
 }

@@ -2744,7 +2744,7 @@ describe('Server-Gate Webhook, Outbox, Two-Phase Fencing, GraphQL Threads & Poli
     expect((await singleParentApp.processNextOutboxItem()).conclusion).toBe('failure');
     expect(patchSummaries[0]?.summary).toContain('merge_group_unverified');
 
-    // (e) parents[0] 與 expectedBaseSha 不符時必須 fail closed 為 head_superseded。
+    // (e) 多親 merge 提交之 parents[0] 與 expectedBaseSha 不符時（含批次 merge-commit 佇列）一律 fail closed 為 merge_group_unverified，避免僅查尾端 PR 而誤判或漏擋前序 PR。
     commitParents = [{ sha: HEAD_SHA_2 }, { sha: HEAD_SHA }];
     patchSummaries.length = 0;
     await singleParentApp.handleHttpWebhook(singleMgBody, {
@@ -2753,7 +2753,7 @@ describe('Server-Gate Webhook, Outbox, Two-Phase Fencing, GraphQL Threads & Poli
       'x-hub-signature-256': signBody(singleMgBody),
     });
     expect((await singleParentApp.processNextOutboxItem()).conclusion).toBe('failure');
-    expect(patchSummaries[0]?.summary).toContain('head_superseded');
+    expect(patchSummaries[0]?.summary).toContain('merge_group_unverified');
   });
 
   test('unconditionally enqueues late_write_repair when Worker A loses ackComplete while Worker B is paused before ackComplete', async () => {
@@ -3799,8 +3799,8 @@ describe('Server-Gate Webhook, Outbox, Two-Phase Fencing, GraphQL Threads & Poli
       expect(retried).toBe(1);
       expect(alerts).toEqual([{ permanent: 1, exhausted: [] }]);
 
-      // 批次 merge-commit 佇列應透過 GraphQL 回退通過驗證。
-      const binding = await recoveryClient.verifyMergeGroupCommitBinding(
+      // 批次 merge-commit 佇列（2 親且 parent[0] !== expectedBase）必須 fail closed 回傳 unverified，避免僅審核尾端 PR 而放行前序遭阻擋 PR。
+      const batchedBinding = await recoveryClient.verifyMergeGroupCommitBinding(
         'acme-corp/checkout-svc',
         7,
         MERGE_GROUP_SHA,
@@ -3808,7 +3808,56 @@ describe('Server-Gate Webhook, Outbox, Two-Phase Fencing, GraphQL Threads & Poli
         HEAD_SHA,
         'ghs_tok',
       );
-      expect(binding).toBe('verified');
+      expect(batchedBinding).toBe('unverified');
+
+      // 單親提交（squash／rebase 佇列）仍可透過 GraphQL mergeQueueEntry 驗證成功。
+      const singleParentClient = new GitHubAppClient({
+        appId: OWN_APP_ID,
+        privateKeyPem: TEST_PEM,
+        transport: async ({ method, path }) => {
+          if (method === 'GET' && path.includes(`/commits/${MERGE_GROUP_SHA}`)) {
+            return {
+              status: 200,
+              headers: {},
+              body: JSON.stringify({
+                sha: MERGE_GROUP_SHA,
+                parents: [{ sha: 'dddddddddddddddddddddddddddddddddddddddd' }],
+              }),
+            };
+          }
+          if (method === 'POST' && path === '/graphql') {
+            return {
+              status: 200,
+              headers: {},
+              body: JSON.stringify({
+                data: {
+                  repository: {
+                    nameWithOwner: 'acme-corp/checkout-svc',
+                    pullRequest: {
+                      number: 7,
+                      headRefOid: HEAD_SHA,
+                      mergeQueueEntry: {
+                        headCommit: { oid: MERGE_GROUP_SHA },
+                        baseCommit: { oid: BASE_SHA },
+                      },
+                    },
+                  },
+                },
+              }),
+            };
+          }
+          return { status: 404, headers: {}, body: '{}' };
+        },
+      });
+      const singleParentBinding = await singleParentClient.verifyMergeGroupCommitBinding(
+        'acme-corp/checkout-svc',
+        7,
+        MERGE_GROUP_SHA,
+        BASE_SHA,
+        HEAD_SHA,
+        'ghs_tok',
+      );
+      expect(singleParentBinding).toBe('verified');
 
       // listRecentOpenPulls 拒絕 >100 且支援同來源 Link rel="next"。
       await expect(recoveryClient.listRecentOpenPulls('acme-corp/checkout-svc', 'ghs_tok', 101)).rejects.toThrow(InputError);
@@ -3851,5 +3900,140 @@ describe('Server-Gate Webhook, Outbox, Two-Phase Fencing, GraphQL Threads & Poli
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test('Round 2 regressions: pendingCheckRunId reclaim isolation, RFC 8288 Link pagination, EMU logins, and asOfInstant fail-closed', async () => {
+    // 1) 過期租約回收時必須清除 merge_group.pendingCheckRunId，避免新世代租約與殭屍 Worker 共用同一 Check Run ID。
+    const mgStore = new InMemoryOutboxStore();
+    await mgStore.registerMergeGroup(
+      {
+        repository: 'acme-corp/checkout-svc',
+        installationId: 9001,
+        headSha: MERGE_GROUP_SHA,
+        prNumbers: [7],
+        baseBranch: 'main',
+        expectedBaseSha: BASE_SHA,
+        expectedBaseShaPrefix: BASE_SHA,
+        updatedAtMs: 1_000,
+      },
+      1_000,
+    );
+    await mgStore.enqueueDirty(
+      {
+        targetKind: 'merge_group',
+        installationId: 9001,
+        repository: 'acme-corp/checkout-svc',
+        headSha: MERGE_GROUP_SHA,
+        prNumbers: [7],
+        baseBranch: 'main',
+        baseSha: BASE_SHA,
+        headRef: `refs/heads/gh-readonly-queue/main/pr-7-${BASE_SHA}`,
+        actorLogin: 'alice',
+        isFork: false,
+      },
+      'd1111111-1111-4111-8111-111111111111',
+      1_000,
+    );
+    await mgStore.setPendingMergeGroupCheckRun('acme-corp/checkout-svc', MERGE_GROUP_SHA, 1001, 1_000);
+    const firstClaim = await mgStore.claimNext(1_000, 5_000);
+    expect(firstClaim).not.toBeNull();
+    // 模擬租約逾期後回收：應清除 pendingCheckRunId 並強制 needsInvalidation = true。
+    const reclaimed = await mgStore.claimNext(10_000, 5_000);
+    expect(reclaimed?.needsInvalidation).toBe(true);
+    const activeAfterReclaim = await mgStore.getActiveMergeGroup('acme-corp/checkout-svc', MERGE_GROUP_SHA, 10_000);
+    expect(activeAfterReclaim?.pendingCheckRunId).toBeUndefined();
+
+    // takePendingMergeGroupCheckRun 須為原子 pop（第二次呼叫必回 null）。
+    await mgStore.setPendingMergeGroupCheckRun('acme-corp/checkout-svc', MERGE_GROUP_SHA, 2002, 10_000);
+    expect(await mgStore.takePendingMergeGroupCheckRun('acme-corp/checkout-svc', MERGE_GROUP_SHA, 10_000)).toBe(2002);
+    expect(await mgStore.takePendingMergeGroupCheckRun('acme-corp/checkout-svc', MERGE_GROUP_SHA, 10_000)).toBeNull();
+
+    // 2) RFC 8288 Link 標頭支援無引號 rel=next、URI 內含逗號，以及非空 Link 缺 rel=next 時停止硬拚 &page=N。
+    const requestedPaths: string[] = [];
+    const hundredPulls = Array.from({ length: 100 }, (_, i) => ({ number: i + 1, head: { sha: HEAD_SHA } }));
+    const linkClient = new GitHubAppClient({
+      appId: OWN_APP_ID,
+      privateKeyPem: TEST_PEM,
+      transport: async ({ method, path }) => {
+        requestedPaths.push(path);
+        if (method === 'GET' && /[?&]page=1(?:&|$)/.test(path)) {
+          return {
+            status: 200,
+            headers: {
+              link: '<https://api.github.com/repos/acme-corp/checkout-svc/pulls?state=open&sort=updated&direction=desc&per_page=100&after=a,b>; rel=next',
+            },
+            body: JSON.stringify(hundredPulls),
+          };
+        }
+        if (method === 'GET' && path.includes('after=a,b')) {
+          return {
+            status: 200,
+            headers: {
+              link: '<https://api.github.com/repos/acme-corp/checkout-svc/pulls?state=open&page=1>; rel="prev"',
+            },
+            body: JSON.stringify(hundredPulls.map((p) => ({ ...p, number: p.number + 100 }))),
+          };
+        }
+        return { status: 422, headers: {}, body: '{"message":"unexpected page"}' };
+      },
+    });
+    const pagedPulls = await linkClient.listRecentOpenPulls('acme-corp/checkout-svc', 'ghs_tok', 100);
+    expect(pagedPulls.length).toBe(200);
+    expect(requestedPaths.length).toBe(2);
+
+    // 3) GitHubAppForgeReader 須拒絕 asOfInstant，且允許含 '_' 或 '.' 的 EMU 參與者帳號。
+    const emuClient = new GitHubAppClient({
+      appId: OWN_APP_ID,
+      privateKeyPem: TEST_PEM,
+      transport: async ({ method, path }) => {
+        if (method === 'GET' && path.endsWith('/pulls/7')) {
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify({
+              number: 7,
+              state: 'open',
+              merged: false,
+              draft: false,
+              mergeable: true,
+              mergeable_state: 'clean',
+              user: { login: 'alice_acme' },
+              head: { sha: HEAD_SHA, ref: 'feat/emu', repo: { id: 1 } },
+              base: { sha: BASE_SHA, ref: 'main', repo: { id: 1 } },
+            }),
+          };
+        }
+        if (method === 'GET' && (path.includes('/reviews') || path.includes('/comments') || path.includes('/events') || path.includes('/check-runs'))) {
+          return { status: 200, headers: {}, body: path.includes('/check-runs') ? '{"total_count":0,"check_runs":[]}' : '[]' };
+        }
+        if (method === 'GET' && path.includes('/status')) {
+          return { status: 200, headers: {}, body: JSON.stringify({ state: 'pending', statuses: [] }) };
+        }
+        if (method === 'POST' && path === '/graphql') {
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify({
+              data: {
+                repository: {
+                  nameWithOwner: 'acme-corp/checkout-svc',
+                  pullRequest: {
+                    number: 7,
+                    reviewThreads: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+                  },
+                },
+              },
+            }),
+          };
+        }
+        return { status: 404, headers: {}, body: '{}' };
+      },
+    });
+    const reader = emuClient.createReadOnlyForgeReader('ghs_tok');
+    await expect(
+      reader.collectSnapshot('acme-corp/checkout-svc', 7, null, { includeDependents: false, asOfInstant: 1_000 }),
+    ).rejects.toThrow(InputError);
+    const emuSnap = await reader.collectSnapshot('acme-corp/checkout-svc', 7, null, { includeDependents: false });
+    expect(emuSnap.author).toBe('alice_acme');
   });
 });

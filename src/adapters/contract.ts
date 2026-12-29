@@ -14,6 +14,21 @@ import type { Policy } from '../policy.ts';
 export const FORGE_KINDS = ['github', 'gitlab', 'gitea'] as const;
 export type ForgeKind = (typeof FORGE_KINDS)[number];
 
+// 跨 GitHub App、GitLab 與 Gitea 共用之零寬／不可見字元剝除與純文字 Codex 失敗／配額耗盡偵測正則。
+export const INVISIBLE_STRIP_RE = /[\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g;
+export const CODEX_ISSUE_FAILURE_RE =
+  /reached your Codex usage limit|(?:quota|usage|rate)\s+limit(?:s)?\s+(?:has\s+been\s+|have\s+been\s+)?(?:reached|exceeded)|(?:unable|could not|failed) to (?:complete|perform|generate) (?:the |this )?(?:code )?review|code review (?:was )?(?:skipped|aborted|failed|incomplete)/i;
+
+// 允許 GitHub EMU、GitLab 與 Gitea 常見含 '_' 或 '.' 的帳號識別（避免非白名單參與者癱瘓快照蒐集），同時阻絕空白、不可見字元與 ASCII 控制字元。
+export function normalizeParticipantLogin(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed.length || hasInvisibleChars(trimmed) || /[\x00-\x1f\x7f]/.test(trimmed)) {
+    return null;
+  }
+  return trimmed.toLowerCase();
+}
+
 export class ForgeContractError extends Error {
   // 顯式宣告欄位而非使用建構子參數屬性，確保 Node >= 22.6 strip-types 原生相容。
   public readonly forge: ForgeKind;

@@ -5,7 +5,7 @@ import type { AsyncForgeReader } from '../adapters/contract.ts';
 import {
   MIN_WEBHOOK_SECRET_BYTES,
   planWebhookDeliveryRecovery,
-  type AppHookDeliveryAttemptRecord,
+  type DeliveryRecoveryPlan,
 } from '../adapters/webhook-gate.ts';
 import { evaluate, type Decision, type Reason } from '../gate.ts';
 import { InputError, isReviewLatchCheckName, nonBlankString, type Check, type Snapshot } from '../model.ts';
@@ -31,7 +31,7 @@ const SECURITY_HEADER_NAMES = new Set([
 ]);
 
 export type WebhookRecoveryAlert = {
-  readonly permanentFailureAlerts: readonly AppHookDeliveryAttemptRecord[];
+  readonly permanentFailureAlerts: DeliveryRecoveryPlan['permanentFailureAlerts'];
   readonly exhaustedGuids: readonly string[];
 };
 
@@ -408,18 +408,30 @@ export class ServerGateApp {
     let checkRunId: number | null = item.needsInvalidation ? null : item.checkRunId;
 
     // 階段 1：取得最小權限安裝權杖並確保預讀 POST in_progress Check Run 已落地；若失敗絕不可刪除 Outbox 項目。
-    // 若活躍 merge_group 先前因外部 CI 尚在 PENDING 而延後保留 in_progress Check Run，沿用原 checkRunId 以免製造孤兒 Check Run。
+    // 若活躍 merge_group 先前因外部 CI 尚在 PENDING 而延後保留 in_progress Check Run，僅在非 needsInvalidation 時原子領出（pop）沿用；
+    // 領出同時即清除持久化欄位，避免過期租約回收或後續失敗路徑誤沿用舊／已完成 Check Run。
     try {
       token = await this.client.createScopedInstallationToken(item.installationId, item.repository);
-      if (checkRunId === null && item.targetKind === 'merge_group' && this.store.getActiveMergeGroup) {
-        const activeMg = await this.store.getActiveMergeGroup(item.repository, item.headSha, this.nowMs());
-        if (
-          activeMg?.pendingCheckRunId !== undefined
-          && activeMg.pendingCheckRunId !== null
-          && Number.isSafeInteger(activeMg.pendingCheckRunId)
-          && activeMg.pendingCheckRunId >= 1
-        ) {
-          checkRunId = activeMg.pendingCheckRunId;
+      if (item.targetKind === 'merge_group') {
+        let poppedPendingId: number | null = null;
+        if (this.store.takePendingMergeGroupCheckRun) {
+          poppedPendingId = await this.store.takePendingMergeGroupCheckRun(item.repository, item.headSha, this.nowMs());
+        } else if (this.store.getActiveMergeGroup) {
+          const activeMg = await this.store.getActiveMergeGroup(item.repository, item.headSha, this.nowMs());
+          if (
+            activeMg?.pendingCheckRunId !== undefined
+            && activeMg.pendingCheckRunId !== null
+            && Number.isSafeInteger(activeMg.pendingCheckRunId)
+            && activeMg.pendingCheckRunId >= 1
+          ) {
+            poppedPendingId = activeMg.pendingCheckRunId;
+          }
+          if (poppedPendingId !== null && this.store.setPendingMergeGroupCheckRun) {
+            await this.store.setPendingMergeGroupCheckRun(item.repository, item.headSha, null, this.nowMs());
+          }
+        }
+        if (!item.needsInvalidation && checkRunId === null && poppedPendingId !== null) {
+          checkRunId = poppedPendingId;
         }
       }
       if (checkRunId === null) {
@@ -675,14 +687,7 @@ export class ServerGateApp {
       return await this.handleTransientSnapshotFailure(item, leaseToken, token, checkRunId);
     }
 
-    // 在 completeCheckRun 成功落地並離開快照讀取 try/catch 後才清除暫掛 Check Run ID 並執行 ack / 遲到寫入修復。
-    if (item.targetKind === 'merge_group' && this.store.setPendingMergeGroupCheckRun) {
-      try {
-        await this.store.setPendingMergeGroupCheckRun(item.repository, item.headSha, null, this.nowMs());
-      } catch {
-        // 次要清理錯誤不得將已完成的 Check Run 誤判為快照失敗重試。
-      }
-    }
+    // pendingCheckRunId 已在階段 1 原子領出（僅於 deferred 分支重新寫回），完成後直接執行 ack / 遲到寫入修復。
     const completed = await this.ackOrEnqueueLateWriteRepair(item, leaseToken);
     if (!completed) {
       // ackOrEnqueueLateWriteRepair 已確保 store 內保留或補入 needsInvalidation = true 的重評項目，交由下一位持有租約者發送 in_progress。

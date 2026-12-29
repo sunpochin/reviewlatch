@@ -578,9 +578,12 @@ export function collectOptionalPolicySnapshot(
   repo: string,
   number: number,
   policy: Policy | null = null,
+  options: { includeDependents?: boolean } = {},
 ): Snapshot {
   const validatedPolicy = policy === null ? null : parsePolicy(policy);
-  return collectSnapshotInternal(run, repo, number, validatedPolicy, { includeDependents: true });
+  return collectSnapshotInternal(run, repo, number, validatedPolicy, {
+    includeDependents: options.includeDependents ?? true,
+  });
 }
 
 export function collectPrIssueComments(run: Runner, repo: string, number: number): ReviewIssueComment[] {

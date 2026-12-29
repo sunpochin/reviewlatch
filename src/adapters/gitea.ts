@@ -1,7 +1,10 @@
 // 檔案用途：提供 Gitea REST v1 唯讀證據蒐集（AsyncForgeReader）與 head_commit_id 鎖定合併（AsyncForgeAdapter）；所在層：平台配接器層（不匯入至 src/index.ts）；主要關聯：src/adapters/contract.ts、src/adapters/http.ts、docs/rfc-gitlab-gitea-adapter.md。
 import {
+  CODEX_ISSUE_FAILURE_RE,
   ForgeContractError,
+  INVISIBLE_STRIP_RE,
   normalizeAllowedHost,
+  normalizeParticipantLogin,
   validateRepositoryPath,
   type AsyncForgeAdapter,
   type AsyncForgeReader,
@@ -11,11 +14,17 @@ import {
 } from './contract.ts';
 
 export { ForgeContractError };
+import {
+  completedCodexSummary,
+  isBotFailureForKind,
+  isCodexSummary,
+  isInlineCountReviewKind,
+  reviewedCommit,
+} from '../gate.ts';
 import { StrictHttpClient, type HttpResponse } from './http.ts';
 import { OperationError } from '../github.ts';
 import {
   array,
-  ASCII_LOGIN_RE,
   boolean,
   InputError,
   integer,
@@ -72,13 +81,10 @@ function mapGiteaReviewState(raw: unknown): string {
 }
 
 function dedupGiteaStatuses(statusRows: readonly Record<string, unknown>[]): Check[] {
-  // Gitea /commits/{sha}/statuses（複數）回傳該提交的所有歷史狀態紀錄而非僅保留各 context 最新值；
-  // 必須依時間戳（created_at / updated_at）與遞增 id 去重，避免正常的 pending -> success 永久卡在 checkFailed，
-  // 若同 context 同時存在不同狀態且無法明確判定先後順序，則 fail closed 標記為 FAILURE。
-  const byContext = new Map<
-    string,
-    { state: string; instant: number | null; id: number | null; conflicted: boolean }
-  >();
+  // Gitea /commits/{sha}/statuses（複數）回傳該提交的所有歷史狀態紀錄；
+  // 先依 context 分組再比較 max(created_at / updated_at) 與 max(id)，確保結果完全與陣列順序無關，
+  // 且只要混雜缺時間戳紀錄或同時間／同 id 狀態矛盾，一律 fail closed 標記為 FAILURE。
+  const byContext = new Map<string, Array<{ state: string; instant: number | null; id: number | null }>>();
   for (const s of statusRows) {
     const context = nonBlankString(s.context, 'status.context');
     const state = mapGiteaCommitStatus(s.status);
@@ -91,54 +97,56 @@ function dedupGiteaStatuses(statusRows: readonly Record<string, unknown>[]): Che
     if (hasTime && instant === null) {
       throw new OperationError('github');
     }
-
-    const prev = byContext.get(context);
-    if (!prev) {
-      byContext.set(context, { state, instant, id, conflicted: false });
-      continue;
-    }
-
-    if (prev.instant !== null && instant !== null) {
-      if (instant > prev.instant) {
-        byContext.set(context, { state, instant, id, conflicted: false });
-      } else if (instant === prev.instant) {
-        if (id !== null && prev.id !== null) {
-          if (id > prev.id) {
-            byContext.set(context, { state, instant, id, conflicted: false });
-          } else if (id === prev.id && state !== prev.state) {
-            byContext.set(context, { state: 'FAILURE', instant, id, conflicted: true });
-          }
-        } else if (state !== prev.state) {
-          byContext.set(context, { state: 'FAILURE', instant, id: prev.id ?? id, conflicted: true });
-        }
-      }
-      continue;
-    }
-
-    if (prev.instant === null && instant === null) {
-      if (id !== null && prev.id !== null) {
-        if (id > prev.id) {
-          byContext.set(context, { state, instant: null, id, conflicted: false });
-        } else if (id === prev.id && state !== prev.state) {
-          byContext.set(context, { state: 'FAILURE', instant: null, id, conflicted: true });
-        }
-      } else if (state !== prev.state) {
-        // 缺少時間戳與可比較 id 且狀態互相矛盾時一律 fail closed。
-        byContext.set(context, { state: 'FAILURE', instant: null, id: prev.id ?? id, conflicted: true });
-      }
-      continue;
-    }
-
-    // 一筆有時間戳、另一筆缺少時間戳且無法確認先後順序時，採 fail closed 視為衝突 FAILURE。
-    if (state !== prev.state || prev.conflicted) {
-      byContext.set(context, { state: 'FAILURE', instant: prev.instant ?? instant, id: prev.id ?? id, conflicted: true });
+    const list = byContext.get(context);
+    if (list) {
+      list.push({ state, instant, id });
+    } else {
+      byContext.set(context, [{ state, instant, id }]);
     }
   }
-  return [...byContext.entries()].map(([name, info]) => ({
-    name,
-    state: info.conflicted ? 'FAILURE' : info.state,
-    appId: null,
-  }));
+  const checks: Check[] = [];
+  for (const [name, entries] of byContext.entries()) {
+    const firstState = entries[0]!.state;
+    if (entries.every((e) => e.state === firstState)) {
+      checks.push({ name, state: firstState, appId: null });
+      continue;
+    }
+    const hasTimed = entries.some((e) => e.instant !== null);
+    const hasUntimed = entries.some((e) => e.instant === null);
+    if (hasTimed && hasUntimed) {
+      checks.push({ name, state: 'FAILURE', appId: null });
+      continue;
+    }
+    let latest = entries;
+    if (hasTimed) {
+      let maxInstant = entries[0]!.instant!;
+      for (const e of entries) {
+        if (e.instant! > maxInstant) maxInstant = e.instant!;
+      }
+      latest = entries.filter((e) => e.instant === maxInstant);
+    }
+    const latestFirstState = latest[0]!.state;
+    if (latest.every((e) => e.state === latestFirstState)) {
+      checks.push({ name, state: latestFirstState, appId: null });
+      continue;
+    }
+    if (latest.some((e) => e.id === null)) {
+      checks.push({ name, state: 'FAILURE', appId: null });
+      continue;
+    }
+    let maxId = latest[0]!.id!;
+    for (const e of latest) {
+      if (e.id! > maxId) maxId = e.id!;
+    }
+    const top = latest.filter((e) => e.id === maxId);
+    const topFirstState = top[0]!.state;
+    checks.push({
+      name,
+      state: top.every((e) => e.state === topFirstState) ? topFirstState : 'FAILURE',
+      appId: null,
+    });
+  }
+  return checks;
 }
 
 function mapGiteaCommitStatus(raw: unknown): string {
@@ -170,10 +178,19 @@ function assertGiteaUrlOrigin(rawUrl: unknown, expectedOrigin: string, expectedR
   }
 }
 
-function assertAsciiLogin(raw: unknown, field: string): string {
-  const login = nonBlankString(raw, field);
-  if (!ASCII_LOGIN_RE.test(login)) throw new OperationError('github');
-  return login.toLowerCase();
+function assertParticipantLogin(raw: unknown, field: string): string {
+  // 允許 Gitea 含 '_' 或 '.' 的合法帳號參與 PR，同時拒絕空白、不可見字元與 ASCII 控制字元。
+  const login = normalizeParticipantLogin(raw);
+  if (login === null) throw new OperationError('github');
+  return login;
+}
+
+function parseGiteaCommentInstant(raw: unknown): number | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'string') throw new OperationError('github');
+  const parsed = parseIsoInstant(raw, { allowSubMsNonZero: true });
+  if (parsed === null) throw new OperationError('github');
+  return parsed;
 }
 
 export class GiteaForgeReader implements AsyncForgeReader {
@@ -346,21 +363,30 @@ export class GiteaForgeReader implements AsyncForgeReader {
   public async collectSnapshot(
     target: string,
     number: number,
-    _policy: Policy | null,
+    policy: Policy | null,
     opts: SnapshotCollectOptions,
   ): Promise<Snapshot> {
     const repo = validateRepositoryPath('gitea', target);
     const prNumber = integer(number, 'number');
+    // GiteaForgeReader 不支援歷史時點 asOfInstant；必須 fail closed 拒絕，避免將合併後即時狀態誤充歷史證據。
+    if (opts.asOfInstant !== undefined) {
+      throw new InputError('asOfInstant');
+    }
     const { pr } = await this.fetchPr(repo, prNumber);
     const rev1 = await this.readRevision(repo, prNumber);
 
     const userObj = object(pr.user, 'pr.user');
-    const author = assertAsciiLogin(userObj.login, 'pr.user.login');
+    const author = assertParticipantLogin(userObj.login, 'pr.user.login');
 
-    const [reviewRows, statusRows, timelineRows] = await Promise.all([
+    const needIssueComments =
+      policy !== null && (policy.review.kind === 'codex' || isInlineCountReviewKind(policy.review.kind));
+    const [reviewRows, statusRows, timelineRows, issueCommentRows] = await Promise.all([
       this.fetchPaginated(`/api/v1/repos/${repo}/pulls/${prNumber}/reviews`),
       this.fetchPaginated(`/api/v1/repos/${repo}/commits/${rev1.head}/statuses`),
       this.fetchPaginated(`/api/v1/repos/${repo}/issues/${prNumber}/timeline`),
+      needIssueComments
+        ? this.fetchPaginated(`/api/v1/repos/${repo}/issues/${prNumber}/comments`)
+        : Promise.resolve<Record<string, unknown>[]>([]),
     ]);
 
     const commentRows: Record<string, unknown>[] = [];
@@ -393,7 +419,7 @@ export class GiteaForgeReader implements AsyncForgeReader {
       if (mapped === 'PENDING') continue;
       const reviewId = integer(r.id, 'review.id', 1);
       const rUser = object(r.user, 'review.user');
-      const login = assertAsciiLogin(rUser.login, 'review.user.login');
+      const login = assertParticipantLogin(rUser.login, 'review.user.login');
       const at = nonBlankString(r.submitted_at, 'review.submitted_at');
       if (parseIsoInstant(at, { allowSubMsNonZero: true }) === null) throw new OperationError('github');
       // Gitea PullReview.stale 必為明確布林值；缺漏或非布林型別（如 "true"/1/null）一律以契約錯誤 fail closed，避免過期核准被當成覆蓋最新 HEAD。
@@ -417,6 +443,101 @@ export class GiteaForgeReader implements AsyncForgeReader {
         at,
         inlineCommentCount: perReviewCommentCounts.get(reviewId) ?? 0,
       });
+    }
+
+    // 同步解析頂層 PR issue comments，避免 Codex 摘要／配額耗盡或 AI bot 失敗留言被遺漏而對先前乾淨審查 fail open。
+    if (policy !== null && policy.review.kind === 'codex') {
+      const resolvedShortShas = new Map<string, string>();
+      for (const comment of issueCommentRows) {
+        const login = comment.user === null || comment.user === undefined
+          ? `ghost#issue-comment:${typeof comment.id === 'number' && Number.isSafeInteger(comment.id) ? comment.id : 'deleted'}`
+          : assertParticipantLogin(object(comment.user, 'issue_comment.user').login, 'issue_comment.user.login');
+        if (!policy.review.logins.includes(login) || typeof comment.body !== 'string') continue;
+        const createdInstant = parseGiteaCommentInstant(comment.created_at);
+        const updatedInstant = parseGiteaCommentInstant(comment.updated_at);
+        const refInstant = updatedInstant ?? createdInstant;
+
+        if (isCodexSummary(comment.body)) {
+          const summary = completedCodexSummary(comment.body);
+          const isFutureSkewed = summary !== null && refInstant !== null && Date.parse(summary.at) > refInstant + 86_400_000;
+          if (summary && !isFutureSkewed) {
+            // 乾淨摘要嚴格要求 created_at，避免編輯留言推升 updated_at 洗白舊審查。
+            if (createdInstant === null) throw new OperationError('github');
+            if (summary.sha === rev1.head) {
+              reviews.push({
+                login,
+                state: 'COMMENTED',
+                commit: rev1.head,
+                body: comment.body,
+                at: new Date(createdInstant).toISOString(),
+                inlineCommentCount: 0,
+              });
+            }
+            continue;
+          }
+          if (refInstant === null) throw new OperationError('github');
+          reviews.push({
+            login,
+            state: 'COMMENTED',
+            commit: rev1.head,
+            body: isFutureSkewed ? '<!-- codex-pull-request-review-summary -->\ninvalid-future-timestamp' : comment.body,
+            at: new Date(refInstant).toISOString(),
+            inlineCommentCount: 0,
+          });
+          continue;
+        }
+
+        if (CODEX_ISSUE_FAILURE_RE.test(comment.body.replace(INVISIBLE_STRIP_RE, ''))) {
+          if (refInstant === null) throw new OperationError('github');
+          reviews.push({
+            login,
+            state: 'COMMENTED',
+            commit: rev1.head,
+            body: `<!-- codex-pull-request-review-summary -->\n${comment.body}`,
+            at: new Date(refInstant).toISOString(),
+            inlineCommentCount: 0,
+          });
+          continue;
+        }
+
+        const shortSha = reviewedCommit(comment.body);
+        if (!shortSha || !rev1.head.startsWith(shortSha)) continue;
+        if (createdInstant === null) throw new OperationError('github');
+        if (!resolvedShortShas.has(shortSha)) {
+          const { data: commitData } = await this.requestJson('GET', `/api/v1/repos/${repo}/git/commits/${shortSha}`);
+          resolvedShortShas.set(shortSha, sha(object(commitData, 'commit').sha, 'commit.sha'));
+        }
+        if (resolvedShortShas.get(shortSha) === rev1.head) {
+          reviews.push({
+            login,
+            state: 'COMMENTED',
+            commit: rev1.head,
+            body: comment.body,
+            at: new Date(createdInstant).toISOString(),
+            inlineCommentCount: 0,
+          });
+        }
+      }
+    } else if (policy !== null && isInlineCountReviewKind(policy.review.kind)) {
+      for (const comment of issueCommentRows) {
+        const login = comment.user === null || comment.user === undefined
+          ? `ghost#issue-comment:${typeof comment.id === 'number' && Number.isSafeInteger(comment.id) ? comment.id : 'deleted'}`
+          : assertParticipantLogin(object(comment.user, 'issue_comment.user').login, 'issue_comment.user.login');
+        if (!policy.review.logins.includes(login) || typeof comment.body !== 'string') continue;
+        if (!isBotFailureForKind(policy.review.kind, comment.body)) continue;
+        const createdInstant = parseGiteaCommentInstant(comment.created_at);
+        const updatedInstant = parseGiteaCommentInstant(comment.updated_at);
+        const refInstant = updatedInstant ?? createdInstant;
+        if (refInstant === null) throw new OperationError('github');
+        reviews.push({
+          login,
+          state: 'COMMENTED',
+          commit: rev1.head,
+          body: comment.body,
+          at: new Date(refInstant).toISOString(),
+          inlineCommentCount: 0,
+        });
+      }
     }
 
     const checks: Check[] = dedupGiteaStatuses(statusRows);

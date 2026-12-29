@@ -1213,7 +1213,7 @@ describe('Gitea ForgeReader & ForgeAdapter', () => {
         state: 'COMMENTED',
         commit: UNKNOWN_COMMIT_SHA,
         body: 'Unable to review this pull request due to quota limit.',
-        at: '2026-12-28T11:00:00Z',
+        at: '2026-12-28T11:00:00.000Z',
       },
     ]);
 
@@ -1422,11 +1422,11 @@ describe('Gitea ForgeReader & ForgeAdapter', () => {
       state: 'COMMENTED',
       commit: HEAD_SHA,
       body: `**Reviewed commit:** \`${shortSha}\``,
-      at: '2026-12-28T09:30:00Z',
+      at: '2026-12-28T09:30:00.000Z',
     });
     expect(glSnap.reviews[1]?.commit).toBe(UNKNOWN_COMMIT_SHA);
     expect(glSnap.reviews[1]?.body).toContain('<!-- codex-pull-request-review-summary -->');
-    expect(glSnap.reviews[1]?.at).toBe('2026-12-28T10:20:00Z');
+    expect(glSnap.reviews[1]?.at).toBe('2026-12-28T10:20:00.000Z');
 
     // 4) StrictHttpClient 須將卡死的 DNS 解析納入 timeoutMs 期限。
     const dnsTimeoutClient = new StrictHttpClient({

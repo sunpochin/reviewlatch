@@ -3441,10 +3441,11 @@ describe('Server-Gate Webhook, Outbox, Two-Phase Fencing, GraphQL Threads & Poli
             })
           ).status,
         ).toBe(202);
+        // Round 2 修復：issue_comment 須在回傳 202 前即原子交叉失效關聯的活躍 merge_group（不必等背景 pr_lookup 執行）。
+        expect(await prCommentStore.getDirtySeq(`acme-corp/checkout-svc#${MERGE_GROUP_SHA}`)).toBe(1);
         const lookupRes = await prCommentApp.processNextOutboxItem();
         expect(lookupRes.processed).toBe(true);
         expect(lookupRes.conclusion).not.toBe('requeued');
-        expect(await prCommentStore.getDirtySeq(`acme-corp/checkout-svc#${MERGE_GROUP_SHA}`)).toBe(1);
         expect([...(await prCommentStore.getKnownDeliveryIds(6_000))]).toEqual([issueCommentDeliveryId]);
       }
 
@@ -4035,5 +4036,75 @@ describe('Server-Gate Webhook, Outbox, Two-Phase Fencing, GraphQL Threads & Poli
     ).rejects.toThrow(InputError);
     const emuSnap = await reader.collectSnapshot('acme-corp/checkout-svc', 7, null, { includeDependents: false });
     expect(emuSnap.author).toBe('alice_acme');
+
+    // 4) PR issue_comment 與預設分支政策 push 須於同一 Outbox 交易內原子失效活躍 merge_group（與預設分支下的 in-flight evaluate_head）。
+    const crossStore = new InMemoryOutboxStore();
+    const crossApp = new ServerGateApp({
+      store: crossStore,
+      client: emuClient,
+      webhookSecret: SECRET,
+      nowMs: () => 5_000,
+    });
+    await crossStore.registerMergeGroup(
+      {
+        repository: 'acme-corp/checkout-svc',
+        installationId: 9001,
+        headSha: MERGE_GROUP_SHA,
+        prNumbers: [7],
+        baseBranch: 'main',
+        expectedBaseSha: BASE_SHA,
+        expectedBaseShaPrefix: BASE_SHA,
+        updatedAtMs: 1_000,
+      },
+      1_000,
+    );
+    const commentBody = Buffer.from(
+      JSON.stringify({
+        action: 'created',
+        installation: { id: 9001 },
+        repository: { full_name: 'acme-corp/checkout-svc' },
+        issue: { number: 7, pull_request: {} },
+        comment: { body: 'You have reached your Codex usage limits.' },
+        sender: { login: 'codex-bot', id: 1 },
+      }),
+    );
+    const commentRes = await crossApp.handleHttpWebhook(commentBody, {
+      'x-github-event': 'issue_comment',
+      'x-github-delivery': 'e1111111-1111-4111-8111-111111111111',
+      'x-hub-signature-256': signBody(commentBody),
+    });
+    expect(commentRes.status).toBe(202);
+    const mgSeqAfterComment = await crossStore.getDirtySeq(`acme-corp/checkout-svc#${MERGE_GROUP_SHA}`);
+    expect(mgSeqAfterComment).toBe(1);
+
+    await crossStore.enqueueDirty(
+      {
+        installationId: 9001,
+        repository: 'acme-corp/checkout-svc',
+        headSha: HEAD_SHA,
+        prNumber: 8,
+        event: 'pull_request',
+      },
+      'e2222222-1111-4111-8111-111111111111',
+      5_000,
+    );
+    const policyPushBody = Buffer.from(
+      JSON.stringify({
+        ref: 'refs/heads/main',
+        after: HEAD_SHA_2,
+        forced: false,
+        installation: { id: 9001 },
+        repository: { full_name: 'acme-corp/checkout-svc', default_branch: 'main' },
+        commits: [{ added: [], modified: ['reviewlatch.json'], removed: [] }],
+      }),
+    );
+    const pushRes = await crossApp.handleHttpWebhook(policyPushBody, {
+      'x-github-event': 'push',
+      'x-github-delivery': 'e3333333-1111-4111-8111-111111111111',
+      'x-hub-signature-256': signBody(policyPushBody),
+    });
+    expect(pushRes.status).toBe(202);
+    expect(await crossStore.getDirtySeq(`acme-corp/checkout-svc#${MERGE_GROUP_SHA}`)).toBe(2);
+    expect(await crossStore.getDirtySeq(`acme-corp/checkout-svc#${HEAD_SHA}`)).toBe(2);
   });
 });

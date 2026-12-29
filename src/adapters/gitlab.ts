@@ -121,16 +121,18 @@ function extractCommitShaFromNoteBody(body: string): string | null {
 
 function parseNoteTimestamp(note: Record<string, unknown>, preferUpdatedAt: boolean): string {
   // 乾淨審查留言嚴格採用 created_at，防止目標分支變更後透過編輯留言推升 updated_at 洗白舊審查；
-  // 失敗／配額耗盡／未完成摘要等失效訊號則採用 updated_at ?? created_at，確保編輯後的失敗訊號仍 fail closed。
+  // 失敗／配額耗盡／未完成摘要等失效訊號則採用 updated_at ?? created_at，確保編輯後的失敗訊號仍 fail closed；
+  // 統一正規化為 UTC ISO 字串（...Z），避免含時區偏移（如 +08:00）遭 parseSnapshot 拒絕。
   const raw = preferUpdatedAt ? (note.updated_at ?? note.created_at) : note.created_at;
   const field = preferUpdatedAt
     ? (note.updated_at !== undefined && note.updated_at !== null ? 'note.updated_at' : 'note.created_at')
     : 'note.created_at';
   const ts = nonBlankString(raw, field);
-  if (parseIsoInstant(ts, { allowSubMsNonZero: true }) === null) {
+  const instant = parseIsoInstant(ts, { allowSubMsNonZero: true });
+  if (instant === null) {
     throw new OperationError('github');
   }
-  return ts;
+  return new Date(instant).toISOString();
 }
 
 function isPlainCodexFailureNote(body: string, policy: Policy | null): boolean {
@@ -389,6 +391,7 @@ export class GitLabForgeReader implements AsyncForgeReader {
       }
       const markerSha = extractCommitShaFromNoteBody(n.body);
       const plainCodexFailure = isPlainCodexFailureNote(n.body, policy);
+      const completedSummary = isCodexSummary(n.body) ? completedCodexSummary(n.body) : null;
       const invalidatingBot = isInvalidatingBotNote(n.body, policy);
       if (!markerSha && !invalidatingBot && !isCodexSummary(n.body)) return;
       if (!isPlainObject(n.author)) {
@@ -398,9 +401,17 @@ export class GitLabForgeReader implements AsyncForgeReader {
       const login = assertParticipantLogin(n.author.username, 'note.author.username');
       const isTrusted = policy !== null && policy.review.logins.includes(login);
 
+      // 對齊 src/github.ts 與 check-run.ts：Codex 摘要內時間戳若超前參考時間超過 24 小時，視為異常偽造並 fail closed 失效。
+      const refAtRaw = n.updated_at ?? n.created_at;
+      const refInstant = typeof refAtRaw === 'string' ? parseIsoInstant(refAtRaw, { allowSubMsNonZero: true }) : null;
+      const isFutureSkewed = completedSummary !== null && refInstant !== null && Date.parse(completedSummary.at) > refInstant + 86_400_000;
+      const treatAsInvalidating = invalidatingBot || isFutureSkewed;
+
       // Review.commit 必為完整 40 碼 SHA：若為短 SHA，僅為符合 rev1.head 前綴之受信任作者透過 API 補齊，其餘略過或設為 UNKNOWN_COMMIT_SHA。
       let resolvedCommit = UNKNOWN_COMMIT_SHA;
-      if (markerSha !== null) {
+      if (isFutureSkewed) {
+        resolvedCommit = rev1.head;
+      } else if (markerSha !== null) {
         if (markerSha.length === 40) {
           resolvedCommit = markerSha;
         } else if (isTrusted && rev1.head.startsWith(markerSha)) {
@@ -414,18 +425,20 @@ export class GitLabForgeReader implements AsyncForgeReader {
           }
           if (resolvedShortShas.get(markerSha) === rev1.head) {
             resolvedCommit = rev1.head;
-          } else if (!invalidatingBot) {
+          } else if (!treatAsInvalidating) {
             return;
           }
-        } else if (!invalidatingBot) {
+        } else if (!treatAsInvalidating) {
           return;
         }
       }
 
-      const noteAt = parseNoteTimestamp(n, invalidatingBot);
-      const body = plainCodexFailure
-        ? `<!-- codex-pull-request-review-summary -->\n${n.body}`
-        : n.body;
+      const noteAt = parseNoteTimestamp(n, treatAsInvalidating);
+      const body = isFutureSkewed
+        ? '<!-- codex-pull-request-review-summary -->\ninvalid-future-timestamp'
+        : plainCodexFailure
+          ? `<!-- codex-pull-request-review-summary -->\n${n.body}`
+          : n.body;
       // 保留無 40 碼 SHA 之受信任 bot 失敗或未完成摘要留言（commit 設為 UNKNOWN_COMMIT_SHA），以覆寫先前乾淨審查。
       reviews.push({
         login,

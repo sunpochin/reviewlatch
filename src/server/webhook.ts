@@ -102,6 +102,8 @@ export type FenceCheckOutcome = 'ok' | 'dirty_advanced' | 'stale_lease';
 export type EnqueueDirtyOptions = {
   // 於同一筆 Outbox 原子交易內同步使包含指定 PR 的活躍 merge_group 失效重評，且絕不新建或復活已銷毀的 state.mergeGroups 紀錄。
   readonly crossInvalidatePrNumbers?: readonly number[];
+  // 為 true 時於同一筆交易內失效該儲存庫全部活躍 merge_group 與進行中 evaluate_head 項目（供預設分支政策變更 fanout 使用）。
+  readonly crossInvalidateAllForRepo?: boolean;
   // 為 true 時僅在 state.mergeGroups 仍存在該紀錄時才入列，防止背景扇出或遲到寫入修復在併發銷毀後復活 merge_group。
   readonly onlyIfActiveMergeGroup?: boolean;
   // 為 true 時不讀寫 24h deliveries 去重快取（供內部定期 reconcileOpenPulls 使用），避免大量開放 PR 耗盡 65,536 筆外部 Webhook 容量。
@@ -555,15 +557,19 @@ export class InMemoryOutboxStore implements OutboxStore {
     const crossUpdatedItems: OutboxItem[] = [];
     const invalidatedMergeGroups: ActiveMergeGroupRecord[] = [];
     const crossPrNumbers = options?.crossInvalidatePrNumbers;
-    if (crossPrNumbers && crossPrNumbers.length > 0) {
+    const crossAllForRepo = options?.crossInvalidateAllForRepo === true;
+    const invalidatedItemKeys = new Set<string>();
+    if ((crossPrNumbers && crossPrNumbers.length > 0) || crossAllForRepo) {
       const crossPrSet = new Set<number>();
-      for (const n of crossPrNumbers) {
-        crossPrSet.add(integer(n, 'prNumber', 1));
+      if (crossPrNumbers) {
+        for (const n of crossPrNumbers) {
+          crossPrSet.add(integer(n, 'prNumber', 1));
+        }
       }
       const repoLower = item.repository.toLowerCase();
       for (const mg of this.mergeGroups.values()) {
         if (mg.repository.toLowerCase() !== repoLower) continue;
-        if (!mg.prNumbers.some((prNum) => crossPrSet.has(prNum))) continue;
+        if (!crossAllForRepo && !mg.prNumbers.some((prNum) => crossPrSet.has(prNum))) continue;
         const mgItemKey = makeTargetKey(mg.repository, mg.headSha, 'evaluate_head');
         if (mgItemKey === key) continue;
         const nextMgItem = buildNextEnqueuedItem(
@@ -588,6 +594,26 @@ export class InMemoryOutboxStore implements OutboxStore {
         );
         crossUpdatedItems.push(nextMgItem);
         invalidatedMergeGroups.push(mg);
+        invalidatedItemKeys.add(mgItemKey);
+      }
+      if (crossAllForRepo) {
+        for (const existingItem of this.items.values()) {
+          if (existingItem.key === key || invalidatedItemKeys.has(existingItem.key)) continue;
+          if (existingItem.taskKind !== 'evaluate_head') continue;
+          if (existingItem.repository.toLowerCase() !== repoLower) continue;
+          crossUpdatedItems.push({
+            ...existingItem,
+            dirtySeq: existingItem.dirtySeq + 1,
+            needsInvalidation: true,
+            checkRunId: null,
+            snapshotSeq: null,
+            attempts: 0,
+            invalidationAttempts: 0,
+            snapshotAttempts: 0,
+            updatedAtMs: nowMs,
+          });
+          invalidatedItemKeys.add(existingItem.key);
+        }
       }
     }
 
@@ -1209,15 +1235,19 @@ export class FileOutboxStore implements OutboxStore {
       const crossUpdatedItems: OutboxItem[] = [];
       const invalidatedMergeGroups: ActiveMergeGroupRecord[] = [];
       const crossPrNumbers = options?.crossInvalidatePrNumbers;
-      if (crossPrNumbers && crossPrNumbers.length > 0) {
+      const crossAllForRepo = options?.crossInvalidateAllForRepo === true;
+      const invalidatedItemKeys = new Set<string>();
+      if ((crossPrNumbers && crossPrNumbers.length > 0) || crossAllForRepo) {
         const crossPrSet = new Set<number>();
-        for (const n of crossPrNumbers) {
-          crossPrSet.add(integer(n, 'prNumber', 1));
+        if (crossPrNumbers) {
+          for (const n of crossPrNumbers) {
+            crossPrSet.add(integer(n, 'prNumber', 1));
+          }
         }
         const repoLower = nextItem.repository.toLowerCase();
         for (const mg of Object.values(state.mergeGroups)) {
           if (mg.repository.toLowerCase() !== repoLower) continue;
-          if (!mg.prNumbers.some((prNum) => crossPrSet.has(prNum))) continue;
+          if (!crossAllForRepo && !mg.prNumbers.some((prNum) => crossPrSet.has(prNum))) continue;
           const mgItemKey = makeTargetKey(mg.repository, mg.headSha, 'evaluate_head');
           if (mgItemKey === key) continue;
           const nextMgItem = buildNextEnqueuedItem(
@@ -1242,6 +1272,26 @@ export class FileOutboxStore implements OutboxStore {
           );
           crossUpdatedItems.push(nextMgItem);
           invalidatedMergeGroups.push(mg);
+          invalidatedItemKeys.add(mgItemKey);
+        }
+        if (crossAllForRepo) {
+          for (const existingItem of Object.values(state.items)) {
+            if (existingItem.key === key || invalidatedItemKeys.has(existingItem.key)) continue;
+            if (existingItem.taskKind !== 'evaluate_head') continue;
+            if (existingItem.repository.toLowerCase() !== repoLower) continue;
+            crossUpdatedItems.push({
+              ...existingItem,
+              dirtySeq: existingItem.dirtySeq + 1,
+              needsInvalidation: true,
+              checkRunId: null,
+              snapshotSeq: null,
+              attempts: 0,
+              invalidationAttempts: 0,
+              snapshotAttempts: 0,
+              updatedAtMs: nowMs,
+            });
+            invalidatedItemKeys.add(existingItem.key);
+          }
         }
       }
 
@@ -1744,6 +1794,7 @@ export async function handleWebhookRequest(input: {
 
   let target: DirtyTarget;
   let crossDirtyPrNumbers: readonly number[] = [];
+  let crossInvalidateAllForRepo = false;
   if (classified.kind === 'enqueue_dirty') {
     target = {
       taskKind: 'evaluate_head',
@@ -1770,6 +1821,8 @@ export async function handleWebhookRequest(input: {
       crossDirtyPrNumbers = classified.target.prNumbers;
     }
   } else if (classified.kind === 'enqueue_pr_lookup') {
+    // PR issue_comment 是 Codex 摘要與 AI bot 配額／失敗訊號的主要管道；入列 pr_lookup 同時必須原子交叉失效關聯的活躍 merge_group。
+    crossDirtyPrNumbers = [classified.prNumber];
     target = {
       taskKind: 'pr_lookup',
       targetKind: 'pull_request_head',
@@ -1783,6 +1836,9 @@ export async function handleWebhookRequest(input: {
   } else {
     if (classified.kind === 'fanout_dependent_prs') {
       crossDirtyPrNumbers = [classified.changedPrNumber];
+    } else if (classified.kind === 'fanout_default_branch_policy') {
+      // 預設分支政策變更須於同一交易原子推升全部活躍 merge_group 與進行中 evaluate_head 的 dirtySeq，避免執行中 Worker 在 202 後仍寫入 success。
+      crossInvalidateAllForRepo = true;
     }
     target = {
       taskKind: 'repo_fanout',
@@ -1801,7 +1857,12 @@ export async function handleWebhookRequest(input: {
       target,
       verified.deliveryId,
       nowMs,
-      crossDirtyPrNumbers.length > 0 ? { crossInvalidatePrNumbers: crossDirtyPrNumbers } : undefined,
+      crossDirtyPrNumbers.length > 0 || crossInvalidateAllForRepo
+        ? {
+            ...(crossDirtyPrNumbers.length > 0 ? { crossInvalidatePrNumbers: crossDirtyPrNumbers } : {}),
+            ...(crossInvalidateAllForRepo ? { crossInvalidateAllForRepo: true } : {}),
+          }
+        : undefined,
     );
     return {
       status: 202,

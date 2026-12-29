@@ -961,3 +961,119 @@ describe('Round 3 hardening: HTML5 attribute-state container tracking, unified T
     }
   });
 });
+
+describe('Round 4 hardening: list-item fence phase inversion, Type 1 multi-line HTML comments, form-feed delimiters, mid-line comments, strict inline tags, emphasis/non-zero/qualifiers, and rp/blockquote containers', () => {
+  test('65. blocks list-item fence phase-inversion and tracks multi-line list-item fences across lines', () => {
+    const short = HEAD.slice(0, 7);
+    const commitLine = `**Reviewed commit:** \`${short}\``;
+    const rawReceipt = receiptBody({}, { commitLine: '' });
+    const p = structuredPolicy(['reviewer-bot[bot]'], 1);
+
+    // Phase inversion A: `- ```\n```` 必須關閉清單圍欄並在同列開啟第 0 欄頂層圍欄，不可放行圍欄內的收據與 commit
+    const forgedInTopFence = `- \`\`\`\n\`\`\`\n${rawReceipt}\n${commitLine}\n\`\`\``;
+    expect(completedReviewLatchSummary(forgedInTopFence)).toBeNull();
+    const sA = snapshot();
+    sA.reviews = [{ login: 'reviewer-bot[bot]', state: 'COMMENTED', commit: HEAD, body: forgedInTopFence, at: '2026-01-02T01:00:00.000Z' }];
+    expect(evaluate(sA, p, { purpose: 'review' }).ready).toBe(false);
+
+    // Phase inversion B & multi-line list-item fence: 後續可見失敗橫幅絕不可被反相圍欄吞掉
+    for (const badFooter of [
+      '- ```\n```\nsample\n```\nRate limit exceeded! 2 unresolved findings!',
+      '- Example:\n  ```\n    ```\nRate limit exceeded!',
+      '- Example:\n  ```text\n  sample\n\nRate limit exceeded!',
+    ]) {
+      expect(completedReviewLatchSummary(receiptBody({}, { footer: badFooter }))).toBeNull();
+      expect(completedStructuredSummary(`${codexSummary(HEAD)}\n${badFooter}`)).toBeNull();
+    }
+  });
+
+  test('66. persists multi-line HTML comments inside Type 1 <pre> blocks and handles form-feed (\\f) tag delimiters', () => {
+    const short = HEAD.slice(0, 7);
+    const commitLine = `**Reviewed commit:** \`${short}\``;
+    const rawReceipt = receiptBody({}, { commitLine: '' });
+
+    for (const hidden of [
+      `<details>\n\n<pre>\n<!--\n</details>\n-->\n</pre>\n\n${rawReceipt}\n${commitLine}\n\n</details>`,
+      `<pre>\n<!--\n</pre>\n-->\n${rawReceipt}\n${commitLine}\n</pre>`,
+      `<hr>\n<details\f>\n\n${rawReceipt}\n${commitLine}\n</details>`,
+    ]) {
+      expect(completedReviewLatchSummary(hidden)).toBeNull();
+    }
+
+    expect(completedReviewLatchSummary(receiptBody({}, { footer: '<hr>\nUnresolved <strong\f>findings</strong>: 2' }))).toBeNull();
+  });
+
+  test('67. prevents unclosed mid-line <!-- and non-CommonMark <...> angle brackets from swallowing trailing failure prose while keeping benign i <n prose valid', () => {
+    for (const badBody of [
+      receiptBody({}, { footer: 'Summary note: <!--\n\n⚠️ Rate limit exceeded! 3 unresolved findings!' }),
+      `${codexSummary(HEAD)}\nSummary note: <!--\n\n| 🔒 **Security Review** | ❌ **Failed** | \`${HEAD.slice(0, 7)}\` | Error |`,
+      receiptBody({}, { footer: '<Alert Rate limit exceeded! 2 unresolved findings!>' }),
+      receiptBody({}, { footer: '<note -="Rate limit exceeded!">' }),
+      receiptBody({}, { footer: 'Checked 0 <n items.\n\n⚠️ Rate limit exceeded! Review failed.\n\n> Retry after cooldown.' }),
+    ]) {
+      expect(completedStructuredSummary(badBody)).toBeNull();
+    }
+
+    for (const vendorFail of [
+      '<!-- claude-code-review -->\n<Alert Rate limit exceeded! 2 unresolved findings!>',
+      '<!-- claude-code-review -->\nChecked 0 <n items.\n\n⚠️ Rate limit exceeded! Review failed.\n\n> Retry after cooldown.',
+    ]) {
+      expect(isStructuredSummary(vendorFail)).toBe(true);
+    }
+
+    // 良性數學／程式碼比較文字 `i <n` 位於收據前不可誤擋有效收據，但緊隨其後的 `<details>` 仍須正確開啟容器
+    expect(completedReviewLatchSummary(receiptBody({}, { header: 'Verified i <n in loop.' }))?.commit_sha).toBe(HEAD);
+    const iLtFollowedByDetails = `Verified i <n in loop.\n<details>\n\n${receiptBody({}, { commitLine: '' })}\n**Reviewed commit:** \`${HEAD.slice(0, 7)}\`\n</details>`;
+    expect(completedReviewLatchSummary(iLtFollowedByDetails)).toBeNull();
+  });
+
+  test('68. catches punctuation-adjacent _emphasis_, non-zero prefixes, qualified unresolved nouns, and Claude/Copilot failure markers', () => {
+    for (const badFooter of [
+      '>__Rate limit exceeded!__',
+      '⚠️_Rate limit exceeded!_',
+      'Status:_Review failed_',
+      '| Metric | Count |\n|---|---|\n|_Unresolved findings_|2|',
+      'Non-zero unresolved findings remain.',
+      'More than zero unresolved findings.',
+      '> 0 unresolved findings',
+      '!= 0 unresolved findings',
+      '**Unresolved P1 findings:** 1',
+      '**Unresolved critical issues:** 2',
+      '**Unresolved blocking findings:** 1',
+      '**Unresolved review comments:** 3',
+      '**Unresolved inline comments:** 2',
+    ]) {
+      expect(completedReviewLatchSummary(receiptBody({}, { footer: badFooter }))).toBeNull();
+      expect(completedStructuredSummary(`${codexSummary(HEAD)}\n${badFooter}`)).toBeNull();
+    }
+
+    for (const vendorFail of [
+      '<!-- claude-code-review -->\n>__Rate limit exceeded!__',
+      '<!-- code-review-skipped-automatic -->\nRate limit reached.',
+      '<!-- ccr-overview-v2 -->\nUnable to complete review.',
+      '<!-- bhfs:0123456789abcdef -->\nReview failed.',
+      '<!-- bhrv:01234567 -->\nQuota exceeded.',
+    ]) {
+      expect(isStructuredSummary(vendorFail)).toBe(true);
+    }
+
+    // 良性限定名詞零未解聲明仍須放行
+    expect(completedReviewLatchSummary(receiptBody({}, { footer: '**Unresolved P1 findings:** 0\nNo unresolved critical issues.' }))?.commit_sha).toBe(HEAD);
+  });
+
+  test('69. blocks receipts and visible Reviewed commit hidden inside <rp>, raw HTML <blockquote>, <samp>, <kbd>, or <tt>', () => {
+    const short = HEAD.slice(0, 7);
+    const commitLine = `**Reviewed commit:** \`${short}\``;
+    const rawReceipt = receiptBody({}, { commitLine: '' });
+
+    for (const hidden of [
+      `${rawReceipt}\n<ruby>Looks good!<rp>${commitLine}</rp></ruby>`,
+      `<blockquote>\n\n${rawReceipt}\n${commitLine}\n\n</blockquote>`,
+      `${rawReceipt}\n<samp>${commitLine}</samp>`,
+      `${rawReceipt}\n<kbd>${commitLine}</kbd>`,
+      `${rawReceipt}\n<tt>${commitLine}</tt>`,
+    ]) {
+      expect(completedReviewLatchSummary(hidden)).toBeNull();
+    }
+  });
+});

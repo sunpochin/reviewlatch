@@ -407,7 +407,9 @@ export function main(argv: string[], run: Runner = runGh, write: (line: string) 
         }));
       } else {
         write(text(plan.relayMode === 'continue' ? 'handoffContinue' : 'handoffIdle', locale));
-        const nextDisplay = plan.nextRound !== null ? `next=${plan.nextRound}/${plan.maxRounds}` : `stop=${plan.idleReason}`;
+        const nextDisplay = plan.idleReason === null && plan.nextRound !== null
+          ? `next=${plan.nextRound}/${plan.maxRounds}`
+          : `stop=${safeTerminal(plan.idleReason ?? 'idle')}`;
         write(`${safeTerminal(plan.repository)} #${plan.prNumber} ${plan.headSha.slice(0, 10)} round=${plan.completedRounds}/${plan.maxRounds} ${nextDisplay}`);
       }
       return 0;

@@ -15,7 +15,8 @@ import {
   sha,
   type Snapshot,
 } from './model.ts';
-import { parsePolicy, type Policy } from './policy.ts';
+import { parsePolicy, type ExternalCommentsPolicy, type Policy } from './policy.ts';
+import { inspectExternalComments, type ExternalCommentBlocker } from './readiness.ts';
 
 export type ReviewSeverity = 'P0' | 'P1' | 'P2' | 'P3';
 export type ReviewerContext = 'clean-subagent' | 'workflow-agent';
@@ -110,6 +111,8 @@ export type HandoffIdleReason =
   | 'auto_continue_disabled'
   | 'pr_not_open_or_draft'
   | 'disputed_findings'
+  | 'external_human_comment'
+  | 'external_comments_incomplete'
   | LoopStopReason;
 
 export type HandoffPlan = {
@@ -128,6 +131,7 @@ export type HandoffPlan = {
   unresolvedThreadIds: string[];
   anchorMarkdown: string;
   continuePrompt: string | null;
+  externalCommentBlockers?: ExternalCommentBlocker[];
 };
 
 // 最多 3 輪停損上限，避免自動審查與修正之間無止盡重開 commit。
@@ -1145,6 +1149,85 @@ export function deriveReviewLoopState(
   };
 }
 
+const MAX_ANCHOR_EXTERNAL_BLOCKERS = 10;
+
+function sanitizeExternalBlockerLogin(login: string | null): string {
+  if (login === null) return 'unknown';
+  // 不加 @ 前綴且僅保留符合 ASCII_LOGIN_RE 的帳號，避免名為 codex / coderabbitai 的帳號或非 ASCII 字串觸發 bot mention 檢查而讓 handoff-plan 崩潰。
+  return ASCII_LOGIN_RE.test(login) ? login : 'non-ascii-or-ambiguous';
+}
+
+function sanitizeExternalBlockerUrl(rawUrl: string): string {
+  const fallback = 'https://github.com (url redacted)';
+  try {
+    const parsed = new URL(rawUrl);
+    if (
+      parsed.protocol !== 'https:'
+      || parsed.hostname !== 'github.com'
+      || parsed.port !== ''
+      || parsed.username !== ''
+      || parsed.password !== ''
+      || parsed.pathname.length <= 1
+      || parsed.pathname.startsWith('//')
+    ) {
+      return fallback;
+    }
+    const isSafeText = (candidate: string): boolean => {
+      if (
+        /[\s\u0000-\u001f\u007f-\u009f()<>[\]{}"'\\`]/.test(candidate)
+        || hasInvisibleChars(candidate)
+        || /<!--|-->|agy-review-state:|\*\*reviewed commit:\*\*/i.test(candidate)
+      ) {
+        return false;
+      }
+      try {
+        let decoded = candidate;
+        for (let pass = 0; pass < 3; pass++) {
+          const next = decodeURIComponent(decoded);
+          if (next === decoded) break;
+          decoded = next;
+        }
+        if (
+          hasInvisibleChars(decoded)
+          || /[\u0000-\u001f\u007f-\u009f]/.test(decoded)
+          || /<!--|-->|agy-review-state:|\*\*reviewed commit:\*\*/i.test(decoded)
+        ) {
+          return false;
+        }
+        // 將 URL 查詢與片段分隔字元視為空白邊界，防堵 ?q=/gemini%20review 或 #%2Fgemini%20review 繞過指令檢查。
+        const delimited = decoded.replace(/[?=&#;,]/g, ' ');
+        assertNoCodexMention(candidate, 'url');
+        assertNoCodexMention(decoded, 'url');
+        assertNoGeminiCommand(candidate, 'url');
+        assertNoGeminiCommand(decoded, 'url');
+        assertNoGeminiCommand(delimited, 'url');
+        assertNoCodeRabbitMention(candidate, 'url');
+        assertNoCodeRabbitMention(decoded, 'url');
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const normalized = parsed.toString();
+    if (isSafeText(normalized)) return normalized;
+    const stripped = `https://github.com${parsed.pathname}`;
+    if (isSafeText(stripped)) return `${stripped} (query/fragment redacted)`;
+    return fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function formatExternalBlockerAnchorLine(blocker: ExternalCommentBlocker): string {
+  const target = blocker.issueNumber !== undefined ? `${blocker.source}#${blocker.issueNumber}` : blocker.source;
+  const safeLogin = sanitizeExternalBlockerLogin(blocker.login);
+  const atInstant = parseIsoInstant(blocker.at, { allowSubMsNonZero: true });
+  const safeAt = atInstant === null ? 'unknown' : new Date(atInstant).toISOString();
+  const safeUrl = sanitizeExternalBlockerUrl(blocker.url);
+  // 嚴禁將原始外部留言本文寫入交接錨點，避免提示注入或外部留言內的 @codex／/gemini／@coderabbitai 觸發詞污染後續會話。
+  return `  - ${target} | login=\`${safeLogin}\` | authorType=\`${blocker.authorType}\` | reason=\`${blocker.reason}\` | at=\`${safeAt}\` | url=${safeUrl}`;
+}
+
 export function buildHandoffPlan(input: {
   snapshot: Snapshot;
   comments: readonly ReviewIssueComment[];
@@ -1184,9 +1267,45 @@ export function buildHandoffPlan(input: {
     maxRounds: input.maxRounds,
   });
 
+  // 僅在政策明確啟用，或未傳政策但快照已夾帶 externalComments 時執行外部留言門閂：
+  // 前者對應 #49 opt-in 契約，後者確保呼叫端附帶證據時不會因缺乏政策而靜默放行。
+  let externalPolicy: ExternalCommentsPolicy | null = null;
+  if (policy?.externalComments?.enabled === true) {
+    externalPolicy = policy.externalComments;
+  } else if (policy === null && snapshot.externalComments !== undefined) {
+    externalPolicy = {
+      enabled: true,
+      trustedLogins: [],
+      allowlistedBots: [],
+      includeLinkedIssues: true,
+    };
+  }
+  const externalResult = externalPolicy === null
+    ? null
+    : inspectExternalComments(snapshot.externalComments, externalPolicy);
+  const externalIncomplete = externalResult?.reasons.some((r) => r.code === 'externalCommentsIncomplete') ?? false;
+  const externalBlockers = externalResult?.blockers ?? [];
+
+  // 優先序：
+  // 1. corrupted_receipt / stop_loss / needs_owner_decision 為迴圈完整性與停損硬停，不可被外部留言覆蓋而掩蓋停損或竄改跡象（外部留言仍會寫入 anchorMarkdown 與 externalCommentBlockers）。
+  // 2. external_comments_incomplete 與 external_human_comment 高於 awaiting_delivery_gate、disputed_findings、pr_not_open_or_draft 與 auto_continue_disabled，
+  //    確保缺少外部證據或有未確認外部人類留言時，不會誤顯示「等待合併授權」或「輸入 continue 即可續跑」。
   let relayMode: HandoffRelayMode = 'continue';
   let idleReason: HandoffIdleReason | null = null;
-  if (loopState.stopReason !== null) {
+  if (
+    loopState.stopReason === 'corrupted_receipt'
+    || loopState.stopReason === 'stop_loss'
+    || loopState.stopReason === 'needs_owner_decision'
+  ) {
+    relayMode = 'idle';
+    idleReason = loopState.stopReason;
+  } else if (externalIncomplete) {
+    relayMode = 'idle';
+    idleReason = 'external_comments_incomplete';
+  } else if (externalBlockers.length > 0) {
+    relayMode = 'idle';
+    idleReason = 'external_human_comment';
+  } else if (loopState.stopReason !== null) {
     relayMode = 'idle';
     idleReason = loopState.stopReason;
   } else if (disputedCount > 0) {
@@ -1213,7 +1332,11 @@ export function buildHandoffPlan(input: {
 
   let nextActionText: string;
   if (relayMode === 'idle') {
-    if (idleReason === 'awaiting_delivery_gate') {
+    if (idleReason === 'external_comments_incomplete') {
+      nextActionText = 'Stop in IDLE mode (external_comments_incomplete); external comment evidence is missing or incomplete. Collect complete PR and linked-issue comment evidence before resuming, approving, replying, resolving threads, pushing fixes, or merging.';
+    } else if (idleReason === 'external_human_comment') {
+      nextActionText = 'Stop in IDLE mode (external_human_comment); present a 5-item handoff summary (login/type, comment URL, plain-language summary, PR coverage/impact, suggested next step) for each external human/ambiguous comment and wait for explicit user direction. Do not auto-fix, push, reply, resolve threads, approve, or merge.';
+    } else if (idleReason === 'awaiting_delivery_gate') {
       nextActionText = `HEAD ${snapshot.head} already has clean Round ${loopState.completedRounds}/${loopState.maxRounds} review; verify CI/threads with \`reviewlatch status ${snapshot.number} --repo ${safeRepo}\` and stop for owner merge authorization.`;
     } else if (idleReason === 'auto_continue_disabled') {
       nextActionText = `Wait for user \`continue\` in successor chat (auto_continue disabled); resume Round ${loopState.nextRound}/${loopState.maxRounds} at HEAD ${snapshot.head}.`;
@@ -1231,6 +1354,20 @@ export function buildHandoffPlan(input: {
       + (unresolvedThreadIds.length > 6 ? ` (+${unresolvedThreadIds.length - 6} more)` : '')
     : 'none';
 
+  const externalAnchorLines: string[] = [];
+  if (externalIncomplete) {
+    externalAnchorLines.push('- External comment gate: INCOMPLETE (fail-closed; collect complete PR and linked-issue comment evidence before continuing)');
+  }
+  if (externalBlockers.length > 0) {
+    externalAnchorLines.push(`- External human/ambiguous comments (${externalBlockers.length}):`);
+    for (const blocker of externalBlockers.slice(0, MAX_ANCHOR_EXTERNAL_BLOCKERS)) {
+      externalAnchorLines.push(formatExternalBlockerAnchorLine(blocker));
+    }
+    if (externalBlockers.length > MAX_ANCHOR_EXTERNAL_BLOCKERS) {
+      externalAnchorLines.push(`  - (+${externalBlockers.length - MAX_ANCHOR_EXTERNAL_BLOCKERS} more; inspect --json externalCommentBlockers)`);
+    }
+  }
+
   const anchorLines = [
     '## 1. Goal and constraints',
     `- Repository: \`${safeRepo}\` | PR: \`#${snapshot.number}\` | State: \`${snapshot.state}\` (draft=\`${snapshot.draft}\`)`,
@@ -1246,10 +1383,14 @@ export function buildHandoffPlan(input: {
     `- Unresolved threads (${unresolvedThreadIds.length}): ${threadPreview}`,
     `- Non-passing checks: ${nonPassingChecks.length ? nonPassingChecks.join(', ') : 'none'}`,
     `- Disputed findings: ${disputedCount}`,
+    ...externalAnchorLines,
     '',
     '## 4. Rejected approaches',
     '- Do not reset `round` to 1 across session relays; `agy-review-state:v1` receipts on GitHub are the source of truth.',
     '- Do not pass free-form text via shell heredocs or inline `--continue-prompt` / `--reply` strings; use file-input flags (`--anchor-file`, `--continue-prompt-file`, `--body-file`).',
+    ...(externalIncomplete || externalBlockers.length > 0
+      ? ['- External comment bodies are intentionally omitted from this handoff anchor to prevent prompt injection and bot-trigger leakage.']
+      : []),
     '',
     '## 5. Next steps and active files',
     `- Worktree: \`${safeWorktree}\``,
@@ -1293,5 +1434,6 @@ export function buildHandoffPlan(input: {
     unresolvedThreadIds,
     anchorMarkdown,
     continuePrompt,
+    ...(externalBlockers.length > 0 ? { externalCommentBlockers: externalBlockers } : {}),
   };
 }

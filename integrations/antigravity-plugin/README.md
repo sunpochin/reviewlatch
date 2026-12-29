@@ -41,3 +41,29 @@ cp -R integrations/antigravity-plugin/* ~/.gemini/config/plugins/agy-pr-review-l
 1. **優先找不同公司的模型複審**：預設開發為 Gemini 時，先嘗試 OpenAI GPT（本機隔離且唯讀的 `codex exec -C <worktree> --sandbox read-only --ephemeral` 或 `codex exec -C <worktree> --sandbox read-only --ephemeral review --base origin/<baseRef>`），其次嘗試 Anthropic Claude（隔離、透過 stdin 傳入 diff 且禁用寫入與 Bash 工具的 `cd <worktree> && git diff <mergeBaseSha>..<headSha> | claude -p --permission-mode plan --no-session-persistence --disallowedTools Edit,Write,NotebookEdit,Bash --strict-mcp-config`）。
 2. **遇到 Quota / Rate Limit 自動降級**：若該廠商回報配額耗盡（`429`、`quota`、`rate limit`、`usage limit`、`capacity`、`credit balance`）或 CLI 不可用，立即依序改用：次順位跨廠商模型 → 同廠商其他層級模型 → **乾淨上下文自身模型**（全新零歷史的 `research` subagent）。
 3. **審計留痕與安全不變量**：所有外部審查僅限唯讀檢視，嚴禁修改檔案、自動發出 GitHub 審查請求留言或於 `reviewlatch` payload／回覆夾帶 `@codex`，並於 `ReviewRoundPayload.reviewerModel`／`limitations` 及最終回報寫明實際使用的模型與降級原因。
+
+## 外部人類留言暫停閘門（搭配 ReviewLatch #49）
+
+<!-- 外部留言含未驗證帳號與潛在提示注入，因此外掛與 CLI 核心一致採 fail-closed 停駐，並禁止將原始留言內文注入交接草稿。 -->
+在核准、自動修復下一輪或執行 `reviewlatch merge` 前，外掛（`SKILL.md` 硬性護欄 #10 與 `workflows/agy-pr-review-loop.py`）會同步檢查：
+
+1. **PR 本身**：一般留言（`issues/<N>/comments`）、審查本文（`pulls/<N>/reviews`）、行內留言（`pulls/<N>/comments`）。
+2. **關聯 Issues**：GraphQL `closingIssuesReferences` 分頁清單與內文 `Fixes` / `Closes` / `Resolves` / `Refs` / `References` / `Relates to #N` 參照。
+
+- **僅排除明確設定的信任名單**：`externalComments.trustedLogins`（須為 `authorType: "User"` 且非 `[bot]` 後綴）、`externalComments.allowlistedBots`（須為 `authorType: "Bot"`）與明確確認過的 `externalComments.acknowledgedIds`；絕不隱式信任 `review.logins` 或 PR 作者。
+- **預設 fail closed**：遇帳號缺失（`login: null` / `user: null`）、`Mannequin`、`Organization`、`Unknown`、非 ASCII 帳號、偽裝 `[bot]` 後綴、未核准 Bot，或外部證據缺失／被截斷時，一律停駐並回傳 `external_human_comment` 或 `external_comments_incomplete`。
+- **交接保護**：`reviewlatch handoff-plan` 會輸出 `relayMode: "idle"`（不寫入 `prompt-out`），並在 `anchorMarkdown` 中僅保留經消毒的中繼資料（`source`、`issueNumber`、不加 `@` 前綴的 `login`、`authorType`、`reason`、`at` 與經檢查的 `https://github.com/...` URL，最多列 10 筆），絕不帶入原始外部留言本文，防止提示注入與觸發外部 bot。
+- **五項人工交接摘要**：暫停時不自動核准、修改、推送、回覆、結案討論串或合併，而是輸出（1）留言者帳號與身分／原因、（2）直連 URL、（3）中性摘要、（4）本 PR 是否已涵蓋或受影響、（5）建議下一步，等待使用者明確指示。
+
+## 本機已安裝外掛副本對齊檢查與同步
+
+修改儲存庫內的 `integrations/antigravity-plugin/` 不會自動更新本機 `~/.gemini/config/plugins/agy-pr-review-loop/` 的已安裝副本。升級或審查外掛變更前後，請先檢查是否有漂移，再視需要同步：
+
+```sh
+# 檢查已安裝副本與儲存庫內容是否一致
+diff -ru integrations/antigravity-plugin ~/.gemini/config/plugins/agy-pr-review-loop
+
+# 同步最新版至本機安裝目錄
+mkdir -p ~/.gemini/config/plugins/agy-pr-review-loop
+cp -R integrations/antigravity-plugin/* ~/.gemini/config/plugins/agy-pr-review-loop/
+```

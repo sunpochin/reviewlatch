@@ -7,7 +7,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, w
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { expect, test } from 'bun:test';
-import { detectLocale, extractCommandContexts, extractMarkdownLinks, main, maskMarkdownInternal, runGardenCheck, SUPPORTED_LOCALES } from '../../scripts/garden-check.mjs';
+import { detectLocale, extractCommandContexts, extractMarkdownLinks, formatHumanReport, main, maskMarkdownInternal, runGardenCheck, SUPPORTED_LOCALES } from '../../scripts/garden-check.mjs';
 
 const REPO_ROOT = resolve(import.meta.dir, '../..');
 const GARDEN_SCRIPT = resolve(REPO_ROOT, 'scripts/garden-check.mjs');
@@ -2230,6 +2230,283 @@ test('handles escaped space before #, YAML decoded backslash-newline continuatio
       { path: 'docs/shell-edge-cases.md', line: 10, script: 'missing-fence-dq' },
       { path: 'docs/shell-edge-cases.md', line: 11, script: 'missing-inner-dq' },
     ]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('round 1 regressions: escaped multi-backticks, stepwise links, quote-aware HTML tags, thematic breaks, and nested-list fences', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'reviewlatch-garden-r1-md-'));
+  const outsideDir = mkdtempSync(join(tmpdir(), 'reviewlatch-garden-r1-out-'));
+  try {
+    writeFixture(dir, 'package.json', JSON.stringify({ name: 'fixture', scripts: { test: 'echo ok' } }));
+    writeFixture(
+      dir,
+      'docs/ok.md',
+      '<!-- 檔案用途：有效目標文件；所在層：測試文件；主要關聯：docs/cases.md。 -->\n# OK\n',
+    );
+    writeFixture(dir, '.git/HEAD', 'ref: refs/heads/main\n');
+    writeFixture(dir, 'dist/index.mjs', '// 模擬建置產物\n');
+    symlinkSync(outsideDir, join(dir, 'linked-outside'));
+
+    writeFixture(
+      dir,
+      'docs/cases.md',
+      [
+        '<!-- 檔案用途：驗證第 1 輪審查回歸案例；所在層：測試文件；主要關聯：scripts/garden-check.mjs。 -->',
+        '# Cases',
+        '',
+        'Escaped leading tick masked: \\``[masked](missing-fp.md)`',
+        'Escaped leading triple masked: \\```[masked2](missing-fp2.md)``',
+        'Escaped leading tick exposes real link: \\``foo` [real](missing-fn.md)',
+        'Literal escaped inside code span: `foo \\`` [still-real](missing-after-span.md)',
+        '',
+        'Symlink then dotdot: [s](../linked-outside/../docs/ok.md)',
+        'Ghost then dotdot: [g](../ghost-dir/../docs/ok.md)',
+        'Wrong case then dotdot: [c](../DOCS/../docs/ok.md)',
+        'Backslash link: [bs](ok.md)',
+        'Backslash relative: [bs2](..\\docs\\ok.md)',
+        'Backslash encoded traversal: [bt](..%5C..%5C..%5Cetc%5Cpasswd)',
+        'Backslash doubled traversal: [bt2](..\\\\..\\\\..\\\\etc\\\\passwd)',
+        'Backslash raw dot-escape fails closed: [bt3](..\\..\\..\\etc\\passwd)',
+        'Ignored git dir: [git](../.git/HEAD)',
+        'Ignored dist dir: [dist](../dist/index.mjs)',
+        'File trailing slash: [ts](ok.md/)',
+        'File intermediate segment: [fi](ok.md/../ok.md)',
+        'Valid dir links: [d](.) and [d2](./) and [d3](../docs/)',
+        '',
+        '<img alt="flow A -> B" src="missing-arrow.svg" />',
+        '<a title="a -> b" href="../../etc/passwd">x</a>',
+        '<a title="a < b" href="missing-lt.md">x</a>',
+        '<img src=',
+        '  "missing-multiline.svg" />',
+        '<a href="missing-bt-link.md" title="it`s">Link</a> and [after-bt](missing-after-bt.md)',
+        '[<img alt="range (0, 1]" src="ok.md">](missing-after-bracket.md)',
+        '<span title="<a href=\'ignored-nested.md\'>">ok</span>',
+        '',
+        '- - -',
+        '[ref-after-hr]: missing-after-hr.md',
+        '',
+        '10. Outer:',
+        '    10. Inner:',
+        '        ```sh',
+        '        # [ignored-in-fence](missing-in-fence.md)',
+        '        bun run missing-nested-script',
+        '        ```',
+      ].join('\n'),
+    );
+
+    const report = runGardenCheck(dir);
+    expect(report.ok).toBe(false);
+    const linkTargets = report.findings
+      .filter((f: { code: string }) => f.code === 'BROKEN_RELATIVE_LINK' || f.code === 'LINK_PATH_TRAVERSAL')
+      .map((f: { code: string; params?: { target?: string } }) => `${f.code}:${f.params?.target}`);
+
+    expect(linkTargets).toContain('BROKEN_RELATIVE_LINK:missing-fn.md');
+    expect(linkTargets).toContain('BROKEN_RELATIVE_LINK:missing-after-span.md');
+    expect(linkTargets).not.toContain('BROKEN_RELATIVE_LINK:missing-fp.md');
+    expect(linkTargets).not.toContain('BROKEN_RELATIVE_LINK:missing-fp2.md');
+    expect(linkTargets).toContain('LINK_PATH_TRAVERSAL:../linked-outside/../docs/ok.md');
+    expect(linkTargets).toContain('BROKEN_RELATIVE_LINK:../ghost-dir/../docs/ok.md');
+    expect(linkTargets).toContain('BROKEN_RELATIVE_LINK:../DOCS/../docs/ok.md');
+    expect(linkTargets).toContain('BROKEN_RELATIVE_LINK:..\\docs\\ok.md');
+    expect(linkTargets).toContain('LINK_PATH_TRAVERSAL:..%5C..%5C..%5Cetc%5Cpasswd');
+    expect(linkTargets).toContain('LINK_PATH_TRAVERSAL:..\\\\..\\\\..\\\\etc\\\\passwd');
+    expect(linkTargets).toContain('BROKEN_RELATIVE_LINK:..\\..\\..\\etc\\passwd');
+    expect(linkTargets).toContain('BROKEN_RELATIVE_LINK:../.git/HEAD');
+    expect(linkTargets).toContain('BROKEN_RELATIVE_LINK:../dist/index.mjs');
+    expect(linkTargets).toContain('BROKEN_RELATIVE_LINK:ok.md/');
+    expect(linkTargets).toContain('BROKEN_RELATIVE_LINK:ok.md/../ok.md');
+    expect(linkTargets).toContain('BROKEN_RELATIVE_LINK:missing-arrow.svg');
+    expect(linkTargets).toContain('LINK_PATH_TRAVERSAL:../../etc/passwd');
+    expect(linkTargets).toContain('BROKEN_RELATIVE_LINK:missing-lt.md');
+    expect(linkTargets).toContain('BROKEN_RELATIVE_LINK:missing-multiline.svg');
+    expect(linkTargets).toContain('BROKEN_RELATIVE_LINK:missing-bt-link.md');
+    expect(linkTargets).toContain('BROKEN_RELATIVE_LINK:missing-after-bt.md');
+    expect(linkTargets).toContain('BROKEN_RELATIVE_LINK:missing-after-bracket.md');
+    expect(linkTargets).not.toContain('BROKEN_RELATIVE_LINK:ignored-nested.md');
+    expect(linkTargets).toContain('BROKEN_RELATIVE_LINK:missing-after-hr.md');
+    expect(linkTargets).not.toContain('BROKEN_RELATIVE_LINK:missing-in-fence.md');
+    expect(linkTargets).not.toContain('BROKEN_RELATIVE_LINK:.');
+    expect(linkTargets).not.toContain('BROKEN_RELATIVE_LINK:./');
+    expect(linkTargets).not.toContain('BROKEN_RELATIVE_LINK:../docs/');
+
+    const scriptFindings = report.findings
+      .filter((f: { code: string }) => f.code === 'DOC_SCRIPT_DRIFT')
+      .map((f: { params?: { script?: string } }) => f.params?.script);
+    expect(scriptFindings).toEqual(['missing-nested-script']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(outsideDir, { recursive: true, force: true });
+  }
+});
+
+test('round 1 regressions: benchmark comma/single-digit ratios, test counter, missing empirical JSON, and 6-locale benchmarkNote', () => {
+  const dirComma = mkdtempSync(join(tmpdir(), 'reviewlatch-garden-r1-comma-'));
+  const dirSingle = mkdtempSync(join(tmpdir(), 'reviewlatch-garden-r1-single-'));
+  const dirSkip = mkdtempSync(join(tmpdir(), 'reviewlatch-garden-r1-skip-'));
+  try {
+    // 千分位 1,024/1,024 與遺失 empirical JSON fail-closed 驗證
+    writeFixture(dirComma, 'docs/adversarial-benchmark.md', [
+      '<!-- 檔案用途：千分位基準測試；所在層：測試文件；主要關聯：tests/unit/adversarial-benchmark.test.ts。 -->',
+      '## Wave 1',
+      '- Result: **1,024/1,024**',
+      '- Verified `1,024` synthetic cases in `tests/unit/adversarial-benchmark.test.ts`.',
+    ].join('\n'));
+    writeFixture(dirComma, 'tests/unit/adversarial-benchmark.test.ts', [
+      '// 檔案用途：合成基準測試；所在層：單元測試；主要關聯：docs/adversarial-benchmark.md。',
+      'const QUOTE_RE = /"/;',
+      'const tpl = `prefix ${test("tpl-real", () => {})} \'suffix\'`;',
+      'void QUOTE_RE; void tpl;',
+    ].join('\n'));
+    writeFixture(dirComma, 'README.md', [
+      '<!-- 檔案用途：英文 README；所在層：根目錄；主要關聯：docs/adversarial-benchmark.md。 -->',
+      '![Adversarial](https://img.shields.io/badge/adversarial%20benchmark-1,024%2F1,024%20pass-10b981)',
+      '## Hardened Against 1,024 Adversarial & Control Cases',
+      'Up to **1,024/1,024 passing adversarial cases** (stale **1,000/1,000 passing adversarial cases**).',
+      '> Empirical note referencing [audit](docs/empirical-150-audit.md).',
+    ].join('\n'));
+    writeFixture(dirComma, 'docs/empirical-150-audit.md', '<!-- 檔案用途：實證報告；所在層：測試文件；主要關聯：README.md。 -->\n# Audit\n');
+
+    const commaReport = runGardenCheck(dirComma);
+    const commaCodes = commaReport.findings.map((f: { code: string; messageKey: string }) => `${f.code}:${f.messageKey}`);
+    expect(commaCodes).not.toContain('BENCHMARK_COUNT_DRIFT:missingAuthoritativeRatio');
+    expect(commaCodes).not.toContain('ORPHAN_DOC_METRIC:emptyBenchTestSuite');
+    expect(commaCodes).toContain('BENCHMARK_COUNT_DRIFT:proseRatioDrift');
+    expect(commaCodes).toContain('ORPHAN_DOC_METRIC:empiricalMissingFile');
+
+    // 個位數總題數 5/5、遺失測試檔 fail-closed，以及六語系 passed benchmarkNote 檢查
+    writeFixture(dirSingle, 'docs/adversarial-benchmark.md', [
+      '<!-- 檔案用途：個位數基準測試；所在層：測試文件；主要關聯：tests/unit/adversarial-benchmark.test.ts。 -->',
+      '## Wave 1',
+      '- Result: **5/5**',
+      '- Reworded verification note without exact phrase.',
+    ].join('\n'));
+    writeFixture(dirSingle, 'README.md', [
+      '<!-- 檔案用途：英文 README；所在層：根目錄；主要關聯：docs/adversarial-benchmark.md。 -->',
+      '![Adversarial](https://img.shields.io/badge/adversarial%20benchmark-5%2F5%20pass-10b981)',
+      '## Hardened Against 5 Adversarial & Control Cases',
+      'Currently **5/5 passing adversarial cases**.',
+    ].join('\n'));
+    const singleMissing = runGardenCheck(dirSingle);
+    expect(singleMissing.findings.map((f: { messageKey: string }) => f.messageKey)).toEqual(['missingBenchTestFile']);
+
+    writeFixture(dirSingle, 'tests/unit/adversarial-benchmark.test.ts', [
+      '// 檔案用途：個位數測試檔；所在層：單元測試；主要關聯：docs/adversarial-benchmark.md。',
+      'test("single", () => {});',
+    ].join('\n'));
+    const singleClean = runGardenCheck(dirSingle);
+    expect(singleClean.ok).toBe(true);
+    for (const loc of ['zh', 'id', 'ja', 'ko', 'es'] as const) {
+      const rendered = formatHumanReport(singleClean, loc);
+      expect(rendered).not.toContain('adversarial benchmark=');
+      expect(rendered).toContain('5/5');
+    }
+    expect(formatHumanReport(singleClean, 'en')).toContain(', adversarial benchmark=5/5).');
+
+    // 全數 .skip/.todo 不算可執行測試，且 1.3 MB 大量測試呼叫需維持線性 O(n) 耗時
+    writeFixture(dirSkip, 'docs/adversarial-benchmark.md', [
+      '<!-- 檔案用途：略過測試偵測；所在層：測試文件；主要關聯：tests/unit/adversarial-benchmark.test.ts。 -->',
+      '## Wave 1',
+      '- Result: **2/2**',
+    ].join('\n'));
+    writeFixture(dirSkip, 'tests/unit/adversarial-benchmark.test.ts', [
+      '// 檔案用途：僅有 skip/todo；所在層：單元測試；主要關聯：docs/adversarial-benchmark.md。',
+      'test.skip("a", () => {});',
+      'it.todo("b");',
+    ].join('\n'));
+    const skipReport = runGardenCheck(dirSkip);
+    expect(skipReport.findings.map((f: { messageKey: string }) => f.messageKey)).toContain('emptyBenchTestSuite');
+
+    writeFixture(dirSkip, 'tests/unit/adversarial-benchmark.test.ts', `// 檔案用途：效能壓測；所在層：單元測試；主要關聯：docs/adversarial-benchmark.md。\n${'it(()=>{});\n'.repeat(100_000)}`);
+    const t0 = performance.now();
+    const perfReport = runGardenCheck(dirSkip);
+    expect(performance.now() - t0).toBeLessThan(1500);
+    expect(perfReport.ok).toBe(true);
+  } finally {
+    rmSync(dirComma, { recursive: true, force: true });
+    rmSync(dirSingle, { recursive: true, force: true });
+    rmSync(dirSkip, { recursive: true, force: true });
+  }
+});
+
+test('round 1 regressions: CLI quoting/redirection/missing values/root docs, bun space flags, and YAML action edge cases', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'reviewlatch-garden-r1-cli-'));
+  try {
+    writeFixture(dir, 'package.json', JSON.stringify({ name: 'fixture', scripts: { test: 'echo ok', build: 'echo b' } }));
+    writeFixture(dir, 'src/cli.ts', [
+      '// 檔案用途：合成 CLI 契約；所在層：CLI；主要關聯：scripts/garden-check.mjs。',
+      'const VALUE_FLAGS = new Set(["--repo", "--locale"]);',
+      'export function parseArgs(argv: string[]) {',
+      '  const result = { command: argv[0] ?? "" };',
+      '  if (!["status", "audit-history"].includes(result.command)) throw new Error("cmd");',
+      '  return { result, VALUE_FLAGS };',
+      '}',
+    ].join('\n'));
+    writeFixture(dir, 'action.yml', [
+      '# 檔案用途：驗證註解含 {}、4 空白縮排與引號鍵名；所在層：根目錄；主要關聯：package.json。',
+      'inputs: # avoid {}',
+      '    "repository":',
+      '        required: true',
+    ].join('\n'));
+    writeFixture(dir, 'CONTRIBUTING.md', [
+      '<!-- 檔案用途：驗證根目錄文件納入指令檢查；所在層：根目錄；主要關聯：src/cli.ts。 -->',
+      '```sh',
+      'node src/cli.ts audit_history --repo o/r',
+      'bun dist/cli.mjs STATUS',
+      'npx reviewlatch@1.0.0 --bad_flag',
+      'echo "Note: reviewlatch is ready"',
+      'reviewlatch --help >/dev/null 2>&1',
+      'reviewlatch --help --locale fr',
+      'reviewlatch --help --locale',
+      'reviewlatch status 1 --repo --bad-flag',
+      'bun run --cwd . test',
+      'bun run --filter app build',
+      'bun run --shell system test',
+      'bun run -F app missing-bun-script',
+      '```',
+    ].join('\n'));
+    writeFixture(dir, '.github/workflows/bare-step.yml', [
+      '# 檔案用途：驗證裸 - step 與引號 with 鍵名；所在層：測試工作流；主要關聯：action.yml。',
+      'name: Bare Step',
+      'on: push',
+      'jobs:',
+      '  j:',
+      '    runs-on: ubuntu-latest',
+      '    steps:',
+      '      -',
+      '        uses: sunpochin/reviewlatch@v1',
+      '        with:',
+      '          repository: owner/repo',
+      '          "bogus_input": true',
+      "          'another_bad': 1",
+    ].join('\n'));
+
+    const report = runGardenCheck(dir);
+    expect(report.ok).toBe(false);
+
+    const scripts = report.findings
+      .filter((f: { code: string }) => f.code === 'DOC_SCRIPT_DRIFT')
+      .map((f: { params?: { script?: string } }) => f.params?.script);
+    expect(scripts).toEqual(['missing-bun-script']);
+
+    const cliDrift = report.findings
+      .filter((f: { code: string }) => f.code === 'DOC_CLI_DRIFT')
+      .map((f: { params?: { subcommand?: string; flag?: string } }) => f.params?.flag ?? f.params?.subcommand);
+    expect(cliDrift).toEqual([
+      'audit_history',
+      'STATUS',
+      '--bad_flag',
+      '--locale fr',
+      '--locale',
+      '--repo',
+      '--bad-flag',
+    ]);
+
+    const actionDrift = report.findings
+      .filter((f: { code: string }) => f.code === 'DOC_ACTION_INPUT_DRIFT')
+      .map((f: { params?: { input?: string } }) => f.params?.input);
+    expect(actionDrift).toEqual(['bogus_input', 'another_bad']);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

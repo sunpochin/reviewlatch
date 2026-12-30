@@ -16,9 +16,10 @@ import { auditHistory, MAX_HISTORY_LIMIT, parseHistoryBundle } from './history.t
 import { InputError, integer, parseSnapshot, parseStrictJson, repository } from './model.ts';
 import { parsePolicy } from './policy.ts';
 import { hasMessageKey, text } from './messages.ts';
+import { markdownDecision, markdownHistory, markdownError } from './markdown.ts';
 
 const MAX_JSON_FILE_BYTES = 1_048_576;
-const VALUE_FLAGS = new Set(['--config', '--repo', '--snapshot', '--snapshots', '--limit']);
+const VALUE_FLAGS = new Set(['--config', '--repo', '--snapshot', '--snapshots', '--limit', '--format']);
 
 type Args = {
   command: string;
@@ -29,21 +30,24 @@ type Args = {
   snapshots?: string;
   limit?: number;
   json: boolean;
+  markdown: boolean;
   release: boolean;
 };
 
-function wantsJson(argv: string[]): boolean {
+function scanOutputPrefs(argv: string[]): { json: boolean; markdown: boolean } {
   let json = false;
+  let markdown = false;
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i]!;
     // 跳過帶值旗標後面的參數值，避免 --config "--json" 誤切錯誤輸出格式。
     if (VALUE_FLAGS.has(token)) {
+      if (token === '--format' && argv[i + 1] === 'markdown') markdown = true;
       i++;
       continue;
     }
     if (token === '--json') json = true;
   }
-  return json;
+  return { json, markdown };
 }
 
 export function parseArgs(argv: string[]): Args | null {
@@ -58,6 +62,7 @@ export function parseArgs(argv: string[]): Args | null {
     config: '',
     repo: '',
     json: false,
+    markdown: false,
     release: false,
   };
   if (!['check', 'status', 'threads', 'gate', 'audit-history'].includes(result.command)) throw new InputError('command');
@@ -73,6 +78,10 @@ export function parseArgs(argv: string[]): Args | null {
       const value = argv[++i];
       // 拒絕缺值、雙破折號旗標、單獨 '-' 與 '-h' 誤當作檔案路徑或參數值。
       if (!value || value.startsWith('--') || value === '-' || value === '-h') throw new InputError(key);
+      if (key === '--format') {
+        if (value !== 'markdown') throw new InputError('format');
+        result.markdown = true;
+      }
       if (key === '--config') result.config = value;
       if (key === '--repo') result.repo = repository(value);
       if (key === '--snapshot') result.snapshot = value;
@@ -86,6 +95,7 @@ export function parseArgs(argv: string[]): Args | null {
     } else throw new InputError('argument');
   }
 
+  if (result.markdown && (result.json || !['check', 'status', 'gate', 'audit-history'].includes(result.command))) throw new InputError('format');
   if (result.command !== 'audit-history' && (result.snapshots !== undefined || result.limit !== undefined)) {
     throw new InputError('auditHistoryMode');
   }
@@ -133,7 +143,7 @@ function safeTerminal(value: string): string {
 }
 
 export function main(argv: string[], run: Runner = runGh, write: (line: string) => void = console.log): number {
-  const json = wantsJson(argv);
+  const { json, markdown } = scanOutputPrefs(argv);
   try {
     const args = parseArgs(argv);
     if (!args) { write(text('help')); return 0; }
@@ -146,6 +156,8 @@ export function main(argv: string[], run: Runner = runGh, write: (line: string) 
       const report = auditHistory(snapshots, policy);
       if (args.json) {
         write(JSON.stringify({ schemaVersion: 1, ...report }));
+      } else if (args.markdown) {
+        write(markdownHistory(report));
       } else {
         const modeLabel = text(report.mode === 'policy' ? 'historyModePolicy' : 'historyModeBaseline');
         const repoPrefix = safeTerminal(report.repository ?? args.repo);
@@ -187,6 +199,8 @@ export function main(argv: string[], run: Runner = runGh, write: (line: string) 
     }
     if (args.json) {
       write(JSON.stringify({ schemaVersion: 1, purpose: args.command === 'gate' ? 'review' : 'merge', snapshot, decision }));
+    } else if (args.markdown) {
+      write(markdownDecision(snapshot, decision));
     } else {
       write(`${safeTerminal(snapshot.repository)} #${snapshot.number} ${snapshot.head.slice(0, 10)}`);
       write(text(decision.ready ? 'ready' : 'blocked'));
@@ -198,7 +212,7 @@ export function main(argv: string[], run: Runner = runGh, write: (line: string) 
     const rawDetail = error instanceof InputError ? safeTerminal(error.field) : undefined;
     // 僅轉譯專屬參數錯誤鍵 duplicateFlag，避免將 draft/base 等 schema 欄位名稱誤映射成 PR 狀態文案。
     const detail = rawDetail ? (rawDetail === 'duplicateFlag' && !json && hasMessageKey(rawDetail) ? text(rawDetail) : rawDetail) : undefined;
-    write(json ? JSON.stringify({ schemaVersion: 1, error: code, ...(detail ? { field: detail } : {}) }) : `${text(code)}${detail ? `: ${detail}` : ''}`);
+    write(json ? JSON.stringify({ schemaVersion: 1, error: code, ...(detail ? { field: detail } : {}) }) : markdown ? markdownError(code, detail) : `${text(code)}${detail ? `: ${detail}` : ''}`);
     return 2;
   }
 }

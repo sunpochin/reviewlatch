@@ -5,7 +5,9 @@ import { join } from 'node:path';
 import { expect, test } from 'bun:test';
 import { main, parseArgs } from '../../src/cli.ts';
 import { hasMessageKey, listMessageKeys, text, type MessageKey } from '../../src/messages.ts';
-import { HEAD } from '../fixtures.ts';
+import { markdownCell, markdownHistory } from '../../src/markdown.ts';
+import { auditHistory } from '../../src/history.ts';
+import { fakeGitHub, HEAD } from '../fixtures.ts';
 
 const config = 'examples/reviewlatch.json';
 
@@ -89,4 +91,45 @@ test('rejects symlinked --config and --snapshot files and handles duplicateFlag 
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('Markdown summary escapes untrusted text and strips controls', () => {
+  const value = markdownCell('|<img>`\n![x](https://example.invalid)\u202e\x1b\x7f');
+  expect(value).toContain('&#124;&#60;img&#62;&#96; ');
+  for (const bad of ['|', '<', '>', '`', '\n', '\u202e', '\x1b', '\x7f', 'https:']) expect(value).not.toContain(bad);
+});
+
+test('Markdown empty history and English headers', () => {
+  const output = markdownHistory(auditHistory([], null));
+  expect(output).toContain('Field');
+  expect(output).toContain('No merged pull requests found to audit');
+  expect(output).toContain('| --- | --- |');
+});
+
+test('CLI Markdown status preserves ready/blocked and argument error exit codes', () => {
+  const out: string[] = [];
+  const write = (s: string) => out.push(s);
+  const args = ['check', '--config', config, '--format', 'markdown', '--snapshot'];
+  expect(main([...args, 'examples/ready.json'], undefined, write)).toBe(0);
+  expect(out.at(-1)).toContain('Ready for the requested operation');
+  expect(main([...args, 'examples/stale.json'], undefined, write)).toBe(1);
+  expect(out.at(-1)).toContain('Blocked');
+  expect(main([...args, 'examples/ready.json', '--json'], undefined, write)).toBe(2);
+  expect(JSON.parse(out.at(-1)!).error).toBe('invalid');
+  expect(main(['check', '--config', config, '--snapshot', 'examples/ready.json', '--format', 'xml'], undefined, write)).toBe(2);
+});
+
+test('CLI Markdown supports status, gate and audit-history without changing outcomes', () => {
+  const outputs: string[] = [];
+  const write = (s: string) => outputs.push(s);
+  for (const command of ['status', 'gate']) {
+    const args = [command, '7', '--repo', 'example/project', '--config', config];
+    const baseline = main(args, fakeGitHub().run, write);
+    expect(main([...args, '--format', 'markdown'], fakeGitHub().run, write)).toBe(baseline);
+    expect(outputs.at(-1)).toContain('| Field | Value |');
+  }
+  const args = ['audit-history', '--snapshots', 'examples/history.json', '--config', config];
+  const baseline = main(args, undefined, write);
+  expect(main([...args, '--format', 'markdown'], undefined, write)).toBe(baseline);
+  expect(outputs.at(-1)).toContain('| Field | Value |');
 });

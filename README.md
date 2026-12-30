@@ -66,6 +66,8 @@ bun run test
 
 The ready example exits `0`; the stale-review and sample history-audit examples exit `1`. Invalid input or API failures exit `2`. Add `--json` for machine-readable English output.
 
+Use `--format markdown` with `check`, `status`, `gate`, or `audit-history` for an English Markdown table on stdout. It preserves exit codes and cannot be combined with `--json`. In a GitHub Actions shell step, append it explicitly with `>> "$GITHUB_STEP_SUMMARY"`; ReviewLatch does not write that file automatically.
+
 ## What It Checks
 
 | Condition | Behavior |

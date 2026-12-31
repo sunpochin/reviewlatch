@@ -1,5 +1,5 @@
 /*
-檔案用途：驗證歷史 PR 審計純函式、分頁讀取、六語 CLI 邊界與純核心/文件契約；所在層：單元與契約測試。
+檔案用途：驗證歷史 PR 審計純函式、分頁讀取、純英文 CLI 邊界與純核心/文件契約；所在層：單元與契約測試。
 主要關聯：history.ts、github.ts、cli.ts、index.ts、assets/hero-latch-flow.svg、README.md。
 */
 import { spawnSync } from 'node:child_process';

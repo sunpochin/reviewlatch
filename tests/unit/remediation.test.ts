@@ -11,6 +11,7 @@ import {
   type ReasonCode,
 } from '../../src/index.ts';
 import { HEAD, snapshot } from '../fixtures.ts';
+import { UNKNOWN_COMMIT_SHA } from '../../src/model.ts';
 
 test('ready merge decision emits native gh pr merge command pinned to head SHA', () => {
   const s = snapshot();
@@ -132,6 +133,21 @@ test('never interpolates unvalidated branch names or malformed target fields int
   });
   expect(baseRem.suggestedCommand).toBe('reviewlatch status <PR> --repo <OWNER/REPO> --config <CONFIG> --json');
   expect(baseRem.suggestedCommand).not.toContain('whoami');
+
+  const zeroHeadRem = buildDecisionRemediation(
+    { ...snapshot(), head: UNKNOWN_COMMIT_SHA },
+    { ready: true, reasons: [], reviewers: ['reviewer-example'] },
+  );
+  expect(zeroHeadRem.suggestedCommand).toBe('gh pr merge 7 --repo example/project --match-head-commit <FULL_40_CHAR_SHA>');
+
+  for (const purpose of ['review', 'threads'] as const) {
+    const releaseRem = buildDecisionRemediation(
+      snapshot(),
+      { ready: false, reasons: [{ code: 'release', detail: 'main' }], reviewers: [] },
+      { purpose },
+    );
+    expect(releaseRem.suggestedCommand).toBe('reviewlatch status 7 --repo example/project --config <CONFIG> --release --json');
+  }
 });
 
 test('handles all 5 ErrorRemediationCode values and validates repoMismatch canonical repo', () => {

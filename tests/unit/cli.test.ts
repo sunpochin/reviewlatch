@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { expect, test } from 'bun:test';
 import { main, parseArgs } from '../../src/cli.ts';
 import { hasMessageKey, listMessageKeys, text, type MessageKey } from '../../src/messages.ts';
+import { OperationError } from '../../src/github.ts';
 import { fakeGitHub, HEAD, snapshot } from '../fixtures.ts';
 
 const config = 'examples/reviewlatch.json';
@@ -170,4 +171,18 @@ test('surfaces canonical repository name on repoMismatch in text and JSON modes'
   expect(invalidJson.remediation.code).toBe('invalid');
   expect(invalidJson.remediation.retryable).toBe(false);
   expect(invalidJson.remediation.suggestedCommand).toBe('reviewlatch --help');
+
+  for (const [throwErr, code, retryable, evidenceStatus] of [
+    [new OperationError('github'), 'github', true, 'unavailable'],
+    [new OperationError('changed'), 'changed', true, 'stale'],
+    [new Error('boom'), 'error', false, 'unavailable'],
+  ] as const) {
+    const out: string[] = [];
+    expect(main(['status', '7', '--repo', 'example/project', '--config', config, '--json'], () => { throw throwErr; }, (s) => out.push(s))).toBe(2);
+    const parsed = JSON.parse(out[0]!);
+    expect(parsed.error).toBe(code);
+    expect(parsed.remediation.code).toBe(code);
+    expect(parsed.remediation.retryable).toBe(retryable);
+    expect(parsed.remediation.evidenceStatus).toBe(evidenceStatus);
+  }
 });

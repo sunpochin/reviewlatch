@@ -183,14 +183,18 @@ export function main(argv: string[], run: Runner = runGh, write: (line: string) 
     });
     if (args.command === 'threads') {
       const unresolved = snapshot.threads.filter((t) => !t.resolved);
-      // threads --json 僅依據未解討論決定 exit code，修復建議也與該結果對齊以避免誤報其他門檻。
-      const threadDecision = {
-        ready: unresolved.length === 0,
-        reasons: unresolved.length ? [{ code: 'threads' as const, detail: String(unresolved.length) }] : [],
-        reviewers: decision.reviewers,
-      };
-      const remediation = buildDecisionRemediation(snapshot, threadDecision, { purpose: 'threads' });
-      write(args.json ? JSON.stringify({ schemaVersion: 1, threads: unresolved, remediation }) : unresolved.map((t) => `${safeTerminal(t.id)} ${safeTerminal(t.path)}`).join('\n'));
+      if (args.json) {
+        // threads --json 僅依據未解討論決定 exit code，修復建議也與該結果對齊以避免誤報其他門檻。
+        const threadDecision = {
+          ready: unresolved.length === 0,
+          reasons: unresolved.length ? [{ code: 'threads' as const, detail: String(unresolved.length) }] : [],
+          reviewers: decision.reviewers,
+        };
+        const remediation = buildDecisionRemediation(snapshot, threadDecision, { purpose: 'threads' });
+        write(JSON.stringify({ schemaVersion: 1, threads: unresolved, remediation }));
+      } else {
+        write(unresolved.map((t) => `${safeTerminal(t.id)} ${safeTerminal(t.path)}`).join('\n'));
+      }
       return unresolved.length ? 1 : 0;
     }
     if (args.json) {

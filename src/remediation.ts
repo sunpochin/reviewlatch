@@ -3,7 +3,7 @@
 主要關聯：model.ts、gate.ts、cli.ts、index.ts、tests/unit/remediation.test.ts。
 */
 import type { Decision, ReasonCode } from './gate.ts';
-import { repository, sha, type Snapshot } from './model.ts';
+import { repository, sha, UNKNOWN_COMMIT_SHA, type Snapshot } from './model.ts';
 
 export type EvidenceStatus = 'complete' | 'incomplete' | 'stale' | 'unavailable';
 export type ErrorRemediationCode = 'github' | 'changed' | 'repoMismatch' | 'invalid' | 'error';
@@ -45,7 +45,9 @@ function safeRepo(value: string): string {
 
 function safeHead(value: string): string {
   try {
-    return sha(value, 'head');
+    const parsed = sha(value, 'head');
+    // 全零占位 SHA 代表遺失的 commit_id，不可寫入 --match-head-commit 建議指令。
+    return parsed === UNKNOWN_COMMIT_SHA ? '<FULL_40_CHAR_SHA>' : parsed;
   } catch {
     return '<FULL_40_CHAR_SHA>';
   }
@@ -160,7 +162,8 @@ export function buildDecisionRemediation(
     case 'dependents':
       return { code: primary, retryable: false, evidenceStatus: 'complete', safeNextAction: 'Open dependent PRs target this branch. Retarget or coordinate the stack before merging, then rerun ReviewLatch.', suggestedCommand: recheckCmd, failingChecks, unresolvedThreadIds };
     case 'release':
-      return { code: primary, retryable: false, evidenceStatus: 'complete', safeNextAction: 'This base branch requires explicit release authorization. Only after obtaining authorization, rerun with --release.', suggestedCommand: `reviewlatch ${cmdName} ${pr} --repo ${repo} --config <CONFIG> --release --json`, failingChecks, unresolvedThreadIds };
+      // --release 僅適用於 status/check，gate 與 threads 會以 exit 2 拒絕該旗標。
+      return { code: primary, retryable: false, evidenceStatus: 'complete', safeNextAction: 'This base branch requires explicit release authorization. Only after obtaining authorization, rerun with --release.', suggestedCommand: `reviewlatch status ${pr} --repo ${repo} --config <CONFIG> --release --json`, failingChecks, unresolvedThreadIds };
     default: {
       const exhaustive: never = primary;
       return exhaustive;

@@ -33,7 +33,7 @@ Keep host integrations thin, portable, and read-only — invoke the CLI directly
 
 ### Git `pre-push` hook
 
-Runs an **advisory** pre-push check without blocking repair pushes (keep full merge-readiness enforcement after pushing, before merging):
+Runs an **advisory** pre-push check without blocking repair pushes (keep full merge-readiness enforcement after pushing, before merging). Set all three env vars when `REVIEWLATCH_PR` is set (otherwise ReviewLatch prints an advisory `invalid` JSON error):
 
 ```sh
 #!/bin/sh
@@ -46,7 +46,7 @@ exit 0
 
 ### Claude Code `Stop` hook
 
-Add to `.claude/settings.json` so a session warns or blocks stopping with an unverified PR (fails open only when `REVIEWLATCH_PR` is unset):
+Add to `.claude/settings.json`. In Claude Code hooks, exit `1` is non-blocking and only exit `2` blocks stopping while forwarding **`stderr`** back to the model; the `stop_hook_active` guard prevents infinite loops while waiting for external reviews:
 
 ```json
 {
@@ -54,7 +54,7 @@ Add to `.claude/settings.json` so a session warns or blocks stopping with an unv
     "Stop": [{
       "hooks": [{
         "type": "command",
-        "command": "if [ -n \"$REVIEWLATCH_PR\" ]; then reviewlatch status \"$REVIEWLATCH_PR\" --repo \"$REVIEWLATCH_REPO\" --config \"$REVIEWLATCH_CONFIG\" --json; fi"
+        "command": "[ -z \"${REVIEWLATCH_PR:-}\" ] && exit 0; INPUT=$(cat); case \"$INPUT\" in *'\"stop_hook_active\":true'*|*'\"stop_hook_active\": true'*) exit 0;; esac; OUT=$(reviewlatch status \"$REVIEWLATCH_PR\" --repo \"$REVIEWLATCH_REPO\" --config \"$REVIEWLATCH_CONFIG\" --json) || { printf '%s\\n' \"$OUT\" >&2; exit 2; }"
       }]
     }]
   }
@@ -66,13 +66,16 @@ Add to `.claude/settings.json` so a session warns or blocks stopping with an unv
 ```sh
 # Run after pushing fixes and obtaining fresh review evidence on the current head.
 OUT=$(reviewlatch status "$PR" --repo "$REPO" --config "$CONFIG" --json) || {
+  RC=$?
   echo "$OUT" >&2
-  exit 1
+  exit "$RC"
 }
 # Read remediation.suggestedCommand; only execute gh pr merge after explicit user authorization.
 ```
 
 ### Read-only GitHub Actions check
+
+Note: `action.yml` runs `gate` (review freshness + unresolved threads only), not full `status`. Check out the default branch with `persist-credentials: false` so untrusted PR code never runs with repository tokens:
 
 ```yaml
 permissions:
@@ -82,11 +85,14 @@ permissions:
   statuses: read
 steps:
   - uses: actions/checkout@<PINNED_SHA>
+    with:
+      ref: ${{ github.event.repository.default_branch }}
+      persist-credentials: false
   - uses: sunpochin/reviewlatch@<PINNED_SHA>
     with:
       pull-request: ${{ github.event.pull_request.number }}
       repository: ${{ github.repository }}
-      config: /trusted/reviewlatch.json
+      config: .github/reviewlatch.json
     env:
       GH_TOKEN: ${{ github.token }}
 ```

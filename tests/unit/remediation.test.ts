@@ -26,14 +26,21 @@ test('ready merge decision emits native gh pr merge command pinned to head SHA',
   });
 });
 
-test('ready review decision (gate) directs to status instead of gh pr merge', () => {
+test('ready review decision (gate) and threads decision direct to status without overstating checks', () => {
   const s = snapshot();
-  const rem = buildDecisionRemediation(s, { ready: true, reasons: [], reviewers: ['reviewer-example'] }, { purpose: 'review' });
-  expect(rem.code).toBe('ready');
-  expect(rem.retryable).toBe(false);
-  expect(rem.evidenceStatus).toBe('complete');
-  expect(rem.suggestedCommand).toBe(`reviewlatch status ${s.number} --repo ${s.repository} --config <CONFIG> --json`);
-  expect(rem.suggestedCommand).not.toContain('gh pr merge');
+  const gateRem = buildDecisionRemediation(s, { ready: true, reasons: [], reviewers: ['reviewer-example'] }, { purpose: 'review' });
+  expect(gateRem.code).toBe('ready');
+  expect(gateRem.retryable).toBe(false);
+  expect(gateRem.evidenceStatus).toBe('complete');
+  expect(gateRem.suggestedCommand).toBe(`reviewlatch status ${s.number} --repo ${s.repository} --config <CONFIG> --json`);
+  expect(gateRem.suggestedCommand).not.toContain('gh pr merge');
+
+  const threadsRem = buildDecisionRemediation(s, { ready: true, reasons: [], reviewers: [] }, { purpose: 'threads' });
+  expect(threadsRem.code).toBe('ready');
+  expect(threadsRem.safeNextAction).toContain('No unresolved review threads remain.');
+  expect(threadsRem.safeNextAction).not.toContain('Review freshness and thread checks passed');
+  expect(threadsRem.suggestedCommand).toBe(`reviewlatch status ${s.number} --repo ${s.repository} --config <CONFIG> --json`);
+  expect(threadsRem.suggestedCommand).not.toContain('gh pr merge');
 });
 
 test('handles all 13 ReasonCode values deterministically with expected retryability and evidenceStatus', () => {

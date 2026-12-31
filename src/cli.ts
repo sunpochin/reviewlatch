@@ -189,7 +189,7 @@ export function main(argv: string[], run: Runner = runGh, write: (line: string) 
         reasons: unresolved.length ? [{ code: 'threads' as const, detail: String(unresolved.length) }] : [],
         reviewers: decision.reviewers,
       };
-      const remediation = buildDecisionRemediation(snapshot, threadDecision, { purpose: 'review' });
+      const remediation = buildDecisionRemediation(snapshot, threadDecision, { purpose: 'threads' });
       write(args.json ? JSON.stringify({ schemaVersion: 1, threads: unresolved, remediation }) : unresolved.map((t) => `${safeTerminal(t.id)} ${safeTerminal(t.path)}`).join('\n'));
       return unresolved.length ? 1 : 0;
     }

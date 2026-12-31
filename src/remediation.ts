@@ -66,13 +66,13 @@ function pickPrimaryReason(reasons: Decision['reasons']): ReasonCode | null {
 export function buildDecisionRemediation(
   snapshot: Snapshot,
   decision: Decision,
-  options: { purpose?: 'merge' | 'review' } = {},
+  options: { purpose?: 'merge' | 'review' | 'threads' } = {},
 ): Remediation {
   const repo = safeRepo(snapshot.repository);
   const pr = safePrNumber(snapshot.number);
   const head = safeHead(snapshot.head);
-  const purpose = options.purpose === 'review' ? 'review' : 'merge';
-  const cmdName = purpose === 'review' ? 'gate' : 'status';
+  const purpose = options.purpose === 'review' || options.purpose === 'threads' ? options.purpose : 'merge';
+  const cmdName = purpose === 'review' ? 'gate' : purpose === 'threads' ? 'threads' : 'status';
   // 不將未驗證的分支名稱或本機路徑寫入建議指令，避免命令注入或外洩私密路徑。
   const recheckCmd = `reviewlatch ${cmdName} ${pr} --repo ${repo} --config <CONFIG> --json`;
   const threadsCmd = `reviewlatch threads ${pr} --repo ${repo} --config <CONFIG> --json`;
@@ -86,6 +86,18 @@ export function buildDecisionRemediation(
   )].sort();
 
   if (decision.ready) {
+    if (purpose === 'threads') {
+      // threads 僅確認沒有未解討論，不可宣稱審查新鮮度已通過。
+      return {
+        code: 'ready',
+        retryable: false,
+        evidenceStatus: 'complete',
+        safeNextAction: 'No unresolved review threads remain. Run status to verify review freshness, CI, mergeability, and full merge readiness before merging.',
+        suggestedCommand: `reviewlatch status ${pr} --repo ${repo} --config <CONFIG> --json`,
+        failingChecks: [],
+        unresolvedThreadIds: [],
+      };
+    }
     if (purpose === 'review') {
       // gate 僅驗證審查與討論，不等同完整合併條件，不可直接建議合併指令。
       return {

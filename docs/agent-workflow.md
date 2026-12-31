@@ -33,14 +33,15 @@ Keep host integrations thin, portable, and read-only — invoke the CLI directly
 
 ### Git `pre-push` hook
 
-Verifies your local check config is valid or gates an open PR before pushing:
+Runs an **advisory** pre-push check without blocking repair pushes (keep full merge-readiness enforcement after pushing, before merging):
 
 ```sh
 #!/bin/sh
 # .git/hooks/pre-push (chmod +x) — set REVIEWLATCH_PR, REVIEWLATCH_REPO, REVIEWLATCH_CONFIG
 [ -z "${REVIEWLATCH_PR:-}" ] && exit 0
 reviewlatch status "$REVIEWLATCH_PR" --repo "$REVIEWLATCH_REPO" --config "$REVIEWLATCH_CONFIG" --json \
-  || { echo "ReviewLatch blocked push; inspect remediation above." >&2; exit 1; }
+  || echo "ReviewLatch advisory: PR not ready yet; inspect remediation above (push allowed for fixes)." >&2
+exit 0
 ```
 
 ### Claude Code `Stop` hook
@@ -86,6 +87,8 @@ steps:
       pull-request: ${{ github.event.pull_request.number }}
       repository: ${{ github.repository }}
       config: /trusted/reviewlatch.json
+    env:
+      GH_TOKEN: ${{ github.token }}
 ```
 
 See [examples/review-gate.yml](../examples/review-gate.yml) for the complete manual workflow.

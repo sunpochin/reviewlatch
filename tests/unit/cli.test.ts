@@ -46,6 +46,7 @@ test('status, gate, and threads --json include aligned remediation blocks withou
   const threadsCleanJson = JSON.parse(threadsCleanOut[0]!);
   expect(threadsCleanJson.threads).toEqual([]);
   expect(threadsCleanJson.remediation.code).toBe('ready');
+  expect(threadsCleanJson.remediation.safeNextAction).toContain('No unresolved review threads remain.');
   expect(threadsCleanJson.remediation.suggestedCommand).toBe('reviewlatch status 7 --repo example/project --config <CONFIG> --json');
 
   const blockedThreadsGh = fakeGitHub({

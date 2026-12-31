@@ -142,6 +142,22 @@ test('auditHistory supports solo-maintainer policy (minimum: 0) and fails closed
     { code: 'unreviewedHead' },
     { code: 'checkMissing' },
   ]);
+
+  // minimum: 2 且已有 1 位新鮮核准時，缺少第 2 位必須歸類為 unreviewedHead，不可誤報為 staleReview。
+  const twoReviewerPolicy: Policy = {
+    ...policy(),
+    review: { kind: 'approval', logins: ['reviewer-a', 'reviewer-b'], minimum: 2 },
+  };
+  const partialReport = auditHistory([
+    mergedSnapshot({
+      number: 305,
+      reviews: [
+        { login: 'reviewer-a', state: 'APPROVED', commit: HEAD, body: '', at: '2026-01-02T01:00:00.000Z' },
+      ],
+    }),
+  ], twoReviewerPolicy);
+  expect(partialReport.pullRequests[0]?.reviewers).toEqual(['reviewer-a']);
+  expect(partialReport.pullRequests[0]?.findings).toEqual([{ code: 'unreviewedHead' }]);
 });
 
 test('parseHistoryBundle and auditHistory reject non-MERGED states, duplicate PRs, mixed repos, sparse arrays, and invalid policy values', () => {

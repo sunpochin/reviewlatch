@@ -12,7 +12,7 @@ ReviewLatch is a **strictly read-only** verifier that helps cooperating develope
 
 ## Failure behavior
 
-Incomplete API responses, invalid data, missing pagination cursors, unknown merge states, duplicate node IDs, GraphQL responses with own `errors` properties, and required checks that did not succeed stop the operation fail-closed. No missing list is treated as an empty list. `collectSnapshot` reads the PR revision before and after evidence collection and fails with `changed` if head, base, branch names, draft state, or open state drifted.
+Incomplete API responses, invalid data, missing pagination cursors, unknown merge states, duplicate node IDs, GraphQL responses with own `errors` properties, and required checks that did not succeed stop the operation fail-closed. Canonical repository mismatches (for example, renamed or redirected repositories where GitHub returns a different `nameWithOwner`) also fail closed with `repoMismatch` rather than silently following redirects. No missing list is treated as an empty list. `collectSnapshot` reads the PR revision before and after evidence collection and fails with `changed` if head, base, branch names, draft state, or open state drifted.
 
 ## Remaining race window
 

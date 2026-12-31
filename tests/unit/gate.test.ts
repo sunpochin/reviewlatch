@@ -136,6 +136,8 @@ describe('input boundary', () => {
     expect(parsePolicy({ ...policy(), review: { kind: 'approval', logins: [], minimum: 0 } }).review.minimum).toBe(0);
     expect(() => parsePolicy({ ...policy(), review: { kind: 'approval', logins: ['reviewer-example'], minimum: 0 } })).toThrow(InputError);
     expect(() => parsePolicy({ ...policy(), review: { kind: 'approval', logins: ['reviewer-example'], minimum: 0 } })).toThrow('review.logins');
+    expect(() => parsePolicy({ ...policy(), review: { kind: 'approval', logins: [], minimum: 1 } })).toThrow('review.minimum');
+    expect(() => parsePolicy({ ...policy(), review: { kind: 'approval', logins: [], minimum: -1 } })).toThrow('review.minimum');
   });
   test('repo-root reviewlatch.json dogfooding policy parses cleanly', () => {
     const parsed = parsePolicy(parseStrictJson(readFileSync('reviewlatch.json', 'utf8'), 'reviewlatch.json'));

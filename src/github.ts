@@ -41,13 +41,16 @@ export function runGh(args: string[]): unknown {
 const PR_FIELDS = 'number author { login } state isDraft isCrossRepository headRefOid headRefName baseRefOid baseRefName mergeable mergeStateStatus mergeCommit { oid }';
 const PR_QUERY = `query($owner:String!,$name:String!,$number:Int!){ repository(owner:$owner,name:$name){ nameWithOwner pullRequest(number:$number){ ${PR_FIELDS} } } }`;
 function assertMatchingRepo(actual: unknown, expected: string): void {
-  // 防止 Kelvin 符號等 Unicode 折疊造成 nameWithOwner 誤配；格式異常仍回傳通用 github 錯誤。
-  if (typeof actual !== 'string' || !/^[a-zA-Z0-9._/-]+$/.test(actual)) {
+  // 先以與 --repo 相同的 ASCII OWNER/REPO 規則驗證（阻擋 Kelvin 符號折疊與畸形字串），格式異常仍回傳通用 github 錯誤。
+  let canonical: string;
+  try {
+    canonical = repository(actual);
+  } catch {
     throw new OperationError('github');
   }
   // 區分 repo 更名／轉移造成的 canonical nameWithOwner 不符，避免靜默跟隨重新導向。
-  if (actual.toLowerCase() !== expected.toLowerCase()) {
-    throw new OperationError('repoMismatch', actual);
+  if (canonical.toLowerCase() !== expected.toLowerCase()) {
+    throw new OperationError('repoMismatch', canonical);
   }
 }
 function gql(run: Runner, query: string, variables: Record<string, string | number>): Record<string, unknown> {
@@ -383,7 +386,9 @@ function collectSnapshotInternal(
   return snapshot;
 }
 
-export function collectSnapshot(run: Runner, repo: string, number: number, _policy?: Policy | null): Snapshot {
+export function collectSnapshot(run: Runner, repo: string, number: number, policy?: Policy | null): Snapshot {
+  // 與 collectMergedHistory 對齊：直接呼叫 adapter 時若傳入 policy，仍須先驗證 schema 再查詢 GitHub。
+  if (policy !== undefined && policy !== null) parsePolicy(policy);
   return collectSnapshotInternal(run, repo, number, { includeDependents: true });
 }
 

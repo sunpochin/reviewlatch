@@ -271,6 +271,51 @@ test('mismatched nameWithOwner throws repoMismatch with canonical name while mal
     expect(error.detail).toBeUndefined();
   }
 
+  // 畸形純 ASCII nameWithOwner（非 OWNER/REPO 結構）仍須歸類為 github，不得誤報 repoMismatch 並回顯非法名稱。
+  for (const malformed of ['invalid', '/', 'org/repo/extra', '../foo']) {
+    const fakeBad = fakeGitHub();
+    const badRepo: Runner = (args) => {
+      const resp = fakeBad.run(args);
+      if (args.some((a) => a.includes('nameWithOwner'))) {
+        const data = object(object(resp).data);
+        object(data.repository).nameWithOwner = malformed;
+      }
+      return resp;
+    };
+    try {
+      collectSnapshot(badRepo, 'example/project', 7, policy());
+      throw new Error(`expected github for ${malformed}`);
+    } catch (error) {
+      if (!(error instanceof OperationError)) throw error;
+      expect(error.code).toBe('github');
+      expect(error.detail).toBeUndefined();
+    }
+  }
+
+  // 初始 readRevision 符合後，分頁 connection() 途中若回傳不同 canonical nameWithOwner 也須拋出 repoMismatch。
+  let connectionHit = false;
+  const fakeConn = fakeGitHub({ ...snapshot(), repository: 'org-old/app' });
+  const mismatchConn: Runner = (args) => {
+    const resp = fakeConn.run(args);
+    if (args.some((a) => a.includes('reviewThreads('))) {
+      connectionHit = true;
+      const data = object(object(resp).data);
+      object(data.repository).nameWithOwner = 'org-new/app';
+    }
+    return resp;
+  };
+  try {
+    collectSnapshot(mismatchConn, 'org-old/app', 7, policy());
+    throw new Error('expected repoMismatch from connection');
+  } catch (error) {
+    if (!(error instanceof OperationError)) throw error;
+    expect(connectionHit).toBe(true);
+    expect(error.code).toBe('repoMismatch');
+    expect(error.detail).toBe('org-new/app');
+  }
+
+  expect(() => collectSnapshot(fakeGitHub().run, 'example/project', 7, { ...policy(), review: { kind: 'approval', logins: ['a'], minimum: 0 } })).toThrow(InputError);
+
   const fakeSha = fakeGitHub();
   const wrongCheckSha: Runner = (args) =>
     args[0]?.includes('/check-runs?')

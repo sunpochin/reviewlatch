@@ -16,6 +16,7 @@ import { auditHistory, MAX_HISTORY_LIMIT, parseHistoryBundle } from './history.t
 import { InputError, integer, parseSnapshot, parseStrictJson, repository } from './model.ts';
 import { parsePolicy } from './policy.ts';
 import { hasMessageKey, text } from './messages.ts';
+import { buildDecisionRemediation, buildErrorRemediation } from './remediation.ts';
 
 const MAX_JSON_FILE_BYTES = 1_048_576;
 const VALUE_FLAGS = new Set(['--config', '--repo', '--snapshot', '--snapshots', '--limit']);
@@ -182,11 +183,20 @@ export function main(argv: string[], run: Runner = runGh, write: (line: string) 
     });
     if (args.command === 'threads') {
       const unresolved = snapshot.threads.filter((t) => !t.resolved);
-      write(args.json ? JSON.stringify({ schemaVersion: 1, threads: unresolved }) : unresolved.map((t) => `${safeTerminal(t.id)} ${safeTerminal(t.path)}`).join('\n'));
+      // threads --json 僅依據未解討論決定 exit code，修復建議也與該結果對齊以避免誤報其他門檻。
+      const threadDecision = {
+        ready: unresolved.length === 0,
+        reasons: unresolved.length ? [{ code: 'threads' as const, detail: String(unresolved.length) }] : [],
+        reviewers: decision.reviewers,
+      };
+      const remediation = buildDecisionRemediation(snapshot, threadDecision, { purpose: 'review' });
+      write(args.json ? JSON.stringify({ schemaVersion: 1, threads: unresolved, remediation }) : unresolved.map((t) => `${safeTerminal(t.id)} ${safeTerminal(t.path)}`).join('\n'));
       return unresolved.length ? 1 : 0;
     }
     if (args.json) {
-      write(JSON.stringify({ schemaVersion: 1, purpose: args.command === 'gate' ? 'review' : 'merge', snapshot, decision }));
+      const purpose = args.command === 'gate' ? 'review' : 'merge';
+      const remediation = buildDecisionRemediation(snapshot, decision, { purpose });
+      write(JSON.stringify({ schemaVersion: 1, purpose, snapshot, decision, remediation }));
     } else {
       write(`${safeTerminal(snapshot.repository)} #${snapshot.number} ${snapshot.head.slice(0, 10)}`);
       write(text(decision.ready ? 'ready' : 'blocked'));
@@ -200,11 +210,13 @@ export function main(argv: string[], run: Runner = runGh, write: (line: string) 
     // 僅轉譯專屬參數錯誤鍵 duplicateFlag，避免將 draft/base 等 schema 欄位名稱誤映射成 PR 狀態文案。
     const detail = rawDetail ? (rawDetail === 'duplicateFlag' && !json && hasMessageKey(rawDetail) ? text(rawDetail) : rawDetail) : undefined;
     if (json) {
+      const remediation = buildErrorRemediation(code, code === 'repoMismatch' ? opDetail : undefined);
       write(JSON.stringify({
         schemaVersion: 1,
         error: code,
         ...(detail ? { field: detail } : {}),
         ...(opDetail ? { detail: opDetail } : {}),
+        remediation,
       }));
     } else {
       const suffix = detail ?? opDetail;

@@ -16,15 +16,79 @@ Use this pattern in Claude Code, Codex, or your own agent instructions. Keep the
 ```text
 Before merging, run ReviewLatch status using trusted code and policy:
   reviewlatch status <PR> --repo OWNER/REPO --config /trusted/reviewlatch.json --json
-If blocked (exit 1) or errored (exit 2), stop and report the specific reason.
+Read `remediation.code`, `remediation.retryable`, `remediation.evidenceStatus`, `remediation.safeNextAction`, `remediation.suggestedCommand`, `remediation.failingChecks`, and `remediation.unresolvedThreadIds`.
+If blocked (exit 1) or errored (exit 2), stop and follow or report `remediation.safeNextAction`.
 Do not weaken policy, bypass the CLI, or resolve unverified discussions.
 After fixes, obtain fresh review evidence for the new head and rerun status.
-Only with explicit user authorization, merge with native gh:
+Only with explicit user authorization, merge with the suggested native gh command:
   gh pr merge <PR> --repo OWNER/REPO --match-head-commit <FULL_40_CHAR_SHA>
 Production delivery is a separate decision. Never infer it from task completion.
 ```
 
 `--release` records your explicit declaration that permission already exists; it cannot decide whether a user authorized production.
+
+## Portable thin hook templates (5–10 lines)
+
+Keep host integrations thin, portable, and read-only — invoke the CLI directly with no IDE plugins or session RPCs.
+
+### Git `pre-push` hook
+
+Verifies your local check config is valid or gates an open PR before pushing:
+
+```sh
+#!/bin/sh
+# .git/hooks/pre-push (chmod +x) — set REVIEWLATCH_PR, REVIEWLATCH_REPO, REVIEWLATCH_CONFIG
+[ -z "${REVIEWLATCH_PR:-}" ] && exit 0
+reviewlatch status "$REVIEWLATCH_PR" --repo "$REVIEWLATCH_REPO" --config "$REVIEWLATCH_CONFIG" --json \
+  || { echo "ReviewLatch blocked push; inspect remediation above." >&2; exit 1; }
+```
+
+### Claude Code `Stop` hook
+
+Add to `.claude/settings.json` so a session warns or blocks stopping with an unverified PR (fails open only when `REVIEWLATCH_PR` is unset):
+
+```json
+{
+  "hooks": {
+    "Stop": [{
+      "hooks": [{
+        "type": "command",
+        "command": "if [ -n \"$REVIEWLATCH_PR\" ]; then reviewlatch status \"$REVIEWLATCH_PR\" --repo \"$REVIEWLATCH_REPO\" --config \"$REVIEWLATCH_CONFIG\" --json; fi"
+      }]
+    }]
+  }
+}
+```
+
+### Codex workflow (`AGENTS.md` / shell step)
+
+```sh
+# Run after pushing fixes and obtaining fresh review evidence on the current head.
+OUT=$(reviewlatch status "$PR" --repo "$REPO" --config "$CONFIG" --json) || {
+  echo "$OUT" >&2
+  exit 1
+}
+# Read remediation.suggestedCommand; only execute gh pr merge after explicit user authorization.
+```
+
+### Read-only GitHub Actions check
+
+```yaml
+permissions:
+  contents: read
+  pull-requests: read
+  checks: read
+  statuses: read
+steps:
+  - uses: actions/checkout@<PINNED_SHA>
+  - uses: sunpochin/reviewlatch@<PINNED_SHA>
+    with:
+      pull-request: ${{ github.event.pull_request.number }}
+      repository: ${{ github.repository }}
+      config: /trusted/reviewlatch.json
+```
+
+See [examples/review-gate.yml](../examples/review-gate.yml) for the complete manual workflow.
 
 ## What you still own
 

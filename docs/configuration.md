@@ -49,3 +49,19 @@ gh pr merge <PR> --repo OWNER/REPO --match-head-commit <FULL_40_CHAR_SHA>
 ```
 
 The JSON output can contain review bodies and repository metadata. Store it with the same access restrictions as the repository; do not paste private snapshots into public issues.
+
+### Actionable `--json` remediation envelope
+
+`check`, `status`, `gate`, `threads`, and exit-`2` error outputs with `--json` include a deterministic `remediation` object (exit codes `0` / `1` / `2` remain unchanged and ReviewLatch never executes `suggestedCommand`):
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `code` | `string` | `'ready'`, the highest-priority `ReasonCode` (`closed`, `draft`, `base`, `threadsIncomplete`, `changesRequested`, `threads`, `reviewMissing`, `checkMissing`, `checkFailed`, `mergeable`, `mergeState`, `dependents`, `release`), or an error code (`github`, `changed`, `repoMismatch`, `invalid`, `error`). |
+| `retryable` | `boolean` | `true` for transient/waiting states (`threadsIncomplete`, `checkMissing`, `checkFailed`, `mergeable`, `mergeState`, `github`, `changed`). |
+| `evidenceStatus` | `string` | `'complete'`, `'incomplete'`, `'stale'`, or `'unavailable'`. |
+| `safeNextAction` | `string` | Deterministic English guidance explaining the safest next step. |
+| `suggestedCommand` | `string` | Exact read-only follow-up or native `gh pr merge <N> --repo <OWNER/REPO> --match-head-commit <HEAD_SHA>` (only when `ready === true` in merge mode). Never interpolates unvalidated branch names or arbitrary local paths. |
+| `failingChecks` | `string[]` | Deduplicated, sorted required check names with `checkMissing` or `checkFailed`. |
+| `unresolvedThreadIds` | `string[]` | Deduplicated, sorted IDs of unresolved review threads. |
+
+In `gate --json` (`purpose: 'review'`) and `threads --json`, `ready === true` emits a `reviewlatch status ...` follow-up instead of `gh pr merge` because review/thread checks alone are not full merge readiness. `audit-history --json` remains a multi-PR historical report without a single-PR `remediation` block.

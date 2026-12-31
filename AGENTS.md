@@ -13,7 +13,7 @@ ReviewLatch is a **strictly read-only, deterministic, agent-first PR delivery la
 Any agent or contributor proposing a change MUST stay inside these boundaries:
 
 - **Strictly read-only**: Never add GitHub mutations (`merge`, PR comments, review posting, thread resolution/replies, status publishing, label edits, auto-merge, or review requests) or host-state file writers. Emit actionable commands (for example, `gh pr merge <N> --repo <OWNER/REPO> --match-head-commit <SHA>`) for authorized humans or native `gh`.
-- **No unstructured bot-prose / Markdown parsers**: Never add free-text comment regexes, custom CommonMark parsers, or vendor-specific AI bot prose heuristics. Rely only on structured GitHub API signals and deterministic `HEAD`-bound execution evidence. *(Existing legacy bot parsers in `src/gate.ts` are frozen/deprecated pending P1 removal in #58.)*
+- **No unstructured bot-prose / Markdown parsers**: Never add free-text comment regexes, custom CommonMark parsers, or vendor-specific AI bot prose heuristics. Rely only on structured GitHub API signals and deterministic `HEAD`-bound execution evidence. *(Legacy bot parsers were removed in `#58`.)*
 - **No misaligned red-team / Unicode security theater**: Do not add homoglyph folding maps, multi-pass HTML entity decoders, or large adversarial red-team suites targeting hostile untrusted commenters. Test real fail-closed invariants only.
 - **No parallel-language test replicas**: Test TypeScript directly in TypeScript (`bun run test`); never maintain Python or other-language replica suites mirroring TypeScript core logic.
 - **English-only CLI runtime; decoupled README translations**: CLI stdout/stderr, JSON keys, and `action.yml` validation errors are English-only. Human-facing README translations (`README.zh-TW.md`) use `README.md` as Single Source of Truth and stay frozen during active refactors.
@@ -33,7 +33,7 @@ Before adding any file, subcommand, flag, policy field, or more than 100 lines, 
 ## 4. Engineering Invariants
 
 - Read `TECHNICAL.md` and only the relevant module before editing.
-- Preserve two-layer isolation: pure zero-I/O decision core (`src/index.ts`, `src/model.ts`, `src/policy.ts`, `src/checks.ts`, `src/readiness.ts`, `src/gate.ts`, `src/history.ts`) vs read-only GitHub adapter (`src/github.ts`) and read-only CLI (`src/cli.ts`, `src/bin.ts`, `src/messages.ts`).
+- Preserve two-layer isolation: pure zero-I/O decision core (`src/index.ts`, `src/model.ts`, `src/policy.ts`, `src/checks.ts`, `src/readiness.ts`, `src/gate.ts`, `src/history.ts`, `src/remediation.ts`) vs read-only GitHub adapter (`src/github.ts`) and read-only CLI (`src/cli.ts`, `src/bin.ts`, `src/messages.ts`).
 - Fail closed on missing, malformed, or drifting evidence (`exit 1` blocked, `exit 2` error); never add silent waivers.
 - Use fictitious identities and synthetic data only in tests; never copy private project names, history, operational identifiers, tokens, or real snapshots.
 - Explain non-obvious rationale with Traditional Chinese comments. Human-maintained files start with a `檔案用途：` navigation header in lines 1–5 (strict JSON and standard license text are exempt).

@@ -87,10 +87,12 @@ Copy this snippet into your coding agent instructions so it can never merge on s
 ```markdown
 Before merging any PR:
 1. Run `reviewlatch status <PR> --repo OWNER/REPO --config /trusted/reviewlatch.json --json`.
-2. Stop immediately if exit code is non-zero or `decision.ready !== true` (pass `--release` only when targeting a configured release branch with explicit authorization).
-3. Only with explicit user merge authorization, run native `gh`:
+2. Stop immediately if exit code is non-zero or `decision.ready !== true`, and follow `remediation.safeNextAction` / `remediation.suggestedCommand` (pass `--release` only when targeting a configured release branch with explicit authorization).
+3. Only with explicit user merge authorization, run the suggested native `gh` command:
    `gh pr merge <PR> --repo OWNER/REPO --match-head-commit <FULL_40_CHAR_SHA>`
 ```
+
+`--json` output for `check`, `status`, `gate`, `threads`, and exit-`2` errors includes a deterministic `remediation` object (`code`, `retryable`, `evidenceStatus`, `safeNextAction`, `suggestedCommand`, `failingChecks`, `unresolvedThreadIds`). See [agent workflow](docs/agent-workflow.md#portable-thin-hook-templates-510-lines) for 5–10 line portable thin hook templates (Git `pre-push`, Claude Code `Stop` hook, Codex workflow, and read-only GitHub Actions).
 
 ## Use It With a Real PR
 

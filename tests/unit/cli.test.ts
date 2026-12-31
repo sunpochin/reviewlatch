@@ -5,14 +5,60 @@ import { join } from 'node:path';
 import { expect, test } from 'bun:test';
 import { main, parseArgs } from '../../src/cli.ts';
 import { hasMessageKey, listMessageKeys, text, type MessageKey } from '../../src/messages.ts';
-import { HEAD } from '../fixtures.ts';
+import { OperationError } from '../../src/github.ts';
+import { fakeGitHub, HEAD, snapshot } from '../fixtures.ts';
 
 const config = 'examples/reviewlatch.json';
 
-test('offline demo runs without authentication or network', () => {
+test('offline demo runs without authentication or network and includes remediation', () => {
   const output: string[] = [];
   expect(main(['check', '--config', config, '--snapshot', 'examples/ready.json', '--json'], () => { throw new Error('network'); }, (s) => output.push(s))).toBe(0);
-  expect(JSON.parse(output[0]!).decision.ready).toBe(true);
+  const readyJson = JSON.parse(output[0]!);
+  expect(readyJson.decision.ready).toBe(true);
+  expect(readyJson.remediation.code).toBe('ready');
+  expect(readyJson.remediation.suggestedCommand).toContain('gh pr merge ');
+  expect(readyJson.remediation.suggestedCommand).toContain(`--match-head-commit ${readyJson.snapshot.head}`);
+
+  const staleOut: string[] = [];
+  expect(main(['check', '--config', config, '--snapshot', 'examples/stale.json', '--json'], () => { throw new Error('network'); }, (s) => staleOut.push(s))).toBe(1);
+  const staleJson = JSON.parse(staleOut[0]!);
+  expect(staleJson.decision.ready).toBe(false);
+  expect(staleJson.remediation.code).toBe('reviewMissing');
+  expect(staleJson.remediation.evidenceStatus).toBe('stale');
+  expect(staleJson.remediation.suggestedCommand).toContain('reviewlatch status ');
+});
+
+test('status, gate, and threads --json include aligned remediation blocks without changing exit codes', () => {
+  const readyGh = fakeGitHub(snapshot());
+  const statusOut: string[] = [];
+  expect(main(['status', '7', '--repo', 'example/project', '--config', config, '--json'], readyGh.run, (s) => statusOut.push(s))).toBe(0);
+  const statusJson = JSON.parse(statusOut[0]!);
+  expect(statusJson.remediation.code).toBe('ready');
+  expect(statusJson.remediation.suggestedCommand).toBe(`gh pr merge 7 --repo example/project --match-head-commit ${HEAD}`);
+
+  const gateOut: string[] = [];
+  expect(main(['gate', '7', '--repo', 'example/project', '--config', config, '--json'], readyGh.run, (s) => gateOut.push(s))).toBe(0);
+  const gateJson = JSON.parse(gateOut[0]!);
+  expect(gateJson.remediation.code).toBe('ready');
+  expect(gateJson.remediation.suggestedCommand).toBe('reviewlatch status 7 --repo example/project --config <CONFIG> --json');
+
+  const threadsCleanOut: string[] = [];
+  expect(main(['threads', '7', '--repo', 'example/project', '--config', config, '--json'], readyGh.run, (s) => threadsCleanOut.push(s))).toBe(0);
+  const threadsCleanJson = JSON.parse(threadsCleanOut[0]!);
+  expect(threadsCleanJson.threads).toEqual([]);
+  expect(threadsCleanJson.remediation.code).toBe('ready');
+  expect(threadsCleanJson.remediation.safeNextAction).toContain('No unresolved review threads remain.');
+  expect(threadsCleanJson.remediation.suggestedCommand).toBe('reviewlatch status 7 --repo example/project --config <CONFIG> --json');
+
+  const blockedThreadsGh = fakeGitHub({
+    ...snapshot(),
+    threads: [{ id: 'PRRT_open_1', resolved: false, path: 'src/a.ts' }],
+  });
+  const threadsOpenOut: string[] = [];
+  expect(main(['threads', '7', '--repo', 'example/project', '--config', config, '--json'], blockedThreadsGh.run, (s) => threadsOpenOut.push(s))).toBe(1);
+  const threadsOpenJson = JSON.parse(threadsOpenOut[0]!);
+  expect(threadsOpenJson.remediation.code).toBe('threads');
+  expect(threadsOpenJson.remediation.unresolvedThreadIds).toEqual(['PRRT_open_1']);
 });
 
 test('outputs explicit English blocked reason for stale snapshot', () => {
@@ -107,5 +153,36 @@ test('surfaces canonical repository name on repoMismatch in text and JSON modes'
     schemaVersion: 1,
     error: 'repoMismatch',
     detail: 'new-org/new-repo',
+    remediation: {
+      code: 'repoMismatch',
+      retryable: false,
+      evidenceStatus: 'unavailable',
+      safeNextAction: 'Update --repo to the canonical repository new-org/new-repo returned by GitHub, then rerun ReviewLatch.',
+      suggestedCommand: 'reviewlatch status <PR> --repo new-org/new-repo --config <CONFIG> --json',
+      failingChecks: [],
+      unresolvedThreadIds: [],
+    },
   });
+
+  const invalidOut: string[] = [];
+  expect(main(['check', '--config', config, '--snapshot', 'examples/ready.json', '--locale', 'zh', '--json'], mismatchRun, (s) => invalidOut.push(s))).toBe(2);
+  const invalidJson = JSON.parse(invalidOut[0]!);
+  expect(invalidJson.error).toBe('invalid');
+  expect(invalidJson.remediation.code).toBe('invalid');
+  expect(invalidJson.remediation.retryable).toBe(false);
+  expect(invalidJson.remediation.suggestedCommand).toBe('reviewlatch --help');
+
+  for (const [throwErr, code, retryable, evidenceStatus] of [
+    [new OperationError('github'), 'github', true, 'unavailable'],
+    [new OperationError('changed'), 'changed', true, 'stale'],
+    [new Error('boom'), 'error', false, 'unavailable'],
+  ] as const) {
+    const out: string[] = [];
+    expect(main(['status', '7', '--repo', 'example/project', '--config', config, '--json'], () => { throw throwErr; }, (s) => out.push(s))).toBe(2);
+    const parsed = JSON.parse(out[0]!);
+    expect(parsed.error).toBe(code);
+    expect(parsed.remediation.code).toBe(code);
+    expect(parsed.remediation.retryable).toBe(retryable);
+    expect(parsed.remediation.evidenceStatus).toBe(evidenceStatus);
+  }
 });

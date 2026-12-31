@@ -1,5 +1,5 @@
 /*
-檔案用途：驗證歷史 PR 審計純函式、分頁讀取、六語 CLI 邊界與純核心/文件契約；所在層：單元與契約測試。
+檔案用途：驗證歷史 PR 審計純函式、分頁讀取、純英文 CLI 邊界與純核心/文件契約；所在層：單元與契約測試。
 主要關聯：history.ts、github.ts、cli.ts、index.ts、assets/hero-latch-flow.svg、README.md。
 */
 import { spawnSync } from 'node:child_process';
@@ -771,7 +771,7 @@ test('CLI audit-history returns 0 when all merged PRs are clean and rejects inva
 });
 
 test('architectural contract: pure core modules reachable from src/index.ts perform zero I/O', () => {
-  const pureFiles = ['index.ts', 'model.ts', 'policy.ts', 'checks.ts', 'readiness.ts', 'gate.ts', 'history.ts'];
+  const pureFiles = ['index.ts', 'model.ts', 'policy.ts', 'checks.ts', 'readiness.ts', 'gate.ts', 'history.ts', 'remediation.ts'];
   const allowedTargets = new Set(pureFiles.map((f) => `./${f}`));
 
   for (const file of pureFiles) {
@@ -850,6 +850,13 @@ test('executable documentation contract: README offline commands run and match d
   expect(main(toArgv(pkg.scripts.demo!), () => { throw new Error('network'); }, () => {})).toBe(0);
   expect(main(['check', '--config', 'examples/reviewlatch.json', '--snapshot', 'examples/stale.json'], () => { throw new Error('network'); }, () => {})).toBe(1);
   expect(main(toArgv(pkg.scripts['demo:audit']!), () => { throw new Error('network'); }, () => {})).toBe(1);
+
+  const readmeZh = readFileSync('README.zh-TW.md', 'utf8');
+  for (const stale of ['暫時凍結', '--locale', '--execute', '--expect-head', 'review-post', 'handoff-plan', 'adversarial-benchmark.md', 'empirical-oss-audit.md', 'empirical-150-chart.html']) {
+    expect(readmeZh).not.toContain(stale);
+  }
+  expect(readmeZh).toContain('remediation');
+  expect(readmeZh).toContain('docs/agent-workflow.md#portable-thin-hook-templates-510-lines');
 });
 
 test('action.yml contract: strictly read-only English-only validation', () => {

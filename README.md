@@ -98,7 +98,7 @@ Install [GitHub CLI](https://cli.github.com/) and authenticate with read permiss
 
 Copy `examples/reviewlatch.json` for team approvals (`review.minimum >= 1`), or copy this repository's own dogfooding [reviewlatch.json](reviewlatch.json) for solo-maintainer + AI workflows (`review.minimum: 0`, `review.logins: []`, enforcing pinned CI checks, zero unresolved threads, zero `CHANGES_REQUESTED`, and `MERGEABLE` / `CLEAN`).
 
-> **Real-world interception pattern (anonymized):** In a solo-maintainer + AI workflow, an agent pushed a fix and merged 39 seconds later as soon as CI turned green — missing 3 new review threads that arrived 24 seconds after merge. ReviewLatch's pre-merge latch catches unresolved threads, `CHANGES_REQUESTED`, and revision drift before any authorized `gh pr merge --match-head-commit` runs.
+> **Why waiting + a one-shot latch both matter (anonymized):** In a solo-maintainer + AI workflow, an agent pushed a fix and merged 39 seconds later as soon as CI turned green — missing 3 new review threads that arrived 24 seconds after merge. ReviewLatch is a one-shot snapshot verifier: `status` deterministically blocks unresolved threads, `CHANGES_REQUESTED`, and revision drift **already present in the collected snapshot**, and cannot catch feedback that arrives after collection or merge (see [race limitations](docs/security.md#remaining-race-window)). Keep waiting for review completion distinct from running the latch, and use `audit-history` to surface merged PRs with unresolved threads afterward.
 
 ```sh
 # Substitute your repository and PR number (all commands are strictly read-only).

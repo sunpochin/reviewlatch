@@ -37,7 +37,7 @@ No runtime or development dependencies are required.
 - Legacy AI reviewer prose parsers (`codex`, `gemini`, `coderabbit`, `claude`, `copilot`), `mergeMethod`, `inlineCommentCount`, and `/pulls/<N>/comments` / `/issues/<N>/comments` fetching were removed in `#58`. `src/gate.ts` evaluates strictly structured GitHub API signals (`APPROVED` / `CHANGES_REQUESTED` / `DISMISSED` on exact `head`, required checks, unresolved threads, merge state, and dependents).
 - Solo-maintainer + AI dogfooding (`reviewlatch.json` at repo root) sets `review.minimum: 0` with `review.logins: []` (rejecting non-empty `logins` when `minimum === 0` so approval rules cannot be silently disabled).
 - `assertMatchingRepo` throws `OperationError('repoMismatch', actual)` when GitHub returns a different ASCII `nameWithOwner` (rename or transfer), while malformed/non-ASCII values still fail closed with `OperationError('github')`.
-- Known `audit-history` baseline limitation: repositories using GitHub Merge Queue often log `SKIPPED` jobs on PR heads or run required workflows only on `merge_group` refs, which baseline mode (without `--config`) over-counts as `checkFailed` / `checkMissing`.
+- Known `audit-history` Merge Queue limitation: repositories using GitHub Merge Queue often log `SKIPPED` jobs on PR heads or run required workflows only on `merge_group` refs. Because collection reads checks from the PR head, `--config` can exclude unrelated `SKIPPED` jobs, but cannot recover `merge_group`-only required check results (configuring such a suite still reports `checkMissing`).
 
 ### `audit-history` design
 

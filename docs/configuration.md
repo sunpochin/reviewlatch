@@ -36,7 +36,7 @@ All commands are **strictly read-only** and emit **English-only** diagnostics (o
 | `gate NUMBER` | Complete live snapshot, review-only decision | None |
 | `audit-history (--snapshots FILE \| --repo OWNER/REPO [--limit N])` | Offline merged bundle or recent merged live PRs (`1..50`, default `20`; scans up to 2,000 updated merged PRs before failing closed) | None |
 
-In baseline mode (without `--config`), `audit-history` treats every non-`SUCCESS` check (including `SKIPPED`, `NEUTRAL`, and `PENDING`) as a gap; pass `--config` to narrow evaluation to your repository's `requiredChecks`. Known limitation: repositories using **GitHub Merge Queue** often emit `SKIPPED` jobs on PR heads or execute required suites only on temporary `merge_group` refs, so baseline mode over-reports `checkFailed` / `checkMissing` until scoped with `--config`.
+In baseline mode (without `--config`), `audit-history` treats every non-`SUCCESS` check (including `SKIPPED`, `NEUTRAL`, and `PENDING`) as a gap; pass `--config` to narrow evaluation to your repository's `requiredChecks`. Known limitation: repositories using **GitHub Merge Queue** often emit `SKIPPED` jobs on PR heads or execute required suites only on temporary `merge_group` refs. Because collection reads checks from the PR head, `--config` can exclude unrelated `SKIPPED` jobs, but **cannot** recover required check results that run exclusively on `merge_group` (configuring such a suite still produces `checkMissing`).
 
 If GitHub returns a canonical `nameWithOwner` that differs from `--repo` (for example, after a repository rename or transfer), ReviewLatch fails closed with exit `2` and error code `repoMismatch` showing the canonical name rather than following redirects silently.
 

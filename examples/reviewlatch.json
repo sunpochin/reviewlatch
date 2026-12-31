@@ -16,6 +16,5 @@
       "reviewer-example"
     ],
     "minimum": 1
-  },
-  "mergeMethod": "squash"
+  }
 }

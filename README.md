@@ -70,7 +70,7 @@ The ready example exits `0`; the stale-review and sample history-audit examples 
 
 | Condition | Behavior |
 | --- | --- |
-| Reviewed revision | A trusted, non-author reviewer must have reviewed the exact current head. Retargeting invalidates earlier reviews. |
+| Reviewed revision | In team mode (`review.minimum >= 1`), trusted non-author formal `APPROVED` reviews must cover the exact current head; retargeting invalidates earlier reviews. In solo-maintainer mode (`review.minimum: 0`, `review.logins: []`), approval count is skipped while all other latches remain enforced. |
 | Review feedback | Unresolved threads and outstanding changes-requested reviews block readiness. |
 | Required CI | Every configured check must succeed; checks can be pinned to a GitHub App ID. Missing, skipped, neutral, or unknown results block. |
 | Merge readiness | PR must be open, ready for review, on an allowed base, conflict-free, and reported `CLEAN` by GitHub. |
@@ -96,7 +96,9 @@ Before merging any PR:
 
 Install [GitHub CLI](https://cli.github.com/) and authenticate with read permissions (`contents: read`, `pull-requests: read`, `checks: read`, `statuses: read`). ReviewLatch currently supports **github.com only**.
 
-Copy `examples/reviewlatch.json` into a trusted policy location and set your allowed base branches, actual check names/App IDs, and trusted reviewer logins. The example reviewer is fictitious and will not match your repository.
+Copy `examples/reviewlatch.json` for team approvals (`review.minimum >= 1`), or copy this repository's own dogfooding [reviewlatch.json](reviewlatch.json) for solo-maintainer + AI workflows (`review.minimum: 0`, `review.logins: []`, enforcing pinned CI checks, zero unresolved threads, zero `CHANGES_REQUESTED`, and `MERGEABLE` / `CLEAN`).
+
+> **Why waiting + a one-shot latch both matter (anonymized):** In a solo-maintainer + AI workflow, an agent pushed a fix and merged 39 seconds later as soon as CI turned green — missing 3 new review threads that arrived 24 seconds after merge. ReviewLatch is a one-shot snapshot verifier: `status` deterministically blocks unresolved threads, `CHANGES_REQUESTED`, and revision drift **already present in the collected snapshot**, and cannot catch feedback that arrives after collection or merge (see [race limitations](docs/security.md#remaining-race-window)). Keep waiting for review completion distinct from running the latch, and use `audit-history` to surface merged PRs with unresolved threads afterward.
 
 ```sh
 # Substitute your repository and PR number (all commands are strictly read-only).

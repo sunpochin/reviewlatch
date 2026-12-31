@@ -6,7 +6,7 @@ Read only the area you are changing. ReviewLatch enforces a **strictly read-only
 | Area | Implementation | Documentation / tests |
 | --- | --- | --- |
 | Data validation | `src/model.ts`, `src/policy.ts` | [Configuration](docs/configuration.md), `tests/unit/gate.test.ts` |
-| Pure decision core | `src/gate.ts`, `src/history.ts`, `src/readiness.ts`, `src/checks.ts`, `src/index.ts` | [Security](docs/security.md), [Library](docs/library.md), `tests/unit/gate.test.ts`, `tests/unit/readiness.test.ts`, `tests/unit/reviewer-parsers.test.ts`, `tests/unit/history-and-contracts.test.ts` |
+| Pure decision core | `src/gate.ts`, `src/history.ts`, `src/readiness.ts`, `src/checks.ts`, `src/index.ts` | [Security](docs/security.md), [Library](docs/library.md), `tests/unit/gate.test.ts`, `tests/unit/readiness.test.ts`, `tests/unit/history-and-contracts.test.ts` |
 | Read-only GitHub adapter | `src/github.ts` | [Security](docs/security.md), `tests/unit/github.test.ts` |
 | Read-only English CLI & packaging | `src/bin.ts`, `src/cli.ts`, `src/messages.ts`, `scripts/build-npm.mjs` | [README](README.md), `tests/unit/cli.test.ts`, `tests/unit/node-compat.test.ts`, `tests/unit/packaging.test.ts` |
 | Composite Action | `action.yml`, `examples/review-gate.yml` | [Workflow](docs/agent-workflow.md), `tests/unit/history-and-contracts.test.ts` |
@@ -34,7 +34,10 @@ No runtime or development dependencies are required.
   - Force-push GC `commit_id: null` maps strictly to `UNKNOWN_COMMIT_SHA` (`0000...0000`) so blocking reviews stay visible without satisfying coverage.
   - Deleted GitHub accounts (`review.user: null`) map to unique per-review identifiers (`deleted-user#<id>` or `deleted-user#idx-<idx>`) so they never crash scanning, satisfy trust allowlists, or collide to clear `CHANGES_REQUESTED`.
 - Filtered `timelineItems` (`itemTypes:[BASE_REF_CHANGED_EVENT]`): `src/github.ts` passes `itemTypes:[BASE_REF_CHANGED_EVENT]` via `connection()`'s internal `extraArgs` so redacted/restricted unrelated timeline events cannot return silent `null` nodes or waste pagination quota, while `connection()` still fails closed (`InputError('node')`) on any unexpected `null` node.
-- Legacy AI reviewer prose parsers (`codex`, `gemini`, `coderabbit`, `claude`, `copilot`) currently remain in `src/gate.ts` / `src/github.ts` and are **frozen pending P1 removal (#58)** in favor of strictly structured GitHub signals.
+- Legacy AI reviewer prose parsers (`codex`, `gemini`, `coderabbit`, `claude`, `copilot`), `mergeMethod`, `inlineCommentCount`, and `/pulls/<N>/comments` / `/issues/<N>/comments` fetching were removed in `#58`. `src/gate.ts` evaluates strictly structured GitHub API signals (`APPROVED` / `CHANGES_REQUESTED` / `DISMISSED` on exact `head`, required checks, unresolved threads, merge state, and dependents).
+- Solo-maintainer + AI dogfooding (`reviewlatch.json` at repo root) sets `review.minimum: 0` with `review.logins: []` (rejecting non-empty `logins` when `minimum === 0` so approval rules cannot be silently disabled).
+- `assertMatchingRepo` throws `OperationError('repoMismatch', actual)` when GitHub returns a different ASCII `nameWithOwner` (rename or transfer), while malformed/non-ASCII values still fail closed with `OperationError('github')`.
+- Known `audit-history` Merge Queue limitation: repositories using GitHub Merge Queue often log `SKIPPED` jobs on PR heads or run required workflows only on `merge_group` refs. Because collection reads checks from the PR head, `--config` can exclude unrelated `SKIPPED` jobs, but cannot recover `merge_group`-only required check results (configuring such a suite still reports `checkMissing`).
 
 ### `audit-history` design
 

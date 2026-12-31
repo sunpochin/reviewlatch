@@ -1,9 +1,10 @@
-/* 檔案用途：驗證放行與失效邊界；所在層：單元測試；主要關聯：gate.ts。 */
+/* 檔案用途：驗證結構化審查放行、單人維護者政策與失效邊界；所在層：單元測試；主要關聯：gate.ts、policy.ts。 */
+import { readFileSync } from 'node:fs';
 import { describe, expect, test } from 'bun:test';
 import { latestChecksByName } from '../../src/checks.ts';
-import { completedCodexSummary, evaluate, isCleanGeminiReview, isGeminiFailure, isGeminiReview, reviewedCommit } from '../../src/gate.ts';
+import { evaluate } from '../../src/gate.ts';
 import { parsePolicy } from '../../src/policy.ts';
-import { parseSnapshot, parseStrictJson } from '../../src/model.ts';
+import { InputError, parseSnapshot, parseStrictJson } from '../../src/model.ts';
 import { HEAD, policy, snapshot } from '../fixtures.ts';
 
 describe('review evidence', () => {
@@ -23,29 +24,20 @@ describe('review evidence', () => {
     const s = snapshot(); s.reviews.push({ ...s.reviews[0]!, state: 'COMMENTED', at: '2026-01-03T00:00:00.000Z' });
     expect(evaluate(s, policy()).ready).toBe(true);
   });
+  test('ordinary COMMENTED never satisfies formal approval', () => {
+    const s = snapshot();
+    s.reviews = [{
+      login: 'reviewer-example',
+      state: 'COMMENTED',
+      commit: HEAD,
+      body: `**Reviewed commit:** \`${HEAD}\``,
+      at: '2026-01-02T00:00:00.000Z',
+    }];
+    expect(evaluate(s, policy()).reasons).toContainEqual({ code: 'reviewMissing' });
+  });
   test('blocks an outstanding change request even from another reviewer', () => {
     const s = snapshot(); s.reviews.push({ ...s.reviews[0]!, login: 'another-example', state: 'CHANGES_REQUESTED' });
     expect(evaluate(s, policy()).reasons).toContainEqual({ code: 'changesRequested' });
-  });
-  test('Codex comments need a version statement tied to this head', () => {
-    const s = snapshot(), p = policy(); p.review.kind = 'codex'; s.reviews[0]!.state = 'COMMENTED';
-    expect(evaluate(s, p).ready).toBe(false);
-    s.reviews[0]!.body = `**Reviewed commit:** \`${HEAD.slice(0, 10)}\``;
-    expect(evaluate(s, p).ready).toBe(true);
-    s.reviews[0]!.body = '**Reviewed commit:** `ccccccc`';
-    expect(evaluate(s, p).ready).toBe(false);
-  });
-  test('does not confuse a reaction or malformed marker with a review', () => {
-    expect(reviewedCommit('👍 looks good')).toBeNull();
-    expect(reviewedCommit('**Reviewed commit:** `123`')).toBeNull();
-    const validSummary = [
-      '<!-- codex-pull-request-review-summary -->',
-      `<!-- codex-review-state:v1 {"code_review":{"commit_sha":"${HEAD}","has_any_findings":false,"has_unresolved_findings":false,"status":"completed"},"security_review":{"commit_sha":null,"has_any_findings":null,"has_unresolved_findings":null,"status":null}} -->`,
-      '| 📝 **Code Review** | ✅ **Completed** <relative-time datetime="2026-12-26T00:51:41.467300Z">2026-12-26T00:51:41.467300Z</relative-time> | `' + HEAD.slice(0, 7) + '` | PR opened |',
-    ].join('\n');
-    expect(completedCodexSummary(validSummary)?.sha).toBe(HEAD);
-    expect(completedCodexSummary(validSummary.replace('"has_unresolved_findings":false', '"has_unresolved_findings":true'))).toBeNull();
-    expect(completedCodexSummary(validSummary.replace(':v1 ', ':v2 '))).toBeNull();
   });
   test('counts distinct trusted reviewers', () => {
     const s = snapshot(), p = policy(); p.review.logins.push('second-example'); p.review.minimum = 2;
@@ -54,179 +46,48 @@ describe('review evidence', () => {
     s.reviews.push({ ...s.reviews[0]!, login: 'second-example' });
     expect(evaluate(s, p).ready).toBe(true);
   });
-  test('Gemini mode requires current-head ## Code Review with 0 inline comments and no failure banner', () => {
-    const p = parsePolicy({ ...policy(), review: { kind: 'gemini', logins: ['gemini-code-assist[bot]'], minimum: 1 } });
-    const cleanBody = [
-      '## Code Review',
-      '',
-      'This PR updates quota fallback and rate limit handling. As there are no review comments provided, I have no further feedback to offer.',
-      '',
-      '<sub>**Note:** Security Review did not run due to the size of the PR.</sub>',
-    ].join('\n');
+  test('solo-maintainer policy (minimum: 0, logins: []) still enforces checks, threads, changesRequested, draft, and dependents', () => {
+    const solo = parsePolicy({
+      ...policy(),
+      review: { kind: 'approval', logins: [], minimum: 0 },
+    });
+    const clean = snapshot();
+    clean.reviews = [];
+    expect(evaluate(clean, solo)).toEqual({ ready: true, reasons: [], reviewers: [] });
 
-    const s = snapshot();
-    s.reviews = [{
-      login: 'gemini-code-assist[bot]',
-      state: 'COMMENTED',
-      commit: HEAD,
-      body: cleanBody,
-      at: '2026-01-02T00:00:00.000Z',
-      inlineCommentCount: 0,
-    }];
-    expect(isGeminiReview(cleanBody)).toBe(true);
-    expect(isCleanGeminiReview(s.reviews[0]!)).toBe(true);
-    expect(evaluate(s, p)).toEqual({ ready: true, reasons: [], reviewers: ['gemini-code-assist[bot]'] });
+    const withThread = snapshot();
+    withThread.reviews = [];
+    withThread.threads = [{ id: 'PRRT_1', path: 'src/a.ts', resolved: false }];
+    expect(evaluate(withThread, solo).reasons.map((r) => r.code)).toContain('threads');
+    expect(evaluate(withThread, solo, { purpose: 'review' }).reasons.map((r) => r.code)).toContain('threads');
 
-    // 缺少 inlineCommentCount 時必須 fail closed。
-    const missingCount = snapshot();
-    missingCount.reviews = [{
-      login: 'gemini-code-assist[bot]',
-      state: 'COMMENTED',
-      commit: HEAD,
-      body: cleanBody,
-      at: '2026-01-02T00:00:00.000Z',
-    }];
-    expect(evaluate(missingCount, p).ready).toBe(false);
+    const withCr = snapshot();
+    withCr.reviews = [{ login: 'another-example', state: 'CHANGES_REQUESTED', commit: HEAD, body: 'fix', at: '2026-01-02T00:00:00.000Z' }];
+    expect(evaluate(withCr, solo).reasons.map((r) => r.code)).toContain('changesRequested');
+    expect(evaluate(withCr, solo, { purpose: 'review' }).reasons.map((r) => r.code)).toContain('changesRequested');
 
-    // 即使所有討論串都已結案，若該次審查附帶 inlineCommentCount > 0 仍不可放行。
-    const withInline = snapshot();
-    withInline.threads = [];
-    withInline.reviews = [{
-      login: 'gemini-code-assist[bot]',
-      state: 'COMMENTED',
-      commit: HEAD,
-      body: cleanBody,
-      at: '2026-01-02T00:00:00.000Z',
-      inlineCommentCount: 1,
-    }];
-    expect(evaluate(withInline, p).ready).toBe(false);
+    const missingCheck = snapshot();
+    missingCheck.reviews = [];
+    missingCheck.checks = [];
+    expect(evaluate(missingCheck, solo).reasons.map((r) => r.code)).toContain('checkMissing');
 
-    // 配額耗盡或無法完成審查的訊息不可通過。
-    const quotaError = snapshot();
-    quotaError.reviews = [{
-      login: 'gemini-code-assist[bot]',
-      state: 'COMMENTED',
-      commit: HEAD,
-      body: '## Code Review\n\nYou have reached your daily quota limit. Unable to complete code review.',
-      at: '2026-01-02T00:00:00.000Z',
-      inlineCommentCount: 0,
-    }];
-    expect(evaluate(quotaError, p).ready).toBe(false);
+    const failedCheck = snapshot();
+    failedCheck.reviews = [];
+    failedCheck.checks = [{ name: 'test', state: 'FAILURE', appId: 15368 }];
+    expect(evaluate(failedCheck, solo).reasons.map((r) => r.code)).toContain('checkFailed');
 
-    // 空留言或單純回覆留言不能當成有效審查，但較新的失敗／含行內意見審查必須覆寫同時刻或較早的乾淨審查。
-    const emptyReply = snapshot();
-    emptyReply.reviews = [{
-      login: 'gemini-code-assist[bot]',
-      state: 'COMMENTED',
-      commit: HEAD,
-      body: '',
-      at: '2026-01-02T00:00:00.000Z',
-      inlineCommentCount: 0,
-    }];
-    expect(evaluate(emptyReply, p).ready).toBe(false);
+    const draft = snapshot();
+    draft.reviews = [];
+    draft.draft = true;
+    expect(evaluate(draft, solo).reasons.map((r) => r.code)).toContain('draft');
 
-    const sameTimestampTie = snapshot();
-    sameTimestampTie.reviews = [
-      { ...s.reviews[0]! },
-      { ...s.reviews[0]!, inlineCommentCount: 2 },
-    ];
-    expect(evaluate(sameTimestampTie, p).ready).toBe(false);
-
-    // 較新的無標題失敗／配額審查必須作廢先前的乾淨審查（fail closed）。
-    const newerHeadinglessFailure = snapshot();
-    newerHeadinglessFailure.reviews = [
-      { ...s.reviews[0]! },
-      {
-        login: 'gemini-code-assist[bot]',
-        state: 'COMMENTED',
-        commit: HEAD,
-        body: 'Unable to complete code review.',
-        at: '2026-01-02T00:05:00.000Z',
-        inlineCommentCount: 0,
-      },
-    ];
-    expect(isGeminiFailure('Unable to complete code review.')).toBe(true);
-    expect(evaluate(newerHeadinglessFailure, p).ready).toBe(false);
-
-    const newerHeadinglessQuota = snapshot();
-    newerHeadinglessQuota.reviews = [
-      { ...s.reviews[0]! },
-      {
-        login: 'gemini-code-assist[bot]',
-        state: 'COMMENTED',
-        commit: HEAD,
-        body: 'You have reached your daily quota limit.',
-        at: '2026-01-02T00:05:00.000Z',
-        inlineCommentCount: 0,
-      },
-    ];
-    expect(evaluate(newerHeadinglessQuota, p).ready).toBe(false);
-
-    // 同時刻一筆乾淨審查與一筆無標題失敗審查必須 fail closed。
-    const sameTimestampFailureTie = snapshot();
-    sameTimestampFailureTie.reviews = [
-      { ...s.reviews[0]! },
-      {
-        login: 'gemini-code-assist[bot]',
-        state: 'COMMENTED',
-        commit: HEAD,
-        body: 'Unable to complete code review.',
-        at: '2026-01-02T00:00:00.000Z',
-        inlineCommentCount: 0,
-      },
-    ];
-    expect(evaluate(sameTimestampFailureTie, p).ready).toBe(false);
-
-    // 單純非失敗回覆（無 ## Code Review 且 inlineCommentCount === 0）不得作廢先前乾淨審查。
-    const benignReplyAfterClean = snapshot();
-    benignReplyAfterClean.reviews = [
-      { ...s.reviews[0]! },
-      {
-        login: 'gemini-code-assist[bot]',
-        state: 'COMMENTED',
-        commit: HEAD,
-        body: 'Thanks for the update!',
-        at: '2026-01-02T00:05:00.000Z',
-        inlineCommentCount: 0,
-      },
-    ];
-    expect(evaluate(benignReplyAfterClean, p).ready).toBe(true);
-
-    // 先前失敗審查後，若於更晚時間取得最新乾淨 ## Code Review（0 行內意見），仍可通過。
-    const cleanAfterFailure = snapshot();
-    cleanAfterFailure.reviews = [
-      {
-        login: 'gemini-code-assist[bot]',
-        state: 'COMMENTED',
-        commit: HEAD,
-        body: 'Unable to complete code review.',
-        at: '2026-01-01T23:55:00.000Z',
-        inlineCommentCount: 0,
-      },
-      { ...s.reviews[0]! },
-    ];
-    expect(evaluate(cleanAfterFailure, p).ready).toBe(true);
-
-    // 舊 commit、改過 base 分支、未受信任帳號或作者自審皆不可通過。
-    const staleCommit = snapshot();
-    staleCommit.reviews = [{ ...s.reviews[0]!, commit: 'c'.repeat(40) }];
-    expect(evaluate(staleCommit, p).ready).toBe(false);
-
-    const retargeted = snapshot();
-    retargeted.reviews = [{ ...s.reviews[0]! }];
-    retargeted.lastBaseChange = '2026-01-03T00:00:00.000Z';
-    expect(evaluate(retargeted, p).ready).toBe(false);
-
-    const untrusted = snapshot();
-    untrusted.reviews = [{ ...s.reviews[0]!, login: 'another-bot[bot]' }];
-    expect(evaluate(untrusted, p).ready).toBe(false);
-
-    const selfAuthor = snapshot();
-    selfAuthor.author = 'gemini-code-assist[bot]';
-    selfAuthor.reviews = [{ ...s.reviews[0]! }];
-    expect(evaluate(selfAuthor, p).ready).toBe(false);
+    const dependent = snapshot();
+    dependent.reviews = [];
+    dependent.dependents = [9];
+    expect(evaluate(dependent, solo).reasons.map((r) => r.code)).toContain('dependents');
   });
 });
+
 describe('merge conditions', () => {
   test.each(['PENDING', 'FAILURE', 'NEUTRAL', 'SKIPPED', 'UNKNOWN'])('rejects a %s check', (state) => {
     const s = snapshot(); s.checks[0]!.state = state; expect(evaluate(s, policy()).ready).toBe(false);
@@ -261,18 +122,41 @@ describe('merge conditions', () => {
     expect(evaluate(s, policy(), { purpose: 'review' }).ready).toBe(false);
   });
 });
+
 describe('input boundary', () => {
-  test('rejects misspelled policy and implicit check provenance', () => {
+  test('rejects misspelled policy, removed mergeMethod, removed bot review kinds, and implicit check provenance', () => {
     expect(() => parsePolicy({ ...policy(), requiredCheck: [] })).toThrow();
     expect(() => parsePolicy({ ...policy(), requiredChecks: [{ name: 'test' }] })).toThrow();
+    expect(() => parsePolicy({ ...policy(), mergeMethod: 'squash' })).toThrow('policy.keys');
+    for (const removedKind of ['codex', 'gemini', 'coderabbit', 'claude', 'copilot']) {
+      expect(() => parsePolicy({ ...policy(), review: { kind: removedKind, logins: ['bot-example[bot]'], minimum: 1 } })).toThrow('review.kind');
+    }
+  });
+  test('allows minimum: 0 only with empty logins and rejects non-empty logins with minimum: 0', () => {
+    expect(parsePolicy({ ...policy(), review: { kind: 'approval', logins: [], minimum: 0 } }).review.minimum).toBe(0);
+    expect(() => parsePolicy({ ...policy(), review: { kind: 'approval', logins: ['reviewer-example'], minimum: 0 } })).toThrow(InputError);
+    expect(() => parsePolicy({ ...policy(), review: { kind: 'approval', logins: ['reviewer-example'], minimum: 0 } })).toThrow('review.logins');
+    expect(() => parsePolicy({ ...policy(), review: { kind: 'approval', logins: [], minimum: 1 } })).toThrow('review.minimum');
+    expect(() => parsePolicy({ ...policy(), review: { kind: 'approval', logins: [], minimum: -1 } })).toThrow('review.minimum');
+  });
+  test('repo-root reviewlatch.json dogfooding policy parses cleanly', () => {
+    const parsed = parsePolicy(parseStrictJson(readFileSync('reviewlatch.json', 'utf8'), 'reviewlatch.json'));
+    expect(parsed.baseBranches).toEqual(['main']);
+    expect(parsed.requiredChecks).toEqual([{ name: 'test', appId: 15368 }]);
+    expect(parsed.review).toEqual({ kind: 'approval', logins: [], minimum: 0 });
   });
   test('rejects empty safety requirements and duplicate reviewers', () => {
     expect(() => parsePolicy({ ...policy(), requiredChecks: [] })).toThrow();
     expect(() => parsePolicy({ ...policy(), review: { kind: 'approval', logins: ['Example', 'example'], minimum: 1 } })).toThrow();
   });
-  test('does not treat missing evidence as an empty successful response', () => {
+  test('does not treat missing evidence as an empty successful response or accept legacy inlineCommentCount', () => {
     expect(() => parseSnapshot({ ...snapshot(), threads: undefined })).toThrow();
     expect(() => parseSnapshot({ ...snapshot(), head: 'aaaaaaa' })).toThrow();
+    const base = snapshot();
+    expect(() => parseSnapshot({
+      ...base,
+      reviews: [{ ...base.reviews[0]!, inlineCommentCount: 0 }],
+    })).toThrow('review.keys');
   });
 });
 

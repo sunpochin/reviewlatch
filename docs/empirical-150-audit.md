@@ -32,6 +32,7 @@ No individual repository names, PR numbers, author logins, commit SHAs, or raw c
 - **Known measurement limitations**:
   - GitHub GraphQL `PullRequestReviewThread` does not expose `resolvedAt`, so thread resolution reflects current state rather than exact merge-time state.
   - Baseline JSON records non-`SUCCESS` check names without raw conclusion strings (`SKIPPED` vs `FAILURE` vs `CANCELLED`); baseline check-gap totals therefore overestimate true CI failures until scoped by a per-repo `reviewlatch.json`.
+  - Repositories using **GitHub Merge Queue** may record `SKIPPED` jobs on PR heads or execute required checks only on `merge_group` temporary refs; because collection reads checks from the PR head, `--config` can exclude unrelated `SKIPPED` jobs but cannot recover `merge_group`-only required checks (configuring them still reports `checkMissing`).
   - Baseline mode cannot distinguish intentional maintainer-only direct merges from bypassed peer reviews.
 
 ## 2. Aggregate Findings (2,980 Audited Merged PRs)

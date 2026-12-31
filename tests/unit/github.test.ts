@@ -1,7 +1,7 @@
 /* 檔案用途：驗證分頁、來源與競態；所在層：adapter 測試；主要關聯：github.ts。 */
 import { expect, test } from 'bun:test';
 import { evaluate } from '../../src/gate.ts';
-import { collectSnapshot, OperationError, type Runner } from '../../src/github.ts';
+import { collectMergedHistory, collectSnapshot, OperationError, type Runner } from '../../src/github.ts';
 import { auditHistory } from '../../src/history.ts';
 import { parsePolicy } from '../../src/policy.ts';
 import { InputError, object, UNKNOWN_COMMIT_SHA } from '../../src/model.ts';
@@ -58,30 +58,11 @@ test('a changed head during collection invalidates the snapshot', () => {
   };
   expect(() => collectSnapshot(run, 'example/project', 7, policy())).toThrow('changed');
 });
-test('resolves abbreviated comment SHAs and rejects a different full commit', () => {
-  const s = snapshot(), p = policy(); p.review.kind = 'codex'; s.reviews = [];
-  const fake = fakeGitHub(s);
-  const run: Runner = (args) => {
-    if (args[0]!.includes('/comments?')) return [[{ user: { login: 'reviewer-example' },
-      body: '**Reviewed commit:** `aaaaaaaaaa`', created_at: '2026-01-02T00:00:00Z' }]];
-    if (args[0]!.endsWith('/commits/aaaaaaaaaa')) return { sha: 'aaaaaaaaaa' + 'c'.repeat(30) };
-    return fake.run(args);
-  };
-  expect(collectSnapshot(run, 'example/project', 7, p).reviews).toEqual([]);
-});
-test('collects completed codex v1 summary comment matching head without extra commit API lookup', () => {
-  const s = snapshot(), p = policy(); p.review.kind = 'codex'; s.reviews = [];
-  const fake = fakeGitHub(s);
-  const body = [
-    '<!-- codex-pull-request-review-summary -->',
-    `<!-- codex-review-state:v1 {"code_review":{"commit_sha":"${HEAD}","has_any_findings":false,"has_unresolved_findings":false,"status":"completed"},"security_review":{"commit_sha":null,"has_any_findings":null,"has_unresolved_findings":null,"status":null}} -->`,
-    `| 📝 **Code Review** | ✅ **Completed** <relative-time datetime="2026-12-26T00:51:41.467300Z">2026-12-26T00:51:41.467300Z</relative-time> | \`${HEAD.slice(0, 7)}\` | PR opened |`,
-  ].join('\n');
-  const run: Runner = (args) => {
-    if (args[0]!.includes('/comments?')) return [[{ user: { login: 'reviewer-example' }, body, created_at: '2026-12-26T00:50:00Z' }]];
-    return fake.run(args);
-  };
-  expect(collectSnapshot(run, 'example/project', 7, p).reviews).toHaveLength(1);
+test('collectSnapshot never fetches PR review comments or issue comments', () => {
+  const fake = fakeGitHub(snapshot());
+  collectSnapshot(fake.run, 'example/project', 7, policy());
+  expect(fake.calls.some((a) => a[0]!.includes('/pulls/7/comments?'))).toBe(false);
+  expect(fake.calls.some((a) => a[0]!.includes('/issues/7/comments?'))).toBe(false);
 });
 test('a fork main branch does not make all target-main PRs dependents', () => {
   const s = snapshot(); s.headBranch = 'main'; s.dependents = [7, 8];
@@ -141,21 +122,7 @@ test('null review commit_id fails closed across APPROVED, CHANGES_REQUESTED, and
   };
   expect(evaluate(collectSnapshot(runDismissedNull, 'example/project', 7, policy()), policy()).reasons.map((r) => r.code)).toContain('reviewMissing');
 
-  // 4. codex 模式下，commit_id: null 配上偽造 0000000 標記不可誤判為 staleReview（應維持 unreviewedHead）。
-  const codexSnap = snapshot();
-  codexSnap.state = 'MERGED';
-  codexSnap.reviews = [{
-    login: 'chatgpt-codex-connector[bot]',
-    state: 'COMMENTED',
-    commit: UNKNOWN_COMMIT_SHA,
-    body: '**Reviewed commit:** `0000000`',
-    at: '2026-01-01T00:00:00Z',
-  }];
-  const codexPolicy = policy();
-  codexPolicy.review = { kind: 'codex', logins: ['chatgpt-codex-connector[bot]'], minimum: 1 };
-  expect(auditHistory([codexSnap], codexPolicy).pullRequests[0]?.findings.some((f) => f.code === 'unreviewedHead')).toBe(true);
-
-  // 5. 空字串 commit_id 或全零 headRefOid 仍必須拒絕。
+  // 4. 空字串 commit_id 或全零 headRefOid 仍必須拒絕。
   const runEmptyCommit: Runner = (args) => {
     if (args[0]?.includes('/reviews?')) {
       return [[{ user: { login: 'reviewer' }, state: 'APPROVED', commit_id: '', body: '', submitted_at: '2026-01-01T00:00:00Z' }]];
@@ -168,90 +135,7 @@ test('null review commit_id fails closed across APPROVED, CHANGES_REQUESTED, and
   zeroHead.head = UNKNOWN_COMMIT_SHA;
   expect(() => collectSnapshot(fakeGitHub(zeroHead).run, 'example/project', 7, policy())).toThrow();
 });
-test('gemini mode fetches PR review comments and populates inlineCommentCount per review id', () => {
-  const s = snapshot();
-  const p = { ...policy(), review: { kind: 'gemini' as const, logins: ['gemini-code-assist[bot]'], minimum: 1 } };
-  s.reviews = [
-    { login: 'gemini-code-assist[bot]', state: 'COMMENTED', commit: HEAD, body: '## Code Review\n\nFound an issue.', at: '2026-01-02T00:00:00.000Z' },
-    { login: 'gemini-code-assist[bot]', state: 'COMMENTED', commit: HEAD, body: '## Code Review\n\nNo feedback.', at: '2026-01-02T00:05:00.000Z' },
-  ];
-  const fake = fakeGitHub(s, {
-    reviewComments: [
-      { id: 101, pull_request_review_id: 1, user: { login: 'gemini-code-assist[bot]' } },
-      { id: 102, pull_request_review_id: 1, user: { login: 'gemini-code-assist[bot]' } },
-    ],
-  });
-  const collected = collectSnapshot(fake.run, 'example/project', 7, p);
-  expect(fake.calls.some((a) => a[0]!.includes('/pulls/7/comments?'))).toBe(true);
-  expect(collected.reviews[0]!.inlineCommentCount).toBe(2);
-  expect(collected.reviews[1]!.inlineCommentCount).toBe(0);
-
-  // 非 gemini 模式不應額外請求 /pulls/7/comments?。
-  const approvalFake = fakeGitHub(snapshot());
-  collectSnapshot(approvalFake.run, 'example/project', 7, policy());
-  expect(approvalFake.calls.some((a) => a[0]!.includes('/pulls/7/comments?'))).toBe(false);
-});
-test('gemini mode fails closed when trusted review id or inline comment review id is missing', () => {
-  const s = snapshot();
-  const p = { ...policy(), review: { kind: 'gemini' as const, logins: ['gemini-code-assist[bot]'], minimum: 1 } };
-  s.reviews = [{ login: 'gemini-code-assist[bot]', state: 'COMMENTED', commit: HEAD, body: '## Code Review', at: '2026-01-02T00:00:00.000Z' }];
-
-  const missingReviewIdRun: Runner = (args) => {
-    if (args[0]!.includes('/reviews?')) {
-      return [[{ user: { login: 'gemini-code-assist[bot]' }, state: 'COMMENTED', commit_id: HEAD, body: '## Code Review', submitted_at: '2026-01-02T00:00:00.000Z' }]];
-    }
-    return fakeGitHub(s).run(args);
-  };
-  expect(() => collectSnapshot(missingReviewIdRun, 'example/project', 7, p)).toThrow('github');
-
-  const missingCommentReviewIdFake = fakeGitHub(s, {
-    reviewComments: [{ id: 103, user: { login: 'gemini-code-assist[bot]' } }],
-  });
-  expect(() => collectSnapshot(missingCommentReviewIdFake.run, 'example/project', 7, p)).toThrow('github');
-});
-test('gemini mode invalidates earlier clean review when trusted issue comment reports failure or quota', () => {
-  const p = parsePolicy({ ...policy(), review: { kind: 'gemini', logins: ['gemini-code-assist[bot]'], minimum: 1 } });
-  const s = snapshot();
-  s.reviews = [{
-    login: 'gemini-code-assist[bot]',
-    state: 'COMMENTED',
-    commit: HEAD,
-    body: '## Code Review\n\nNo feedback.',
-    at: '2026-01-02T00:00:00.000Z',
-  }];
-
-  // 來自受信任帳號的較新 issue comment 配額／失敗訊息，必須透過 collectSnapshot + evaluate 作廢先前乾淨審查。
-  const trustedFailureFake = fakeGitHub(s, {
-    issueComments: [{
-      user: { login: 'gemini-code-assist[bot]' },
-      body: 'You have reached your daily quota limit.',
-      created_at: '2026-01-02T00:05:00.000Z',
-      updated_at: '2026-01-02T00:05:00.000Z',
-    }],
-  });
-  const collected = collectSnapshot(trustedFailureFake.run, 'example/project', 7, p);
-  expect(evaluate(collected, p).ready).toBe(false);
-
-  // 非受信任帳號在 issue comment 張貼失敗字眼不得影響審查結果。
-  const untrustedFailureFake = fakeGitHub(s, {
-    issueComments: [{
-      user: { login: 'untrusted-example' },
-      body: 'You have reached your daily quota limit.',
-      created_at: '2026-01-02T00:05:00.000Z',
-    }],
-  });
-  expect(evaluate(collectSnapshot(untrustedFailureFake.run, 'example/project', 7, p), p).ready).toBe(true);
-
-  // 受信任帳號的失敗 issue comment 缺少合法時間戳時必須 fail closed 拋出 github 錯誤。
-  const missingTimeFake = fakeGitHub(s, {
-    issueComments: [{
-      user: { login: 'gemini-code-assist[bot]' },
-      body: 'Unable to complete code review.',
-    }],
-  });
-  expect(() => collectSnapshot(missingTimeFake.run, 'example/project', 7, p)).toThrow('github');
-});
-test('deleted GitHub accounts (review.user: null and comment.user: null) fail closed without colliding or crashing', () => {
+test('deleted GitHub accounts (review.user: null) fail closed without colliding or crashing', () => {
   // 1. 實證審計發現的 review.user: null（已刪除帳號 COMMENTED）不得拋出 invalid: review.user 中斷整張 PR 掃描，
   //    且 APPROVED 亦不可通過 baseline 或 policy 審查門檻。
   const openBase = snapshot();
@@ -304,30 +188,6 @@ test('deleted GitHub accounts (review.user: null and comment.user: null) fail cl
     return fakeGitHub().run(args);
   };
   expect(() => collectSnapshot(runUndefinedUser, 'example/project', 7, policy())).toThrow('review.user');
-
-  // 4. codex 與 gemini 模式下，issue comment 的 comment.user: null 亦應安全跳過（而畸形非 null 仍拒絕）。
-  const botSnap = snapshot();
-  botSnap.reviews = [{ login: 'gemini-code-assist[bot]', state: 'COMMENTED', commit: HEAD, body: '## Code Review\n\nNo feedback.', at: '2026-01-02T00:00:00.000Z' }];
-  const geminiPolicy = parsePolicy({ ...policy(), review: { kind: 'gemini', logins: ['gemini-code-assist[bot]'], minimum: 1 } });
-  const geminiNullIssueComment = fakeGitHub(botSnap, {
-    issueComments: [{ user: null, body: 'deleted account comment', created_at: '2026-01-02T00:01:00.000Z' }],
-  });
-  expect(evaluate(collectSnapshot(geminiNullIssueComment.run, 'example/project', 7, geminiPolicy), geminiPolicy).ready).toBe(true);
-
-  const codexSnap = snapshot();
-  codexSnap.reviews = [];
-  const codexPolicy = parsePolicy({ ...policy(), review: { kind: 'codex', logins: ['reviewer-example'], minimum: 1 } });
-  const codexNullIssueComment = fakeGitHub(codexSnap, {
-    issueComments: [
-      { user: null, body: 'deleted account comment', created_at: '2026-01-02T00:01:00.000Z' },
-      { user: { login: 'reviewer-example' }, body: `**Reviewed commit:** \`${HEAD.slice(0, 10)}\``, created_at: '2026-01-02T00:02:00.000Z' },
-    ],
-  });
-  const runCodex = (args: string[]) => {
-    if (args[0]?.endsWith(`/commits/${HEAD.slice(0, 10)}`)) return { sha: HEAD };
-    return codexNullIssueComment.run(args);
-  };
-  expect(evaluate(collectSnapshot(runCodex, 'example/project', 7, codexPolicy), codexPolicy).ready).toBe(true);
 });
 test('GraphQL response with own errors: null fails closed with OperationError(github)', () => {
   const fake = fakeGitHub();
@@ -363,7 +223,7 @@ test('duplicate node IDs across paginated reviewThreads fail closed', () => {
   expect(() => collectSnapshot(run, 'example/project', 7, policy())).toThrow(OperationError);
 });
 
-test('mismatched nameWithOwner, mismatched check_runs head_sha, or short total_count fails closed', () => {
+test('mismatched nameWithOwner throws repoMismatch with canonical name while malformed non-ASCII throws github', () => {
   const fakeRepo = fakeGitHub();
   const wrongRepo: Runner = (args) => {
     const resp = fakeRepo.run(args);
@@ -373,7 +233,88 @@ test('mismatched nameWithOwner, mismatched check_runs head_sha, or short total_c
     }
     return resp;
   };
-  expect(() => collectSnapshot(wrongRepo, 'example/project', 7, policy())).toThrow(OperationError);
+  try {
+    collectSnapshot(wrongRepo, 'example/project', 7, policy());
+    throw new Error('expected repoMismatch');
+  } catch (error) {
+    if (!(error instanceof OperationError)) throw error;
+    expect(error.code).toBe('repoMismatch');
+    expect(error.detail).toBe('other/repo');
+  }
+
+  try {
+    collectMergedHistory(() => ({
+      data: { repository: { nameWithOwner: 'moved/repo', pullRequests: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } },
+    }), 'example/project');
+    throw new Error('expected repoMismatch');
+  } catch (error) {
+    if (!(error instanceof OperationError)) throw error;
+    expect(error.code).toBe('repoMismatch');
+    expect(error.detail).toBe('moved/repo');
+  }
+
+  const fakeKelvin = fakeGitHub();
+  const kelvinRepo: Runner = (args) => {
+    const resp = fakeKelvin.run(args);
+    if (args.some((a) => a.includes('nameWithOwner'))) {
+      const data = object(object(resp).data);
+      object(data.repository).nameWithOwner = 'example/proje\u212at';
+    }
+    return resp;
+  };
+  try {
+    collectSnapshot(kelvinRepo, 'example/project', 7, policy());
+    throw new Error('expected github');
+  } catch (error) {
+    if (!(error instanceof OperationError)) throw error;
+    expect(error.code).toBe('github');
+    expect(error.detail).toBeUndefined();
+  }
+
+  // 畸形純 ASCII nameWithOwner（非 OWNER/REPO 結構）仍須歸類為 github，不得誤報 repoMismatch 並回顯非法名稱。
+  for (const malformed of ['invalid', '/', 'org/repo/extra', '../foo']) {
+    const fakeBad = fakeGitHub();
+    const badRepo: Runner = (args) => {
+      const resp = fakeBad.run(args);
+      if (args.some((a) => a.includes('nameWithOwner'))) {
+        const data = object(object(resp).data);
+        object(data.repository).nameWithOwner = malformed;
+      }
+      return resp;
+    };
+    try {
+      collectSnapshot(badRepo, 'example/project', 7, policy());
+      throw new Error(`expected github for ${malformed}`);
+    } catch (error) {
+      if (!(error instanceof OperationError)) throw error;
+      expect(error.code).toBe('github');
+      expect(error.detail).toBeUndefined();
+    }
+  }
+
+  // 初始 readRevision 符合後，分頁 connection() 途中若回傳不同 canonical nameWithOwner 也須拋出 repoMismatch。
+  let connectionHit = false;
+  const fakeConn = fakeGitHub({ ...snapshot(), repository: 'org-old/app' });
+  const mismatchConn: Runner = (args) => {
+    const resp = fakeConn.run(args);
+    if (args.some((a) => a.includes('reviewThreads('))) {
+      connectionHit = true;
+      const data = object(object(resp).data);
+      object(data.repository).nameWithOwner = 'org-new/app';
+    }
+    return resp;
+  };
+  try {
+    collectSnapshot(mismatchConn, 'org-old/app', 7, policy());
+    throw new Error('expected repoMismatch from connection');
+  } catch (error) {
+    if (!(error instanceof OperationError)) throw error;
+    expect(connectionHit).toBe(true);
+    expect(error.code).toBe('repoMismatch');
+    expect(error.detail).toBe('org-new/app');
+  }
+
+  expect(() => collectSnapshot(fakeGitHub().run, 'example/project', 7, { ...policy(), review: { kind: 'approval', logins: ['a'], minimum: 0 } })).toThrow(InputError);
 
   const fakeSha = fakeGitHub();
   const wrongCheckSha: Runner = (args) =>

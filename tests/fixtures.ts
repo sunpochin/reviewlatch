@@ -10,7 +10,7 @@ export const BASE = 'b'.repeat(40);
 export function policy(): Policy {
   return { schemaVersion: 1, baseBranches: ['main'], releaseBranches: [],
     requiredChecks: [{ name: 'test', appId: 15368 }],
-    review: { kind: 'approval', logins: ['reviewer-example'], minimum: 1 }, mergeMethod: 'squash' };
+    review: { kind: 'approval', logins: ['reviewer-example'], minimum: 1 } };
 }
 export function snapshot(): Snapshot {
   return { schemaVersion: 1, repository: 'example/project', number: 7, author: 'author-example',
@@ -25,10 +25,7 @@ export function revision(s = snapshot()) {
     headRefOid: s.head, headRefName: s.headBranch, baseRefOid: s.base, baseRefName: s.baseBranch,
     mergeable: s.mergeable, mergeStateStatus: s.mergeState };
 }
-export function fakeGitHub(
-  s = snapshot(),
-  options: { reviewComments?: Record<string, unknown>[]; issueComments?: Record<string, unknown>[] } = {},
-): { run: Runner; calls: string[][] } {
+export function fakeGitHub(s = snapshot()): { run: Runner; calls: string[][] } {
   const calls: string[][] = [];
   const run: Runner = (args) => {
     calls.push(args);
@@ -44,12 +41,9 @@ export function fakeGitHub(
       return { data: { repository: { nameWithOwner: s.repository, pullRequest: revision(s) } } };
     }
     if (endpoint.includes('/reviews?')) return [s.reviews.map((r, idx) => ({ id: idx + 1, user: { login: r.login }, state: r.state, commit_id: r.commit, body: r.body, submitted_at: r.at }))];
-    if (endpoint.includes(`/pulls/${s.number}/comments?`)) return [options.reviewComments ?? []];
-    if (endpoint.includes('/comments?')) return [options.issueComments ?? []];
     if (endpoint.includes('/check-runs?')) return [{ check_runs: s.checks.filter((c) => c.appId !== null).map((c) => ({ name: c.name, status: 'completed', conclusion: c.state.toLowerCase(), app: { id: c.appId } })) }];
     if (endpoint.includes('/statuses?')) return [s.checks.filter((c) => c.appId === null).map((c) => ({ context: c.name, state: c.state.toLowerCase() }))];
     if (endpoint.includes('/pulls?')) return [s.dependents.map((number) => ({ number }))];
-    if (endpoint.includes('/statuses/') && args.includes('POST')) return {};
     throw new Error(`Unexpected test endpoint: ${endpoint}`);
   };
   return { run, calls };

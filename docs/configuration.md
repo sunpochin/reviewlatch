@@ -9,12 +9,16 @@ Use [the example](../examples/reviewlatch.json) as a starting point. JSON does n
 | `baseBranches` | Nonempty allowlist of branches this tool may consider. |
 | `releaseBranches` | Subset requiring `--release` for merge readiness; may be empty. |
 | `requiredChecks` | Nonempty list of `{ "name": "test", "appId": 15368 }`. Use the actual check name and app ID from your repository. |
-| `review.kind` | `approval` for formal GitHub approvals. *(Legacy bot modes `codex`, `gemini`, `coderabbit`, `claude`, and `copilot` remain frozen pending removal in #58.)* |
-| `review.logins` | Trusted GitHub logins, case-insensitive. PR authors cannot count as their own reviewer. |
-| `review.minimum` | Number of distinct trusted reviewers, at least one. |
-| `mergeMethod` | `merge`, `squash`, or `rebase` *(retained for schemaVersion 1 compatibility; scheduled for simplification in #58)*. |
+| `review.kind` | Must be `approval` (formal GitHub reviews only; legacy bot prose parsers were removed in #58). |
+| `review.logins` | Trusted GitHub logins, case-insensitive. PR authors cannot count as their own reviewer. Must be `[]` when `review.minimum` is `0`. |
+| `review.minimum` | Number of distinct trusted approvals required (`0` for solo-maintainer + AI mode, or `>= 1` up to `review.logins.length` for team mode). |
 
-Unknown policy keys and missing fields are errors. `requiredChecks[].appId` must be an explicit positive integer or `null`. An integer pins the app; `null` intentionally accepts any producer with that name, including classic commit statuses. Prefer pinned apps. Duplicate matching results must all succeed. `reviewlatch/` contexts cannot be configured as required checks inside this policy.
+Unknown policy keys (including the removed `mergeMethod` field) and missing fields are errors. `requiredChecks[].appId` must be an explicit positive integer or `null`. An integer pins the app; `null` intentionally accepts any producer with that name, including classic commit statuses. Prefer pinned apps. Duplicate matching results must all succeed. `reviewlatch/` contexts cannot be configured as required checks inside this policy.
+
+### Team Mode vs Solo-Maintainer + AI Mode
+
+- **Team mode** ([examples/reviewlatch.json](../examples/reviewlatch.json)): set `review.minimum >= 1` with explicit `review.logins`. At least that many distinct non-author trusted reviewers must formally approve the exact current head after any base-branch retarget.
+- **Solo-maintainer + AI mode** ([reviewlatch.json](../reviewlatch.json)): set `review.minimum: 0` with `review.logins: []` (any non-empty `logins` list with `minimum: 0` fails closed with `InputError('review.logins')`). This disables peer-approval count while still enforcing pinned `requiredChecks`, zero unresolved review threads, zero outstanding `CHANGES_REQUESTED`, `MERGEABLE` / `CLEAN`, dependent PR blocking, and before/after revision stability.
 
 `approval` uses the review's `commit_id`, state, author, and submission time. Ordinary later comments do not revoke an approval. A later dismissal or change request does. Retargeting the PR invalidates all earlier evidence, including retargeting away and back.
 
@@ -32,7 +36,9 @@ All commands are **strictly read-only** and emit **English-only** diagnostics (o
 | `gate NUMBER` | Complete live snapshot, review-only decision | None |
 | `audit-history (--snapshots FILE \| --repo OWNER/REPO [--limit N])` | Offline merged bundle or recent merged live PRs (`1..50`, default `20`; scans up to 2,000 updated merged PRs before failing closed) | None |
 
-In baseline mode (without `--config`), `audit-history` treats every non-`SUCCESS` check (including `SKIPPED`, `NEUTRAL`, and `PENDING`) as a gap; pass `--config` to narrow evaluation to your repository's `requiredChecks`.
+In baseline mode (without `--config`), `audit-history` treats every non-`SUCCESS` check (including `SKIPPED`, `NEUTRAL`, and `PENDING`) as a gap; pass `--config` to narrow evaluation to your repository's `requiredChecks`. Known limitation: repositories using **GitHub Merge Queue** often emit `SKIPPED` jobs on PR heads or execute required suites only on temporary `merge_group` refs. Because collection reads checks from the PR head, `--config` can exclude unrelated `SKIPPED` jobs, but **cannot** recover required check results that run exclusively on `merge_group` (configuring such a suite still produces `checkMissing`).
+
+If GitHub returns a canonical `nameWithOwner` that differs from `--repo` (for example, after a repository rename or transfer), ReviewLatch fails closed with exit `2` and error code `repoMismatch` showing the canonical name rather than following redirects silently.
 
 `--release` applies to `check` and `status`. It declares that release authorization already exists; it does not obtain or authenticate that authorization. Exit `0`: selected check passed; `1`: blocked or gaps found; `2`: invalid input or API error. A `gate` success is not the same as full merge readiness.
 

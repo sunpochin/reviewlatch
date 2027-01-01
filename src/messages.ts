@@ -1,6 +1,7 @@
 /*
 檔案用途：集中純英文 CLI 訊息；所在層：呈現層；主要關聯：cli.ts、gate.ts、history.ts。
 */
+import type { EvidenceReasonCode } from './evidence.ts';
 import type { ReasonCode } from './gate.ts';
 import type { HistoryFindingCode } from './history.ts';
 
@@ -13,6 +14,13 @@ const messages = {
   github: 'GitHub could not be read. Check gh authentication, network and repository permissions.',
   repoMismatch: 'Repository nameWithOwner does not match --repo (renamed or transferred); update --repo to the canonical repository',
   changed: 'The revision changed during verification. Inspect the PR before trying again.',
+  git: 'Local git state could not be read. Verify git is installed and the directory is a repository with a valid HEAD commit.',
+  dirtyTree: 'Working tree is not clean; commit or discard changes before verifying execution evidence.',
+  headMismatch: 'Execution evidence HEAD commit does not match the current HEAD.',
+  evidenceMissing: 'Execution evidence file is missing.',
+  commandMissing: 'A required execution command is missing from evidence.',
+  commandMismatch: 'Recorded execution command does not match the policy command.',
+  commandFailed: 'A required execution command exited non-zero.',
   closed: 'The PR is not open.',
   draft: 'The PR is a draft.',
   base: 'The target branch is not allowed.',
@@ -47,12 +55,13 @@ const messages = {
     '  status N --repo OWNER/REPO --config FILE [--release] [--json]',
     '  threads N --repo OWNER/REPO --config FILE [--json]',
     '  gate N --repo OWNER/REPO --config FILE [--json]',
+    '  evidence (--evidence FILE [--cwd DIR] | --snapshot FILE | N --repo OWNER/REPO) --config FILE [--json]',
     '  audit-history (--snapshots FILE | --repo OWNER/REPO [--limit N]) [--config FILE] [--json]',
     'Exit codes: 0 ready/clean, 1 blocked/gaps, 2 invalid input or API error.',
     'ReviewLatch never mutates GitHub. For an authorized merge after status exits 0:',
     '  gh pr merge <N> --repo OWNER/REPO --match-head-commit <FULL_40_CHAR_SHA>',
   ].join('\n'),
-} satisfies Record<string | ReasonCode | HistoryFindingCode, string>;
+} satisfies Record<string | ReasonCode | EvidenceReasonCode | HistoryFindingCode, string>;
 
 export type MessageKey = keyof typeof messages;
 

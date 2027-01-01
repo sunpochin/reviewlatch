@@ -73,6 +73,7 @@ The ready example exits `0`; the stale-review and sample history-audit examples 
 | Reviewed revision | In team mode (`review.minimum >= 1`), trusted non-author formal `APPROVED` reviews must cover the exact current head; retargeting invalidates earlier reviews. In solo-maintainer mode (`review.minimum: 0`, `review.logins: []`), approval count is skipped while all other latches remain enforced. |
 | Review feedback | Unresolved threads and outstanding changes-requested reviews block readiness. |
 | Required CI | Every configured check must succeed; checks can be pinned to a GitHub App ID. Missing, skipped, neutral, or unknown results block. |
+| Execution evidence | `evidence` deterministically binds local test/build runs to exact current `HEAD` + clean working tree (`git status --porcelain === ""`), or verifies GitHub Check Runs on PR `HEAD`, failing closed (`exit 1`) with the exact trusted policy command(s) to re-run. |
 | Merge readiness | PR must be open, ready for review, on an allowed base, conflict-free, and reported `CLEAN` by GitHub. |
 | Release boundary | Configured release branches require an explicit `--release` declaration of prior authorization. |
 | Dependent PRs | Open PRs targeting this PR's branch block readiness. ReviewLatch never retargets or deletes branches. |
@@ -107,6 +108,8 @@ Copy `examples/reviewlatch.json` for team approvals (`review.minimum >= 1`), or 
 bun src/cli.ts status 42 --repo OWNER/REPO --config /trusted/reviewlatch.json
 bun src/cli.ts threads 42 --repo OWNER/REPO --config /trusted/reviewlatch.json
 bun src/cli.ts gate 42 --repo OWNER/REPO --config /trusted/reviewlatch.json
+bun src/cli.ts evidence 42 --repo OWNER/REPO --config /trusted/reviewlatch.json --json
+bun src/cli.ts evidence --evidence /tmp/evidence.json --config /trusted/reviewlatch.json --json
 
 # Only after status exits 0 and explicit user authorization:
 gh pr merge 42 --repo OWNER/REPO --match-head-commit FULL_40_CHARACTER_HEAD_SHA

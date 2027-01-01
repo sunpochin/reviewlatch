@@ -771,7 +771,7 @@ test('CLI audit-history returns 0 when all merged PRs are clean and rejects inva
 });
 
 test('architectural contract: pure core modules reachable from src/index.ts perform zero I/O', () => {
-  const pureFiles = ['index.ts', 'model.ts', 'policy.ts', 'checks.ts', 'readiness.ts', 'gate.ts', 'history.ts', 'remediation.ts'];
+  const pureFiles = ['index.ts', 'model.ts', 'policy.ts', 'checks.ts', 'readiness.ts', 'gate.ts', 'history.ts', 'remediation.ts', 'evidence.ts'];
   const allowedTargets = new Set(pureFiles.map((f) => `./${f}`));
 
   for (const file of pureFiles) {

@@ -3,11 +3,12 @@
 主要關聯：model.ts、gate.ts、cli.ts、index.ts、tests/unit/remediation.test.ts。
 */
 import type { Decision, ReasonCode } from './gate.ts';
+import type { EvidenceReasonCode } from './evidence.ts';
 import { repository, sha, UNKNOWN_COMMIT_SHA, type Snapshot } from './model.ts';
 
 export type EvidenceStatus = 'complete' | 'incomplete' | 'stale' | 'unavailable';
-export type ErrorRemediationCode = 'github' | 'changed' | 'repoMismatch' | 'invalid' | 'error';
-export type RemediationCode = ReasonCode | 'ready' | ErrorRemediationCode;
+export type ErrorRemediationCode = 'github' | 'changed' | 'repoMismatch' | 'git' | 'invalid' | 'error';
+export type RemediationCode = ReasonCode | EvidenceReasonCode | 'ready' | ErrorRemediationCode;
 
 export type Remediation = {
   code: RemediationCode;
@@ -191,6 +192,8 @@ export function buildErrorRemediation(code: ErrorRemediationCode, detail?: strin
         ...base,
       };
     }
+    case 'git':
+      return { code, retryable: false, evidenceStatus: 'unavailable', safeNextAction: 'Verify git is installed and run ReviewLatch inside a git repository with a valid HEAD commit.', suggestedCommand: 'git status --short', ...base };
     case 'invalid':
       return { code, retryable: false, evidenceStatus: 'unavailable', safeNextAction: 'Fix the invalid CLI flags, policy file, or snapshot input using the documented contract.', suggestedCommand: 'reviewlatch --help', ...base };
     case 'error':

@@ -73,6 +73,16 @@ OUT=$(reviewlatch status "$PR" --repo "$REPO" --config "$CONFIG" --json) || {
 # Read remediation.suggestedCommand; only execute gh pr merge after explicit user authorization.
 ```
 
+### Local HEAD-bound Execution Evidence hook
+
+Gate local pushes or agent completion on fresh test/build execution bound to exact `HEAD` and a clean working tree (`git status --porcelain === ""`). Store the evidence JSON outside tracked files (e.g., `.git/reviewlatch-evidence.json` or `/tmp/...`); ReviewLatch only reads it:
+
+```sh
+# 1. Your test runner writes .git/reviewlatch-evidence.json (schemaVersion: 1, head, workingTreeClean, runs)
+# 2. Strictly read-only gate (exits 1 with remediation.suggestedCommand if files changed, SHA drifted, or any run failed):
+reviewlatch evidence --config /trusted/reviewlatch.json --evidence .git/reviewlatch-evidence.json --json
+```
+
 ### Read-only GitHub Actions check
 
 Note: `action.yml` runs `gate` (review freshness + unresolved threads only), not full `status`. Check out the default branch with `persist-credentials: false` so untrusted PR code never runs with repository tokens:

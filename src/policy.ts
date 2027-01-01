@@ -2,7 +2,7 @@
 檔案用途：把專案政策與通用判斷分離；所在層：設定邊界。
 主要關聯：gate.ts、reviewlatch.json、docs/configuration.md。
 */
-import { array, ASCII_LOGIN_RE, assertOwnKeys, InputError, integer, isReviewLatchCheckName, nonBlankString, object } from './model.ts';
+import { array, ASCII_LOGIN_RE, assertOwnKeys, hasInvisibleChars, InputError, integer, isReviewLatchCheckName, nonBlankString, object } from './model.ts';
 
 export type ReviewKind = 'approval';
 // 僅允許結構化的正式 GitHub 審查（approval），移除脆性 bot 純文字解析模式。
@@ -10,13 +10,36 @@ function parseReviewKind(value: unknown): ReviewKind | null {
   return value === 'approval' ? 'approval' : null;
 }
 
+export type RequiredCheck = {
+  name: string;
+  appId: number | null;
+  command?: string;
+};
+
+export type ExecutionCommand = {
+  name: string;
+  command: string;
+};
+
+export type ExecutionPolicy = {
+  commands: ExecutionCommand[];
+};
+
 export type Policy = {
   schemaVersion: 1;
   baseBranches: string[];
   releaseBranches: string[];
-  requiredChecks: { name: string; appId: number | null }[];
+  requiredChecks: RequiredCheck[];
   review: { kind: ReviewKind; logins: string[]; minimum: number };
+  execution?: ExecutionPolicy;
 };
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f-\u009f]/;
+function safeCommand(value: unknown, field: string): string {
+  const cmd = nonBlankString(value, field);
+  // 拒絕控制字元與隱形字元，防止修復建議輸出夾帶換行或終端機控制碼。
+  if (CONTROL_CHAR_RE.test(cmd) || hasInvisibleChars(cmd)) throw new InputError(field);
+  return cmd;
+}
 function strings(value: unknown, field: string): string[] {
   const result = array(value, field).map((v) => nonBlankString(v, field));
   if (new Set(result).size !== result.length) throw new InputError(field);
@@ -28,21 +51,24 @@ function keys(value: Record<string, unknown>, allowed: string[], field: string):
 }
 export function parsePolicy(value: unknown): Policy {
   const v = object(value, 'policy');
-  keys(v, ['schemaVersion', 'baseBranches', 'releaseBranches', 'requiredChecks', 'review'], 'policy.keys');
+  keys(v, ['schemaVersion', 'baseBranches', 'releaseBranches', 'requiredChecks', 'review', 'execution'], 'policy.keys');
   if (v.schemaVersion !== 1) throw new InputError('policy.schemaVersion');
   const baseBranches = strings(v.baseBranches, 'baseBranches');
   const releaseBranches = strings(v.releaseBranches, 'releaseBranches');
   if (!baseBranches.length || releaseBranches.some((b) => !baseBranches.includes(b))) throw new InputError('baseBranches');
   const seenChecks = new Set<string>();
-  const requiredChecks = array(v.requiredChecks, 'requiredChecks').map((item) => {
+  const requiredChecks = array(v.requiredChecks, 'requiredChecks').map((item): RequiredCheck => {
     const c = object(item, 'requiredCheck');
-    keys(c, ['name', 'appId'], 'requiredCheck.keys');
+    keys(c, ['name', 'appId', 'command'], 'requiredCheck.keys');
     const name = nonBlankString(c.name, 'requiredCheck.name');
     if (isReviewLatchCheckName(name)) throw new InputError('requiredCheck.recursion');
     const appId = c.appId === null ? null : integer(c.appId, 'requiredCheck.appId');
     const dedupKey = `${name}\0${appId ?? 'null'}`;
     if (seenChecks.has(dedupKey)) throw new InputError('requiredChecks');
     seenChecks.add(dedupKey);
+    if (c.command !== undefined) {
+      return { name, appId, command: safeCommand(c.command, 'requiredCheck.command') };
+    }
     return { name, appId };
   });
   if (!requiredChecks.length) throw new InputError('requiredChecks');
@@ -59,6 +85,29 @@ export function parsePolicy(value: unknown): Policy {
   // 禁止在 minimum 為 0（單人維護者模式）時仍列出 logins，避免誤以為有審核門檻卻實際關閉。
   if (minimum === 0 && logins.length > 0) throw new InputError('review.logins');
   if (minimum > logins.length) throw new InputError('review.minimum');
-  return { schemaVersion: 1, baseBranches, releaseBranches, requiredChecks,
-    review: { kind, logins, minimum } };
+  let execution: ExecutionPolicy | undefined;
+  if (v.execution !== undefined) {
+    const e = object(v.execution, 'execution');
+    keys(e, ['commands'], 'execution.keys');
+    const seenCommands = new Set<string>();
+    const commands = array(e.commands, 'execution.commands').map((item): ExecutionCommand => {
+      const cmd = object(item, 'execution.command');
+      keys(cmd, ['name', 'command'], 'execution.command.keys');
+      const name = nonBlankString(cmd.name, 'execution.command.name');
+      if (CONTROL_CHAR_RE.test(name) || hasInvisibleChars(name)) throw new InputError('execution.command.name');
+      if (seenCommands.has(name)) throw new InputError('execution.commands');
+      seenCommands.add(name);
+      return { name, command: safeCommand(cmd.command, 'execution.command.command') };
+    });
+    if (!commands.length) throw new InputError('execution.commands');
+    execution = { commands };
+  }
+  return {
+    schemaVersion: 1,
+    baseBranches,
+    releaseBranches,
+    requiredChecks,
+    review: { kind, logins, minimum },
+    ...(execution ? { execution } : {}),
+  };
 }

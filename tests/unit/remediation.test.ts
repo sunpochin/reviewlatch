@@ -150,11 +150,12 @@ test('never interpolates unvalidated branch names or malformed target fields int
   }
 });
 
-test('handles all 5 ErrorRemediationCode values and validates repoMismatch canonical repo', () => {
+test('handles all 6 ErrorRemediationCode values and validates repoMismatch canonical repo', () => {
   const expected: Array<[ErrorRemediationCode, boolean, EvidenceStatus, string]> = [
     ['github', true, 'unavailable', 'gh auth status'],
     ['changed', true, 'stale', 'reviewlatch status <PR> --repo <OWNER/REPO> --config <CONFIG> --json'],
     ['repoMismatch', false, 'unavailable', 'reviewlatch status <PR> --repo new-org/new-repo --config <CONFIG> --json'],
+    ['git', false, 'unavailable', 'git status --short'],
     ['invalid', false, 'unavailable', 'reviewlatch --help'],
     ['error', false, 'unavailable', 'reviewlatch --help'],
   ];

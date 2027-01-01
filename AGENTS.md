@@ -33,7 +33,7 @@ Before adding any file, subcommand, flag, policy field, or more than 100 lines, 
 ## 4. Engineering Invariants
 
 - Read `TECHNICAL.md` and only the relevant module before editing.
-- Preserve two-layer isolation: pure zero-I/O decision core (`src/index.ts`, `src/model.ts`, `src/policy.ts`, `src/checks.ts`, `src/readiness.ts`, `src/gate.ts`, `src/history.ts`, `src/remediation.ts`) vs read-only GitHub adapter (`src/github.ts`) and read-only CLI (`src/cli.ts`, `src/bin.ts`, `src/messages.ts`).
+- Preserve two-layer isolation: pure zero-I/O decision core (`src/index.ts`, `src/model.ts`, `src/policy.ts`, `src/checks.ts`, `src/readiness.ts`, `src/gate.ts`, `src/history.ts`, `src/remediation.ts`, `src/evidence.ts`) vs read-only GitHub adapter (`src/github.ts`) and read-only CLI (`src/cli.ts`, `src/bin.ts`, `src/messages.ts`).
 - Fail closed on missing, malformed, or drifting evidence (`exit 1` blocked, `exit 2` error); never add silent waivers.
 - Use fictitious identities and synthetic data only in tests; never copy private project names, history, operational identifiers, tokens, or real snapshots.
 - Explain non-obvious rationale with Traditional Chinese comments. Human-maintained files start with a `檔案用途：` navigation header in lines 1–5 (strict JSON and standard license text are exempt).

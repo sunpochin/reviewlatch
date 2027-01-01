@@ -88,7 +88,7 @@ test('--help outputs English read-only commands without removed commands or flag
   const helpOut: string[] = [];
   expect(main(['--help'], undefined, (s) => helpOut.push(s))).toBe(0);
   const help = helpOut.join('\n');
-  for (const cmd of ['check', 'status', 'threads', 'gate', 'audit-history']) {
+  for (const cmd of ['check', 'status', 'threads', 'gate', 'evidence', 'audit-history']) {
     expect(help).toContain(cmd);
   }
   expect(help).toContain('gh pr merge');

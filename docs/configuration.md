@@ -8,7 +8,8 @@ Use [the example](../examples/reviewlatch.json) as a starting point. JSON does n
 | `schemaVersion` | Must be `1`. |
 | `baseBranches` | Nonempty allowlist of branches this tool may consider. |
 | `releaseBranches` | Subset requiring `--release` for merge readiness; may be empty. |
-| `requiredChecks` | Nonempty list of `{ "name": "test", "appId": 15368 }`. Use the actual check name and app ID from your repository. |
+| `requiredChecks` | Nonempty list of `{ "name": "test", "appId": 15368 }` (with optional `"command": "bun run test"` for exact re-run remediation). Use the actual check name and app ID from your repository. |
+| `execution` | Optional `{ "commands": [{ "name": "test", "command": "bun run test" }] }` defining required local verification commands for `reviewlatch evidence --evidence FILE`. When omitted, `evidence` local mode falls back to `requiredChecks` entries that specify `command`. |
 | `review.kind` | Must be `approval` (formal GitHub reviews only; legacy bot prose parsers were removed in #58). |
 | `review.logins` | Trusted GitHub logins, case-insensitive. PR authors cannot count as their own reviewer. Must be `[]` when `review.minimum` is `0`. |
 | `review.minimum` | Number of distinct trusted approvals required (`0` for solo-maintainer + AI mode, or `>= 1` up to `review.logins.length` for team mode). |
@@ -34,6 +35,7 @@ All commands are **strictly read-only** and emit **English-only** diagnostics (o
 | `status NUMBER` | Complete live snapshot, full merge policy | None |
 | `threads NUMBER` | Complete live snapshot, prints unresolved threads | None |
 | `gate NUMBER` | Complete live snapshot, review-only decision | None |
+| `evidence (--evidence FILE [--cwd DIR] \| --snapshot FILE \| NUMBER --repo OWNER/REPO)` | Local HEAD + `git status --porcelain` + evidence JSON, or PR HEAD GitHub Check Runs | None |
 | `audit-history (--snapshots FILE \| --repo OWNER/REPO [--limit N])` | Offline merged bundle or recent merged live PRs (`1..50`, default `20`; scans up to 2,000 updated merged PRs before failing closed) | None |
 
 In baseline mode (without `--config`), `audit-history` treats every non-`SUCCESS` check (including `SKIPPED`, `NEUTRAL`, and `PENDING`) as a gap; pass `--config` to narrow evaluation to your repository's `requiredChecks`. Known limitation: repositories using **GitHub Merge Queue** often emit `SKIPPED` jobs on PR heads or execute required suites only on temporary `merge_group` refs. Because collection reads checks from the PR head, `--config` can exclude unrelated `SKIPPED` jobs, but **cannot** recover required check results that run exclusively on `merge_group` (configuring such a suite still produces `checkMissing`).
@@ -65,3 +67,23 @@ The JSON output can contain review bodies and repository metadata. Store it with
 | `unresolvedThreadIds` | `string[]` | Deduplicated, sorted IDs of unresolved review threads. |
 
 In `gate --json` (`purpose: 'review'`) and `threads --json`, `ready === true` emits a `reviewlatch status ...` follow-up instead of `gh pr merge` because review/thread checks alone are not full merge readiness. `audit-history --json` remains a multi-PR historical report without a single-PR `remediation` block.
+
+### HEAD-bound Execution Evidence Gate (`evidence`)
+
+`reviewlatch evidence` verifies runtime execution evidence strictly read-only without PKI/HMAC theater or writing host state:
+
+- **Local mode** (`--evidence FILE [--cwd DIR]`): reads `git rev-parse --verify HEAD^{commit}` and `git status --porcelain` before and after reading the evidence JSON (failing with exit `2` / `changed` on drift, or `git` if not inside a valid git repository). Fails closed with exit `1` and actionable remediation naming the exact trusted policy command(s) on missing file (`evidenceMissing`), dirty working tree (`dirtyTree`), SHA mismatch (`headMismatch`), missing command (`commandMissing`), mismatched command string (`commandMismatch`), or non-zero exit code (`commandFailed`). Store local evidence files outside the tracked tree (for example `/tmp/...`, `.git/...`, or a `.gitignore`d path) so the file itself does not dirty `git status --porcelain`.
+- **CI mode** (`<PR> --repo OWNER/REPO` or `--snapshot FILE`): verifies `policy.requiredChecks` on exact PR `HEAD`. When `requiredChecks[].command` or a matching `execution.commands[]` entry is configured, `remediation.suggestedCommand` names the exact command(s) to reproduce/re-run locally. Ready CI evidence directs to `reviewlatch status ...` (never `gh pr merge`).
+
+Local evidence JSON schema (`schemaVersion: 1`):
+
+```json
+{
+  "schemaVersion": 1,
+  "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "workingTreeClean": true,
+  "runs": [
+    { "name": "test", "command": "bun run test", "exitCode": 0, "at": "2026-01-02T00:00:00Z" }
+  ]
+}
+```

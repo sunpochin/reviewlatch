@@ -2,8 +2,17 @@
 /*
 檔案用途：可獨立安裝的純唯讀命令列入口；所在層：CLI；主要關聯：policy、github、history、messages。
 */
+import { spawnSync } from 'node:child_process';
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import {
+  buildEvidenceRemediation,
+  evaluateCiEvidence,
+  evaluateLocalEvidence,
+  parseExecutionEvidence,
+  resolveRequiredCommands,
+  type LocalGitState,
+} from './evidence.ts';
 import { evaluate } from './gate.ts';
 import {
   collectMergedHistory,
@@ -13,13 +22,35 @@ import {
   type Runner,
 } from './github.ts';
 import { auditHistory, MAX_HISTORY_LIMIT, parseHistoryBundle } from './history.ts';
-import { InputError, integer, parseSnapshot, parseStrictJson, repository } from './model.ts';
+import { InputError, integer, parseSnapshot, parseStrictJson, repository, UNKNOWN_COMMIT_SHA } from './model.ts';
 import { parsePolicy } from './policy.ts';
 import { hasMessageKey, text } from './messages.ts';
 import { buildDecisionRemediation, buildErrorRemediation } from './remediation.ts';
 
 const MAX_JSON_FILE_BYTES = 1_048_576;
-const VALUE_FLAGS = new Set(['--config', '--repo', '--snapshot', '--snapshots', '--limit']);
+const VALUE_FLAGS = new Set(['--config', '--repo', '--snapshot', '--snapshots', '--limit', '--evidence', '--cwd']);
+
+export type LocalGitSnapshot = LocalGitState & { porcelain: string };
+export type GitReader = (cwd?: string) => LocalGitSnapshot;
+
+export function readLocalGit(cwd?: string): LocalGitSnapshot {
+  // 僅以 argv 陣列執行唯讀 git 查詢，絕不經過 shell 或修改工作樹。
+  const opts = {
+    cwd: cwd ?? process.cwd(),
+    encoding: 'utf8' as const,
+    timeout: 15_000,
+    maxBuffer: 8 * 1024 * 1024,
+  };
+  const headRes = spawnSync('git', ['rev-parse', '--verify', 'HEAD^{commit}'], opts);
+  if (headRes.error || headRes.status !== 0) throw new OperationError('git');
+  const head = headRes.stdout.trim();
+  if (!/^[a-f0-9]{40}$/.test(head) || head === UNKNOWN_COMMIT_SHA) throw new OperationError('git');
+  const statusRes = spawnSync('git', ['status', '--porcelain'], opts);
+  if (statusRes.error || statusRes.status !== 0) throw new OperationError('git');
+  const porcelain = statusRes.stdout;
+  const dirtyCount = porcelain.length === 0 ? 0 : porcelain.split(/\r?\n/).filter((line) => line.length > 0).length;
+  return { head, workingTreeClean: porcelain.length === 0, dirtyCount, porcelain };
+}
 
 type Args = {
   command: string;
@@ -29,6 +60,8 @@ type Args = {
   snapshot?: string;
   snapshots?: string;
   limit?: number;
+  evidence?: string;
+  cwd?: string;
   json: boolean;
   release: boolean;
 };
@@ -61,7 +94,7 @@ export function parseArgs(argv: string[]): Args | null {
     json: false,
     release: false,
   };
-  if (!['check', 'status', 'threads', 'gate', 'audit-history'].includes(result.command)) throw new InputError('command');
+  if (!['check', 'status', 'threads', 'gate', 'evidence', 'audit-history'].includes(result.command)) throw new InputError('command');
   const flags = new Set<string>();
   for (let i = 1; i < argv.length; i++) {
     const key = argv[i]!;
@@ -78,6 +111,8 @@ export function parseArgs(argv: string[]): Args | null {
       if (key === '--repo') result.repo = repository(value);
       if (key === '--snapshot') result.snapshot = value;
       if (key === '--snapshots') result.snapshots = value;
+      if (key === '--evidence') result.evidence = value;
+      if (key === '--cwd') result.cwd = value;
       if (key === '--limit') {
         if (!/^[1-9]\d*$/.test(value)) throw new InputError('limit');
         const n = integer(Number(value), 'limit', 1);
@@ -89,6 +124,9 @@ export function parseArgs(argv: string[]): Args | null {
 
   if (result.command !== 'audit-history' && (result.snapshots !== undefined || result.limit !== undefined)) {
     throw new InputError('auditHistoryMode');
+  }
+  if (result.command !== 'evidence' && (result.evidence !== undefined || result.cwd !== undefined)) {
+    throw new InputError('evidenceMode');
   }
 
   if (result.command === 'audit-history') {
@@ -106,6 +144,17 @@ export function parseArgs(argv: string[]): Args | null {
   }
 
   if (!result.config) throw new InputError('config');
+  if (result.command === 'evidence') {
+    if (result.release) throw new InputError('release');
+    const isLocal = result.evidence !== undefined;
+    const isOfflineCi = result.snapshot !== undefined;
+    const isLiveCi = Boolean(result.number || result.repo);
+    const modeCount = Number(isLocal) + Number(isOfflineCi) + Number(isLiveCi);
+    if (modeCount !== 1) throw new InputError('evidenceMode');
+    if (isLiveCi && (!result.number || !result.repo)) throw new InputError('evidenceMode');
+    if (!isLocal && result.cwd !== undefined) throw new InputError('evidenceMode');
+    return result;
+  }
   if (result.command === 'check') {
     if (!result.snapshot || result.number || result.repo) throw new InputError('offline mode');
   } else if (result.snapshot || !result.number || !result.repo) {
@@ -128,12 +177,35 @@ function jsonFile(path: string): unknown {
   return parseStrictJson(raw, 'JSON file');
 }
 
+function readOptionalEvidenceFile(path: string): unknown | null {
+  let stat;
+  try {
+    stat = lstatSync(path);
+  } catch (error) {
+    // 證據檔案不存在時交由純核心回傳 exit 1 (evidenceMissing) 並附上確切重跑指令。
+    if (error && typeof error === 'object' && 'code' in error && (error as { code?: unknown }).code === 'ENOENT') {
+      return null;
+    }
+    throw new InputError('evidence');
+  }
+  // 符號連結、非一般檔案或超量檔案維持 exit 2 無效輸入。
+  if (stat.isSymbolicLink() || !stat.isFile() || stat.size > MAX_JSON_FILE_BYTES) throw new InputError('evidence');
+  let raw: string;
+  try { raw = readFileSync(path, 'utf8'); } catch { throw new InputError('evidence'); }
+  return parseStrictJson(raw, 'evidence');
+}
+
 function safeTerminal(value: string): string {
   // PR 路徑與遠端名稱是資料，剝除控制碼、雙向控制與零寬隱形字元防止偽造終端機輸出。
   return value.replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g, '?');
 }
 
-export function main(argv: string[], run: Runner = runGh, write: (line: string) => void = console.log): number {
+export function main(
+  argv: string[],
+  run: Runner = runGh,
+  write: (line: string) => void = console.log,
+  readGit: GitReader = readLocalGit,
+): number {
   const json = wantsJson(argv);
   try {
     const args = parseArgs(argv);
@@ -174,6 +246,66 @@ export function main(argv: string[], run: Runner = runGh, write: (line: string) 
     }
 
     const policy = parsePolicy(jsonFile(args.config));
+    if (args.command === 'evidence') {
+      if (args.evidence !== undefined) {
+        // 先驗證政策已設定必要執行指令，避免在非 git 目錄中回報誤導性錯誤。
+        resolveRequiredCommands(policy);
+        const before = readGit(args.cwd);
+        const rawEvidence = readOptionalEvidenceFile(args.evidence);
+        const evidence = rawEvidence === null ? null : parseExecutionEvidence(rawEvidence);
+        const after = readGit(args.cwd);
+        // 讀取前後檢查 HEAD 與工作樹狀態，避免驗證期間檔案被改動造成競態漂移。
+        if (before.head !== after.head || before.porcelain !== after.porcelain) {
+          throw new OperationError('changed');
+        }
+        const decision = evaluateLocalEvidence(evidence, before, policy);
+        const remediation = buildEvidenceRemediation(decision, policy, { mode: 'local' });
+        if (args.json) {
+          write(JSON.stringify({
+            schemaVersion: 1,
+            mode: 'local',
+            head: before.head,
+            workingTreeClean: before.workingTreeClean,
+            decision,
+            remediation,
+          }));
+        } else {
+          write(`local ${before.head.slice(0, 10)} (${before.workingTreeClean ? 'clean' : 'dirty'})`);
+          write(text(decision.ready ? 'ready' : 'blocked'));
+          for (const reason of decision.reasons) write(`${text(reason.code)} ${safeTerminal(reason.detail ?? '')}`.trim());
+          if (!decision.ready) write(`Next: ${safeTerminal(remediation.suggestedCommand)}`);
+        }
+        return decision.ready ? 0 : 1;
+      }
+
+      const snapshot = args.snapshot
+        ? parseSnapshot(jsonFile(args.snapshot))
+        : collectSnapshot(run, args.repo, args.number, policy);
+      const decision = evaluateCiEvidence(snapshot, policy);
+      const remediation = buildEvidenceRemediation(decision, policy, {
+        mode: 'ci',
+        repository: snapshot.repository,
+        number: snapshot.number,
+      });
+      if (args.json) {
+        write(JSON.stringify({
+          schemaVersion: 1,
+          mode: 'ci',
+          repository: snapshot.repository,
+          number: snapshot.number,
+          head: snapshot.head,
+          decision,
+          remediation,
+        }));
+      } else {
+        write(`${safeTerminal(snapshot.repository)} #${snapshot.number} ${snapshot.head.slice(0, 10)}`);
+        write(text(decision.ready ? 'ready' : 'blocked'));
+        for (const reason of decision.reasons) write(`${text(reason.code)} ${safeTerminal(reason.detail ?? '')}`.trim());
+        if (!decision.ready) write(`Next: ${safeTerminal(remediation.suggestedCommand)}`);
+      }
+      return decision.ready ? 0 : 1;
+    }
+
     const snapshot = args.command === 'check'
       ? parseSnapshot(jsonFile(args.snapshot!))
       : collectSnapshot(run, args.repo, args.number, policy);

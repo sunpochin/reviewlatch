@@ -9,7 +9,7 @@ import { DEFAULT_HISTORY_LIMIT, MAX_HISTORY_LIMIT } from './history.ts';
 import { parsePolicy, type Policy } from './policy.ts';
 
 export type Runner = (args: string[]) => unknown;
-export type OperationErrorCode = 'github' | 'changed' | 'repoMismatch';
+export type OperationErrorCode = 'github' | 'changed' | 'repoMismatch' | 'git';
 export class OperationError extends Error {
   // 改用顯式欄位宣告而非 parameter property，確保 Node.js >= 22.6 strip-types 模式不需額外轉譯即可載入。
   public code: OperationErrorCode;

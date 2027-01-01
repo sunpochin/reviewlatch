@@ -24,6 +24,6 @@ Base-branch retargeting requires a new review. Configure GitHub's strict/up-to-d
 
 Use a pinned ReviewLatch commit and trusted configuration from the default branch. Keep workflow permissions strictly read-only (`contents: read`, `pull-requests: read`, `checks: read`, `statuses: read`). Never execute untrusted PR code in privileged workflows. Tokens must be provided via `GH_TOKEN`; never place credentials in policy, snapshots, argv, or commits. Shell arguments in the action are passed through quoted environment variables.
 
-No tests merge real PRs. Synthetic tests cover policy, pagination, stale evidence, changed revisions, and read-only enforcement.
+No tests merge real PRs. Synthetic tests cover policy, pagination, stale evidence, changed revisions, read-only enforcement, and the Layer 2 whitebox adversarial corpus (see [Layer 2 Security Audit](security-audit-layer2.md)).
 
 For a sensitive vulnerability, use GitHub's private vulnerability reporting if enabled, or contact the maintainer through the public profile to arrange a private channel. Do not post secrets or private repository data in public issues.

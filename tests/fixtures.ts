@@ -32,12 +32,20 @@ export function fakeGitHub(s = snapshot()): { run: Runner; calls: string[][] } {
     const endpoint = args[0]!;
     if (endpoint === 'graphql') {
       const query = args.find((a) => a.startsWith('query='))!;
-      if (query.includes('reviewThreads(')) return { data: { repository: { pullRequest: {
-        reviewThreads: { nodes: s.threads.map((t) => ({ id: t.id, isResolved: t.resolved, path: t.path })), pageInfo: { hasNextPage: false, endCursor: null } },
-      } } } };
-      if (query.includes('timelineItems(')) return { data: { repository: { pullRequest: {
-        timelineItems: { nodes: s.lastBaseChange ? [{ __typename: 'BaseRefChangedEvent', createdAt: s.lastBaseChange }] : [], pageInfo: { hasNextPage: false, endCursor: null } },
-      } } } };
+      const threadsConn = {
+        nodes: s.threads.map((t) => ({ id: t.id, isResolved: t.resolved, path: t.path })),
+        pageInfo: { hasNextPage: false, endCursor: null },
+      };
+      const timelineConn = {
+        nodes: s.lastBaseChange ? [{ __typename: 'BaseRefChangedEvent', createdAt: s.lastBaseChange }] : [],
+        pageInfo: { hasNextPage: false, endCursor: null },
+      };
+      // 合併首頁查詢同時包含 reviewThreads 與 timelineItems；單獨出現者代表後續 cursor 分頁查詢。
+      if (query.includes('reviewThreads(') && query.includes('timelineItems(')) {
+        return { data: { repository: { nameWithOwner: s.repository, pullRequest: { ...revision(s), reviewThreads: threadsConn, timelineItems: timelineConn } } } };
+      }
+      if (query.includes('reviewThreads(')) return { data: { repository: { pullRequest: { reviewThreads: threadsConn } } } };
+      if (query.includes('timelineItems(')) return { data: { repository: { pullRequest: { timelineItems: timelineConn } } } };
       return { data: { repository: { nameWithOwner: s.repository, pullRequest: revision(s) } } };
     }
     if (endpoint.includes('/reviews?')) return [s.reviews.map((r, idx) => ({ id: idx + 1, user: { login: r.login }, state: r.state, commit_id: r.commit, body: r.body, submitted_at: r.at }))];

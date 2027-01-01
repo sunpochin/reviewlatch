@@ -2,13 +2,14 @@
 檔案用途：透過既有 gh 登入取得完整 GitHub 證據；所在層：外部 API adapter。
 主要關聯：model.ts、gate.ts、history.ts；固定 github.com 並以 argv 呼叫，避免 shell 注入。
 */
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { array, boolean, InputError, integer, nonBlankString, object, parseIsoInstant, parseSnapshot, repository, sha, UNKNOWN_COMMIT_SHA, type Snapshot } from './model.ts';
 import { sameRevision } from './gate.ts';
 import { DEFAULT_HISTORY_LIMIT, MAX_HISTORY_LIMIT } from './history.ts';
 import { parsePolicy, type Policy } from './policy.ts';
 
 export type Runner = (args: string[]) => unknown;
+export type AsyncRunner = (args: string[]) => Promise<unknown>;
 export type OperationErrorCode = 'github' | 'changed' | 'repoMismatch';
 export class OperationError extends Error {
   // 改用顯式欄位宣告而非 parameter property，確保 Node.js >= 22.6 strip-types 模式不需額外轉譯即可載入。
@@ -38,8 +39,48 @@ export function runGh(args: string[]): unknown {
   if (result.error || result.status !== 0) throw new OperationError('github');
   try { return JSON.parse(result.stdout); } catch { throw new OperationError('github'); }
 }
+export function runGhAsync(args: string[]): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      'gh',
+      ['api', '--hostname', 'github.com', ...args],
+      {
+        encoding: 'utf8',
+        timeout: 60_000,
+        maxBuffer: 32 * 1024 * 1024,
+        env: { ...process.env, GH_PROMPT_DISABLED: '1', GH_PAGER: 'cat' },
+        // 明確停用 shell 並以 argv 陣列呼叫，對齊 runGh 的無命令注入邊界。
+        shell: false,
+      },
+      (error, stdout) => {
+        if (error) {
+          reject(new OperationError('github'));
+          return;
+        }
+        try {
+          resolve(JSON.parse(stdout));
+        } catch {
+          reject(new OperationError('github'));
+        }
+      },
+    );
+  });
+}
 const PR_FIELDS = 'number author { login } state isDraft isCrossRepository headRefOid headRefName baseRefOid baseRefName mergeable mergeStateStatus mergeCommit { oid }';
 const PR_QUERY = `query($owner:String!,$name:String!,$number:Int!){ repository(owner:$owner,name:$name){ nameWithOwner pullRequest(number:$number){ ${PR_FIELDS} } } }`;
+const THREAD_SELECTION_LIVE = 'id isResolved path';
+const THREAD_SELECTION_HISTORY = 'id isResolved path comments(first:1){ nodes{ createdAt } }';
+const TIMELINE_SELECTION = '__typename ... on BaseRefChangedEvent { createdAt }';
+// 未過濾的 timelineItems 會把已遮蔽／受限的非相關事件靜默回傳為 null（實證 500-repo canary 中約 6.15% 受影響）並浪費分頁配額；
+// 改以 itemTypes 僅抓 BaseRefChangedEvent，同時仍對非預期 null 節點嚴格 fail closed。
+const TIMELINE_EXTRA_ARGS = 'itemTypes:[BASE_REF_CHANGED_EVENT]';
+function buildBundledPrQuery(threadSelection: string): string {
+  // 合併首頁查詢以避免額外 2 次 gh 子行程與 RTT；收尾 readRevision 仍維持輕量 PR_QUERY 做 TOCTOU 複查。
+  return `query($owner:String!,$name:String!,$number:Int!){ repository(owner:$owner,name:$name){ nameWithOwner pullRequest(number:$number){ ${PR_FIELDS} reviewThreads(first:100){ nodes{ ${threadSelection} } pageInfo{hasNextPage endCursor} } timelineItems(first:100,${TIMELINE_EXTRA_ARGS}){ nodes{ ${TIMELINE_SELECTION} } pageInfo{hasNextPage endCursor} } } } }`;
+}
+function buildConnectionQuery(name: string, selection: string, extraArgs = ''): string {
+  return `query($owner:String!,$name:String!,$number:Int!,$cursor:String){ repository(owner:$owner,name:$name){ nameWithOwner pullRequest(number:$number){ number ${name}(first:100,after:$cursor${extraArgs ? `,${extraArgs}` : ''}){ nodes{ ${selection} } pageInfo{hasNextPage endCursor} } } } }`;
+}
 function assertMatchingRepo(actual: unknown, expected: string): void {
   // 先以與 --repo 相同的 ASCII OWNER/REPO 規則驗證（阻擋 Kelvin 符號折疊與畸形字串），格式異常仍回傳通用 github 錯誤。
   let canonical: string;
@@ -53,21 +94,29 @@ function assertMatchingRepo(actual: unknown, expected: string): void {
     throw new OperationError('repoMismatch', canonical);
   }
 }
-function gql(run: Runner, query: string, variables: Record<string, string | number>): Record<string, unknown> {
+function buildGqlArgs(query: string, vars: Record<string, string | number>): string[] {
   const args = ['graphql', '-f', `query=${query}`];
-  for (const [key, value] of Object.entries(variables)) args.push(typeof value === 'number' ? '-F' : '-f', `${key}=${value}`);
-  const response = object(run(args), 'graphql');
+  for (const [key, value] of Object.entries(vars)) args.push(typeof value === 'number' ? '-F' : '-f', `${key}=${value}`);
+  return args;
+}
+function parseGqlResponse(raw: unknown): Record<string, unknown> {
+  const response = object(raw, 'graphql');
   // GraphQL 規範無錯誤時省略 errors 欄位；即使值為 null/false/0/"" 也代表回應異常。
   if (Object.hasOwn(response, 'errors') && response.errors !== undefined) throw new OperationError('github');
   return object(response.data, 'graphql.data');
+}
+function gql(run: Runner, query: string, vars: Record<string, string | number>): Record<string, unknown> {
+  return parseGqlResponse(run(buildGqlArgs(query, vars)));
+}
+async function gqlAsync(run: AsyncRunner, query: string, vars: Record<string, string | number>): Promise<Record<string, unknown>> {
+  return parseGqlResponse(await run(buildGqlArgs(query, vars)));
 }
 function variables(repo: string, number: number): { owner: string; name: string; number: number } {
   const [owner, name] = repository(repo).split('/');
   if (!Number.isSafeInteger(number) || number < 1) throw new InputError('number');
   return { owner: owner!, name: name!, number };
 }
-export function readRevision(run: Runner, repo: string, number: number): Record<string, unknown> {
-  const data = gql(run, PR_QUERY, variables(repo, number));
+function parseRevisionData(data: Record<string, unknown>, repo: string, number: number): Record<string, unknown> {
   const result = object(data.repository, 'repository');
   assertMatchingRepo(result.nameWithOwner, repo);
   const pr = object(result.pullRequest, 'pullRequest');
@@ -75,8 +124,14 @@ export function readRevision(run: Runner, repo: string, number: number): Record<
   if (pr.number !== number) throw new OperationError('github');
   return pr;
 }
-function restPages(run: Runner, endpoint: string, key?: string): Record<string, unknown>[] {
-  const pages = array(run([endpoint, '--paginate', '--slurp']), 'pages');
+export function readRevision(run: Runner, repo: string, number: number): Record<string, unknown> {
+  return parseRevisionData(gql(run, PR_QUERY, variables(repo, number)), repo, number);
+}
+async function readRevisionAsync(run: AsyncRunner, repo: string, number: number): Promise<Record<string, unknown>> {
+  return parseRevisionData(await gqlAsync(run, PR_QUERY, variables(repo, number)), repo, number);
+}
+function parseRestPages(raw: unknown, key?: string): Record<string, unknown>[] {
+  const pages = array(raw, 'pages');
   // --paginate --slurp 至少應回傳一頁（如 [[]]）；空陣列代表回應缺失。
   if (!pages.length) throw new OperationError('github');
   const items: Record<string, unknown>[] = [];
@@ -98,37 +153,100 @@ function restPages(run: Runner, endpoint: string, key?: string): Record<string, 
   if (expectedTotal !== null && items.length < expectedTotal) throw new OperationError('github');
   return items;
 }
-// 每次只查一條 connection，完整分頁；缺游標、空白游標、重複游標、跨 repo/PR 或重複節點 ID 都停止。
-// extraArgs 僅供內部呼叫端傳入固定 GraphQL 過濾參數；遇到非預期的 null 節點仍維持 fail closed（不可靜默略過）。
-function connection(run: Runner, repo: string, number: number, name: string, selection: string, extraArgs = ''): Record<string, unknown>[] {
-  const query = `query($owner:String!,$name:String!,$number:Int!,$cursor:String){ repository(owner:$owner,name:$name){ nameWithOwner pullRequest(number:$number){ number ${name}(first:100,after:$cursor${extraArgs ? `,${extraArgs}` : ''}){ nodes{ ${selection} } pageInfo{hasNextPage endCursor} } } } }`;
-  let cursor: string | undefined;
-  const seenCursors = new Set<string>();
-  const seenIds = new Set<string>();
-  const nodes: Record<string, unknown>[] = [];
-  for (let page = 0; page < 100; page++) {
-    const vars: Record<string, string | number> = variables(repo, number);
-    if (cursor) vars.cursor = cursor;
-    const data = gql(run, query, vars);
-    const repoObj = object(data.repository, 'repository');
-    if (repoObj.nameWithOwner !== undefined) assertMatchingRepo(repoObj.nameWithOwner, repo);
-    const pr = object(repoObj.pullRequest, 'pullRequest');
-    if (pr.number !== undefined && pr.number !== number) throw new OperationError('github');
-    const result = object(pr[name], name);
-    for (const rawNode of array(result.nodes, 'nodes')) {
-      const node = object(rawNode, 'node');
-      if (typeof node.id === 'string') {
-        if (seenIds.has(node.id)) throw new OperationError('github');
-        seenIds.add(node.id);
-      }
-      nodes.push(node);
+function restPages(run: Runner, endpoint: string, key?: string): Record<string, unknown>[] {
+  return parseRestPages(run([endpoint, '--paginate', '--slurp']), key);
+}
+async function restPagesAsync(run: AsyncRunner, endpoint: string, key?: string): Promise<Record<string, unknown>[]> {
+  return parseRestPages(await run([endpoint, '--paginate', '--slurp']), key);
+}
+type ConnectionState = {
+  nodes: Record<string, unknown>[];
+  seenIds: Set<string>;
+  seenCursors: Set<string>;
+  nextCursor: string | null;
+};
+// 每次只處理一條 connection 的單頁資料；缺游標、空白游標、重複游標、跨 repo/PR、null 節點或重複節點 ID 都停止。
+function consumeConnectionPage(
+  data: Record<string, unknown>,
+  repo: string,
+  number: number,
+  name: string,
+  state: ConnectionState,
+): string | null {
+  const repoObj = object(data.repository, 'repository');
+  if (repoObj.nameWithOwner !== undefined) assertMatchingRepo(repoObj.nameWithOwner, repo);
+  const pr = object(repoObj.pullRequest, 'pullRequest');
+  if (pr.number !== undefined && pr.number !== number) throw new OperationError('github');
+  const result = object(pr[name], name);
+  for (const rawNode of array(result.nodes, 'nodes')) {
+    const node = object(rawNode, 'node');
+    if (typeof node.id === 'string') {
+      if (state.seenIds.has(node.id)) throw new OperationError('github');
+      state.seenIds.add(node.id);
     }
-    const info = object(result.pageInfo, 'pageInfo');
-    if (info.hasNextPage === false) return nodes;
-    if (info.hasNextPage !== true || typeof info.endCursor !== 'string' || !info.endCursor.trim() || seenCursors.has(info.endCursor)) {
-      throw new OperationError('github');
-    }
-    cursor = info.endCursor; seenCursors.add(cursor);
+    state.nodes.push(node);
+  }
+  const info = object(result.pageInfo, 'pageInfo');
+  if (info.hasNextPage === false) return null;
+  if (
+    info.hasNextPage !== true
+    || typeof info.endCursor !== 'string'
+    || !info.endCursor.trim()
+    || state.seenCursors.has(info.endCursor)
+  ) {
+    throw new OperationError('github');
+  }
+  state.seenCursors.add(info.endCursor);
+  return info.endCursor;
+}
+function initConnectionFromBundled(
+  data: Record<string, unknown>,
+  repo: string,
+  number: number,
+  name: string,
+): ConnectionState {
+  // 以合併首頁的節點 ID 與游標作為分頁種子，防止首頁與第 2 頁之間出現重複 ID 或游標迴圈。
+  const state: ConnectionState = { nodes: [], seenIds: new Set(), seenCursors: new Set(), nextCursor: null };
+  state.nextCursor = consumeConnectionPage(data, repo, number, name, state);
+  return state;
+}
+function finishConnection(
+  run: Runner,
+  repo: string,
+  number: number,
+  name: string,
+  selection: string,
+  extraArgs: string,
+  state: ConnectionState,
+): Record<string, unknown>[] {
+  if (state.nextCursor === null) return state.nodes;
+  const query = buildConnectionQuery(name, selection, extraArgs);
+  let cursor = state.nextCursor;
+  for (let page = 1; page < 100; page++) {
+    const data = gql(run, query, { ...variables(repo, number), cursor });
+    const next = consumeConnectionPage(data, repo, number, name, state);
+    if (next === null) return state.nodes;
+    cursor = next;
+  }
+  throw new OperationError('github');
+}
+async function finishConnectionAsync(
+  run: AsyncRunner,
+  repo: string,
+  number: number,
+  name: string,
+  selection: string,
+  extraArgs: string,
+  state: ConnectionState,
+): Promise<Record<string, unknown>[]> {
+  if (state.nextCursor === null) return state.nodes;
+  const query = buildConnectionQuery(name, selection, extraArgs);
+  let cursor = state.nextCursor;
+  for (let page = 1; page < 100; page++) {
+    const data = await gqlAsync(run, query, { ...variables(repo, number), cursor });
+    const next = consumeConnectionPage(data, repo, number, name, state);
+    if (next === null) return state.nodes;
+    cursor = next;
   }
   throw new OperationError('github');
 }
@@ -266,65 +384,52 @@ function collectHistoricalCheckRuns(
   }));
 }
 
-function collectSnapshotInternal(
-  run: Runner,
-  repo: string,
-  number: number,
-  options: { includeDependents: boolean; asOfInstant?: number },
-): Snapshot {
-  const first = readRevision(run, repo, number);
-  const head = sha(first.headRefOid, 'headRefOid');
-  if (head === UNKNOWN_COMMIT_SHA) throw new OperationError('github');
-  const firstCrossRepo = boolean(first.isCrossRepository, 'isCrossRepository');
-  const endpoint = `repos/${repository(repo)}`;
-  const asOfInstant = options.asOfInstant;
-  const rawReviews = restPages(run, `${endpoint}/pulls/${number}/reviews?per_page=100`)
+function parseReviews(rawReviews: Record<string, unknown>[], asOfInstant?: number) {
+  return rawReviews
     .filter((r) => {
       if (r.state === 'PENDING') return false;
       if (asOfInstant === undefined) return true;
       const submittedInstant = parseOptionalGitHubInstant(r.submitted_at);
       if (submittedInstant === null) throw new OperationError('github');
       return submittedInstant <= asOfInstant;
+    })
+    .map((r, idx) => {
+      let login: unknown;
+      if (r.user === null) {
+        // GitHub REST 在帳號刪除後會回傳 user: null；每筆須以 review id（無 id 則退回索引）唯一標記，
+        // 不可共用 'ghost'，避免兩位不同已刪除帳號碰撞後互相清除 CHANGES_REQUESTED，並藉 '#' 排除於可信白名單外。
+        const reviewKey = typeof r.id === 'number' && Number.isSafeInteger(r.id) && r.id >= 1
+          ? String(r.id)
+          : `idx-${idx}`;
+        login = `deleted-user#${reviewKey}`;
+      } else {
+        login = object(r.user, 'review.user').login;
+      }
+      return {
+        login,
+        state: r.state,
+        // GitHub REST 在 force-push 回收舊 commit 後會回傳 commit_id: null（包含 APPROVED 與 CHANGES_REQUESTED）。
+        // 不可丟棄該紀錄（否則會靜默解除 CHANGES_REQUESTED 或 DISMISSED），改以 Git 空 OID 佔位：
+        // 既維持 Schema v1 的 40 位 hex 型別契約，又確保無法匹配 head（fail closed）並保留狀態機阻擋力。
+        // 僅接受明確 null；空字串、undefined 或畸形 SHA 仍交由 parseSnapshot 拒絕。
+        commit: r.commit_id === null ? UNKNOWN_COMMIT_SHA : r.commit_id,
+        body: r.body ?? '',
+        at: r.submitted_at,
+      };
     });
-  const reviews = rawReviews.map((r, idx) => {
-    let login: unknown;
-    if (r.user === null) {
-      // GitHub REST 在帳號刪除後會回傳 user: null；每筆須以 review id（無 id 則退回索引）唯一標記，
-      // 不可共用 'ghost'，避免兩位不同已刪除帳號碰撞後互相清除 CHANGES_REQUESTED，並藉 '#' 排除於可信白名單外。
-      const reviewKey = typeof r.id === 'number' && Number.isSafeInteger(r.id) && r.id >= 1
-        ? String(r.id)
-        : `idx-${idx}`;
-      login = `deleted-user#${reviewKey}`;
-    } else {
-      login = object(r.user, 'review.user').login;
-    }
-    return {
-      login,
-      state: r.state,
-      // GitHub REST 在 force-push 回收舊 commit 後會回傳 commit_id: null（包含 APPROVED 與 CHANGES_REQUESTED）。
-      // 不可丟棄該紀錄（否則會靜默解除 CHANGES_REQUESTED 或 DISMISSED），改以 Git 空 OID 佔位：
-      // 既維持 Schema v1 的 40 位 hex 型別契約，又確保無法匹配 head（fail closed）並保留狀態機阻擋力。
-      // 僅接受明確 null；空字串、undefined 或畸形 SHA 仍交由 parseSnapshot 拒絕。
-      commit: r.commit_id === null ? UNKNOWN_COMMIT_SHA : r.commit_id,
-      body: r.body ?? '',
-      at: r.submitted_at,
-    };
+}
+function filterThreadsByInstant(rawThreads: Record<string, unknown>[], asOfInstant?: number): Record<string, unknown>[] {
+  if (asOfInstant === undefined) return rawThreads;
+  return rawThreads.filter((t) => {
+    if (t.comments === undefined) return true;
+    const firstNodes = array(object(t.comments, 'thread.comments').nodes, 'thread.comments.nodes');
+    if (firstNodes.length === 0) return true;
+    const createdInstant = parseOptionalGitHubInstant(object(firstNodes[0], 'thread.comments.nodes[0]').createdAt);
+    if (createdInstant === null) throw new OperationError('github');
+    return createdInstant <= asOfInstant;
   });
-  const threadSelection = asOfInstant !== undefined ? 'id isResolved path comments(first:1){ nodes{ createdAt } }' : 'id isResolved path';
-  const rawThreads = connection(run, repo, number, 'reviewThreads', threadSelection);
-  const threads = asOfInstant === undefined
-    ? rawThreads
-    : rawThreads.filter((t) => {
-        if (t.comments === undefined) return true;
-        const firstNodes = array(object(t.comments, 'thread.comments').nodes, 'thread.comments.nodes');
-        if (firstNodes.length === 0) return true;
-        const createdInstant = parseOptionalGitHubInstant(object(firstNodes[0], 'thread.comments.nodes[0]').createdAt);
-        if (createdInstant === null) throw new OperationError('github');
-        return createdInstant <= asOfInstant;
-      });
-  // 未過濾的 timelineItems 會把已遮蔽／受限的非相關事件靜默回傳為 null（實證 500-repo canary 中約 6.15% 受影響）並浪費分頁配額；
-  // 改以 itemTypes 僅抓 BaseRefChangedEvent，同時維持 connection() 對非預期 null 節點嚴格 fail closed。
-  const timeline = connection(run, repo, number, 'timelineItems', '__typename ... on BaseRefChangedEvent { createdAt }', 'itemTypes:[BASE_REF_CHANGED_EVENT]');
+}
+function computeLastBaseChange(timeline: Record<string, unknown>[], asOfInstant?: number): string | null {
   const dateInstants: number[] = [];
   for (const e of timeline) {
     if (e.__typename !== 'BaseRefChangedEvent') continue;
@@ -335,26 +440,37 @@ function collectSnapshotInternal(
     dateInstants.push(instant);
   }
   dateInstants.sort((a, b) => a - b);
-  const checkRunsFilter = asOfInstant !== undefined ? 'all' : 'latest';
-  const checks = restPages(run, `${endpoint}/commits/${head}/check-runs?filter=${checkRunsFilter}&per_page=100`, 'check_runs');
+  return dateInstants.length ? new Date(dateInstants.at(-1)!).toISOString() : null;
+}
+function validateCheckHeadShas(checks: Record<string, unknown>[], head: string): void {
   for (const c of checks) {
     if (c.head_sha !== undefined && c.head_sha !== head) throw new OperationError('github');
   }
-  const statuses = restPages(run, `${endpoint}/commits/${head}/statuses?per_page=100`);
-  // 已合併的歷史 PR 無法也不應以「當下仍開啟的下游 PR」回推合併當時的疊接狀態，略過此查詢可避免誤判並節省 API 配額。
-  // fork 的同名分支不是本 repo 的分支，不能把 main 上所有 PR（甚至自己）誤認為下游。
-  const children = (!options.includeDependents || firstCrossRepo) ? [] :
-    restPages(run, `${endpoint}/pulls?state=open&base=${encodeURIComponent(String(first.headRefName))}&per_page=100`).filter((c) => c.number !== number);
+}
+function buildSnapshotFromEvidence(
+  repo: string,
+  number: number,
+  first: Record<string, unknown>,
+  head: string,
+  reviews: ReturnType<typeof parseReviews>,
+  rawThreads: Record<string, unknown>[],
+  timeline: Record<string, unknown>[],
+  checks: Record<string, unknown>[],
+  statuses: Record<string, unknown>[],
+  children: Record<string, unknown>[],
+  asOfInstant?: number,
+): Snapshot {
   for (const child of children) {
     if (child.base !== undefined && object(child.base, 'dependent.base').ref !== first.headRefName) {
       throw new OperationError('github');
     }
   }
-  const snapshot = parseSnapshot({
+  const threads = filterThreadsByInstant(rawThreads, asOfInstant);
+  return parseSnapshot({
     schemaVersion: 1, repository: repo, number, author: object(first.author, 'author').login,
     state: first.state, draft: first.isDraft, head, headBranch: first.headRefName,
     base: first.baseRefOid, baseBranch: first.baseRefName, mergeable: first.mergeable, mergeState: first.mergeStateStatus,
-    lastBaseChange: dateInstants.length ? new Date(dateInstants.at(-1)!).toISOString() : null,
+    lastBaseChange: computeLastBaseChange(timeline, asOfInstant),
     reviews, threads: threads.map((t) => ({ id: t.id, resolved: t.isResolved, path: t.path })),
     checks: [
       ...(asOfInstant !== undefined
@@ -371,7 +487,8 @@ function collectSnapshotInternal(
     ],
     dependents: children.map((c) => c.number),
   });
-  const last = readRevision(run, repo, number);
+}
+function assertRevisionUnchanged(firstCrossRepo: boolean, last: Record<string, unknown>, snapshot: Snapshot): void {
   if (
     last.headRefOid !== snapshot.head
     || last.baseRefOid !== snapshot.base
@@ -383,6 +500,65 @@ function collectSnapshotInternal(
     || last.state !== snapshot.state
     || last.isDraft !== snapshot.draft
   ) throw new OperationError('changed');
+}
+function collectSnapshotInternal(
+  run: Runner,
+  repo: string,
+  number: number,
+  options: { includeDependents: boolean; asOfInstant?: number },
+): Snapshot {
+  const asOfInstant = options.asOfInstant;
+  const threadSelection = asOfInstant !== undefined ? THREAD_SELECTION_HISTORY : THREAD_SELECTION_LIVE;
+  const bundledData = gql(run, buildBundledPrQuery(threadSelection), variables(repo, number));
+  const first = parseRevisionData(bundledData, repo, number);
+  const head = sha(first.headRefOid, 'headRefOid');
+  if (head === UNKNOWN_COMMIT_SHA) throw new OperationError('github');
+  const firstCrossRepo = boolean(first.isCrossRepository, 'isCrossRepository');
+  const threadState = initConnectionFromBundled(bundledData, repo, number, 'reviewThreads');
+  const timelineState = initConnectionFromBundled(bundledData, repo, number, 'timelineItems');
+  const endpoint = `repos/${repository(repo)}`;
+  const reviews = parseReviews(restPages(run, `${endpoint}/pulls/${number}/reviews?per_page=100`), asOfInstant);
+  const rawThreads = finishConnection(run, repo, number, 'reviewThreads', threadSelection, '', threadState);
+  const timeline = finishConnection(run, repo, number, 'timelineItems', TIMELINE_SELECTION, TIMELINE_EXTRA_ARGS, timelineState);
+  const checkRunsFilter = asOfInstant !== undefined ? 'all' : 'latest';
+  const checks = restPages(run, `${endpoint}/commits/${head}/check-runs?filter=${checkRunsFilter}&per_page=100`, 'check_runs');
+  validateCheckHeadShas(checks, head);
+  const statuses = restPages(run, `${endpoint}/commits/${head}/statuses?per_page=100`);
+  // 已合併的歷史 PR 無法也不應以「當下仍開啟的下游 PR」回推合併當時的疊接狀態，略過此查詢可避免誤判並節省 API 配額。
+  // fork 的同名分支不是本 repo 的分支，不能把 main 上所有 PR（甚至自己）誤認為下游。
+  const children = (!options.includeDependents || firstCrossRepo) ? [] :
+    restPages(run, `${endpoint}/pulls?state=open&base=${encodeURIComponent(String(first.headRefName))}&per_page=100`).filter((c) => c.number !== number);
+  const snapshot = buildSnapshotFromEvidence(repo, number, first, head, reviews, rawThreads, timeline, checks, statuses, children, asOfInstant);
+  assertRevisionUnchanged(firstCrossRepo, readRevision(run, repo, number), snapshot);
+  return snapshot;
+}
+async function collectSnapshotInternalAsync(
+  run: AsyncRunner,
+  repo: string,
+  number: number,
+  options: { includeDependents: boolean; asOfInstant?: number },
+): Promise<Snapshot> {
+  const asOfInstant = options.asOfInstant;
+  const threadSelection = asOfInstant !== undefined ? THREAD_SELECTION_HISTORY : THREAD_SELECTION_LIVE;
+  const bundledData = await gqlAsync(run, buildBundledPrQuery(threadSelection), variables(repo, number));
+  const first = parseRevisionData(bundledData, repo, number);
+  const head = sha(first.headRefOid, 'headRefOid');
+  if (head === UNKNOWN_COMMIT_SHA) throw new OperationError('github');
+  const firstCrossRepo = boolean(first.isCrossRepository, 'isCrossRepository');
+  const threadState = initConnectionFromBundled(bundledData, repo, number, 'reviewThreads');
+  const timelineState = initConnectionFromBundled(bundledData, repo, number, 'timelineItems');
+  const endpoint = `repos/${repository(repo)}`;
+  const reviews = parseReviews(await restPagesAsync(run, `${endpoint}/pulls/${number}/reviews?per_page=100`), asOfInstant);
+  const rawThreads = await finishConnectionAsync(run, repo, number, 'reviewThreads', threadSelection, '', threadState);
+  const timeline = await finishConnectionAsync(run, repo, number, 'timelineItems', TIMELINE_SELECTION, TIMELINE_EXTRA_ARGS, timelineState);
+  const checkRunsFilter = asOfInstant !== undefined ? 'all' : 'latest';
+  const checks = await restPagesAsync(run, `${endpoint}/commits/${head}/check-runs?filter=${checkRunsFilter}&per_page=100`, 'check_runs');
+  validateCheckHeadShas(checks, head);
+  const statuses = await restPagesAsync(run, `${endpoint}/commits/${head}/statuses?per_page=100`);
+  const children = (!options.includeDependents || firstCrossRepo) ? [] :
+    (await restPagesAsync(run, `${endpoint}/pulls?state=open&base=${encodeURIComponent(String(first.headRefName))}&per_page=100`)).filter((c) => c.number !== number);
+  const snapshot = buildSnapshotFromEvidence(repo, number, first, head, reviews, rawThreads, timeline, checks, statuses, children, asOfInstant);
+  assertRevisionUnchanged(firstCrossRepo, await readRevisionAsync(run, repo, number), snapshot);
   return snapshot;
 }
 
@@ -395,100 +571,174 @@ export function collectSnapshot(run: Runner, repo: string, number: number, polic
 const MERGED_PRS_PAGE_SIZE = 100;
 const MAX_MERGED_PR_PAGES = 20;
 const MERGED_UPDATED_SKEW_MS = 60_000;
+const DEFAULT_HISTORY_CONCURRENCY = 4;
+const MAX_HISTORY_CONCURRENCY = 8;
 const MERGED_PRS_QUERY = 'query($owner:String!,$name:String!,$pageSize:Int!,$cursor:String){ repository(owner:$owner,name:$name){ nameWithOwner pullRequests(states:[MERGED],first:$pageSize,after:$cursor,orderBy:{field:UPDATED_AT,direction:DESC}){ nodes{ id number mergedAt updatedAt } pageInfo{ hasNextPage endCursor } } } }';
+
+type MergedHistoryState = {
+  targetRepo: string;
+  owner: string;
+  name: string;
+  limit: number;
+  seenCursors: Set<string>;
+  seenIds: Set<string>;
+  seenNumbers: Set<number>;
+  candidates: Array<{ number: number; mergedInstant: number }>;
+};
+function initMergedHistory(repo: string, options: { limit?: number; policy?: Policy | null }): MergedHistoryState {
+  const targetRepo = repository(repo);
+  const limit = options.limit === undefined ? DEFAULT_HISTORY_LIMIT : integer(options.limit, 'limit', 1);
+  if (limit > MAX_HISTORY_LIMIT) throw new InputError('limit');
+  if (options.policy !== undefined && options.policy !== null) parsePolicy(options.policy);
+  const [owner, name] = targetRepo.split('/');
+  return {
+    targetRepo,
+    owner: owner!,
+    name: name!,
+    limit,
+    seenCursors: new Set(),
+    seenIds: new Set(),
+    seenNumbers: new Set(),
+    candidates: [],
+  };
+}
+function consumeMergedHistoryPage(
+  data: Record<string, unknown>,
+  state: MergedHistoryState,
+): { done: boolean; nextCursor: string | null } {
+  const repoObj = object(data.repository, 'repository');
+  assertMatchingRepo(repoObj.nameWithOwner, state.targetRepo);
+  const prs = object(repoObj.pullRequests, 'pullRequests');
+  const nodes = array(prs.nodes, 'nodes');
+  if (nodes.length > MERGED_PRS_PAGE_SIZE) throw new OperationError('github');
+  const info = object(prs.pageInfo, 'pageInfo');
+  if (nodes.length === 0 && info.hasNextPage === true) throw new OperationError('github');
+
+  let pageMinUpdatedInstant: number | null = null;
+  for (const rawNode of nodes) {
+    const node = object(rawNode, 'node');
+    if (typeof node.id === 'string') {
+      if (state.seenIds.has(node.id)) throw new OperationError('github');
+      state.seenIds.add(node.id);
+    }
+    const num = integer(node.number, 'number');
+    if (state.seenNumbers.has(num)) throw new OperationError('github');
+    state.seenNumbers.add(num);
+    if (typeof node.mergedAt !== 'string' || typeof node.updatedAt !== 'string') throw new OperationError('github');
+    const mergedInstant = parseIsoInstant(node.mergedAt, { allowSubMsNonZero: true });
+    const updatedInstant = parseIsoInstant(node.updatedAt, { allowSubMsNonZero: true });
+    if (mergedInstant === null || updatedInstant === null) throw new OperationError('github');
+    state.candidates.push({ number: num, mergedInstant });
+    // 取整頁最小 updatedAt 而非最後一筆，防止回傳陣列微幅亂序導致過早停止分頁。
+    pageMinUpdatedInstant = pageMinUpdatedInstant === null ? updatedInstant : Math.min(pageMinUpdatedInstant, updatedInstant);
+  }
+
+  if (info.hasNextPage === false) return { done: true, nextCursor: null };
+  if (
+    info.hasNextPage !== true
+    || typeof info.endCursor !== 'string'
+    || !info.endCursor.trim()
+    || state.seenCursors.has(info.endCursor)
+  ) {
+    throw new OperationError('github');
+  }
+
+  if (state.candidates.length >= state.limit && pageMinUpdatedInstant !== null) {
+    const sortedTop = [...state.candidates].sort((a, b) => b.mergedInstant - a.mergedInstant || b.number - a.number);
+    const kthMergedInstant = sortedTop[state.limit - 1]!.mergedInstant;
+    // GitHub GraphQL 僅支援 UPDATED_AT 排序；合併後任何互動只會推高 updatedAt >= mergedAt，
+    // 因此當本頁最小 updatedAt（含 60 秒時鐘誤差寬限）仍早於第 K 大 mergedAt 時，後續頁不可能再出現更新的合併。
+    if (pageMinUpdatedInstant + MERGED_UPDATED_SKEW_MS < kthMergedInstant) {
+      return { done: true, nextCursor: null };
+    }
+  }
+
+  state.seenCursors.add(info.endCursor);
+  return { done: false, nextCursor: info.endCursor };
+}
+function selectMergedCandidates(state: MergedHistoryState): Array<{ number: number; mergedInstant: number }> {
+  return [...state.candidates]
+    .sort((a, b) => b.mergedInstant - a.mergedInstant || b.number - a.number)
+    .slice(0, state.limit);
+}
 
 export function collectMergedHistory(
   run: Runner,
   repo: string,
   options: { limit?: number; policy?: Policy | null } = {},
 ): Snapshot[] {
-  const targetRepo = repository(repo);
-  const limit = options.limit === undefined ? DEFAULT_HISTORY_LIMIT : integer(options.limit, 'limit', 1);
-  if (limit > MAX_HISTORY_LIMIT) throw new InputError('limit');
-  if (options.policy !== undefined && options.policy !== null) parsePolicy(options.policy);
-
-  const [owner, name] = targetRepo.split('/');
+  const state = initMergedHistory(repo, options);
   let cursor: string | undefined;
-  const seenCursors = new Set<string>();
-  const seenIds = new Set<string>();
-  const seenNumbers = new Set<number>();
-  const candidates: Array<{ number: number; mergedInstant: number }> = [];
   let completed = false;
-
   for (let page = 0; page < MAX_MERGED_PR_PAGES; page++) {
-    const vars: Record<string, string | number> = { owner: owner!, name: name!, pageSize: MERGED_PRS_PAGE_SIZE };
+    const vars: Record<string, string | number> = { owner: state.owner, name: state.name, pageSize: MERGED_PRS_PAGE_SIZE };
     if (cursor) vars.cursor = cursor;
-    const data = gql(run, MERGED_PRS_QUERY, vars);
-    const repoObj = object(data.repository, 'repository');
-    assertMatchingRepo(repoObj.nameWithOwner, targetRepo);
-    const prs = object(repoObj.pullRequests, 'pullRequests');
-    const nodes = array(prs.nodes, 'nodes');
-    if (nodes.length > MERGED_PRS_PAGE_SIZE) throw new OperationError('github');
-    const info = object(prs.pageInfo, 'pageInfo');
-    if (nodes.length === 0 && info.hasNextPage === true) throw new OperationError('github');
-
-    let pageMinUpdatedInstant: number | null = null;
-    for (const rawNode of nodes) {
-      const node = object(rawNode, 'node');
-      if (typeof node.id === 'string') {
-        if (seenIds.has(node.id)) throw new OperationError('github');
-        seenIds.add(node.id);
-      }
-      const num = integer(node.number, 'number');
-      if (seenNumbers.has(num)) throw new OperationError('github');
-      seenNumbers.add(num);
-      if (typeof node.mergedAt !== 'string' || typeof node.updatedAt !== 'string') throw new OperationError('github');
-      const mergedInstant = parseIsoInstant(node.mergedAt, { allowSubMsNonZero: true });
-      const updatedInstant = parseIsoInstant(node.updatedAt, { allowSubMsNonZero: true });
-      if (mergedInstant === null || updatedInstant === null) throw new OperationError('github');
-      candidates.push({ number: num, mergedInstant });
-      // 取整頁最小 updatedAt 而非最後一筆，防止回傳陣列微幅亂序導致過早停止分頁。
-      pageMinUpdatedInstant = pageMinUpdatedInstant === null ? updatedInstant : Math.min(pageMinUpdatedInstant, updatedInstant);
-    }
-
-    if (info.hasNextPage === false) {
-      completed = true;
-      break;
-    }
-    if (
-      info.hasNextPage !== true
-      || typeof info.endCursor !== 'string'
-      || !info.endCursor.trim()
-      || seenCursors.has(info.endCursor)
-    ) {
-      throw new OperationError('github');
-    }
-
-    if (candidates.length >= limit && pageMinUpdatedInstant !== null) {
-      const sortedTop = [...candidates].sort((a, b) => b.mergedInstant - a.mergedInstant || b.number - a.number);
-      const kthMergedInstant = sortedTop[limit - 1]!.mergedInstant;
-      // GitHub GraphQL 僅支援 UPDATED_AT 排序；合併後任何互動只會推高 updatedAt >= mergedAt，
-      // 因此當本頁最小 updatedAt（含 60 秒時鐘誤差寬限）仍早於第 K 大 mergedAt 時，後續頁不可能再出現更新的合併。
-      if (pageMinUpdatedInstant + MERGED_UPDATED_SKEW_MS < kthMergedInstant) {
-        completed = true;
-        break;
-      }
-    }
-
-    cursor = info.endCursor;
-    seenCursors.add(cursor);
+    const step = consumeMergedHistoryPage(gql(run, MERGED_PRS_QUERY, vars), state);
+    if (step.done) { completed = true; break; }
+    cursor = step.nextCursor!;
   }
-
   if (!completed) throw new OperationError('github');
 
-  const selected = [...candidates]
-    .sort((a, b) => b.mergedInstant - a.mergedInstant || b.number - a.number)
-    .slice(0, limit);
-
   const snapshots: Snapshot[] = [];
-  for (const candidate of selected) {
-    const snap = collectSnapshotInternal(run, targetRepo, candidate.number, {
+  for (const candidate of selectMergedCandidates(state)) {
+    const snap = collectSnapshotInternal(run, state.targetRepo, candidate.number, {
       includeDependents: false,
       asOfInstant: candidate.mergedInstant,
     });
     if (snap.state !== 'MERGED') throw new OperationError('github');
     snapshots.push(snap);
   }
+  return snapshots;
+}
+
+export async function collectMergedHistoryAsync(
+  runAsync: AsyncRunner,
+  repo: string,
+  options: { limit?: number; policy?: Policy | null; concurrency?: number } = {},
+): Promise<Snapshot[]> {
+  // 比照 limit 的 fail-closed 驗證慣例，拒絕越界或非整數 concurrency 而非靜默裁切。
+  const concurrency = options.concurrency === undefined
+    ? DEFAULT_HISTORY_CONCURRENCY
+    : integer(options.concurrency, 'concurrency', 1);
+  if (concurrency > MAX_HISTORY_CONCURRENCY) throw new InputError('concurrency');
+  const state = initMergedHistory(repo, options);
+  let cursor: string | undefined;
+  let completed = false;
+  for (let page = 0; page < MAX_MERGED_PR_PAGES; page++) {
+    const vars: Record<string, string | number> = { owner: state.owner, name: state.name, pageSize: MERGED_PRS_PAGE_SIZE };
+    if (cursor) vars.cursor = cursor;
+    const step = consumeMergedHistoryPage(await gqlAsync(runAsync, MERGED_PRS_QUERY, vars), state);
+    if (step.done) { completed = true; break; }
+    cursor = step.nextCursor!;
+  }
+  if (!completed) throw new OperationError('github');
+
+  const selected = selectMergedCandidates(state);
+  const snapshots = new Array<Snapshot>(selected.length);
+  if (selected.length === 0) return snapshots;
+  const workerCount = Math.min(concurrency, selected.length);
+  let nextIndex = 0;
+  let failed = false;
+  async function worker(): Promise<void> {
+    while (!failed) {
+      const index = nextIndex++;
+      if (index >= selected.length) return;
+      const candidate = selected[index]!;
+      try {
+        const snap = await collectSnapshotInternalAsync(runAsync, state.targetRepo, candidate.number, {
+          includeDependents: false,
+          asOfInstant: candidate.mergedInstant,
+        });
+        if (snap.state !== 'MERGED') throw new OperationError('github');
+        // 依 selected 原始索引寫回，確保亂序完成時輸出仍完全決定性。
+        snapshots[index] = snap;
+      } catch (error) {
+        failed = true;
+        throw error;
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
   return snapshots;
 }
 

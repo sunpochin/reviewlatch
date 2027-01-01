@@ -239,6 +239,33 @@ test('collectMergedHistory handles UPDATED_AT DESC pagination, stops early safel
 
       const prNumber = Number(args.find((a) => a.startsWith('number='))!.slice('number='.length));
       const s = snapshotsByPr.get(prNumber)!;
+      const prFields = {
+        number: s.number,
+        author: { login: s.author },
+        state: s.state,
+        isDraft: s.draft,
+        isCrossRepository: false,
+        headRefOid: s.head,
+        headRefName: s.headBranch,
+        baseRefOid: s.base,
+        baseRefName: s.baseBranch,
+        mergeable: s.mergeable,
+        mergeStateStatus: s.mergeState,
+      };
+      if (query.includes('reviewThreads(') && query.includes('timelineItems(')) {
+        return {
+          data: {
+            repository: {
+              nameWithOwner: s.repository,
+              pullRequest: {
+                ...prFields,
+                reviewThreads: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } },
+                timelineItems: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } },
+              },
+            },
+          },
+        };
+      }
       if (query.includes('reviewThreads(')) {
         return { data: { repository: { pullRequest: { reviewThreads: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } } } };
       }
@@ -249,19 +276,7 @@ test('collectMergedHistory handles UPDATED_AT DESC pagination, stops early safel
         data: {
           repository: {
             nameWithOwner: s.repository,
-            pullRequest: {
-              number: s.number,
-              author: { login: s.author },
-              state: s.state,
-              isDraft: s.draft,
-              isCrossRepository: false,
-              headRefOid: s.head,
-              headRefName: s.headBranch,
-              baseRefOid: s.base,
-              baseRefName: s.baseBranch,
-              mergeable: s.mergeable,
-              mergeStateStatus: s.mergeState,
-            },
+            pullRequest: prFields,
           },
         },
       };
@@ -335,30 +350,45 @@ test('collectMergedHistory uses minimum page updatedAt for early-stop and classi
           },
         };
       }
+      const prNumber = Number(args.find((a) => a.startsWith('number='))!.slice('number='.length));
+      const prFields = {
+        number: prNumber,
+        author: { login: 'author-example' },
+        state: 'MERGED',
+        isDraft: false,
+        isCrossRepository: false,
+        headRefOid: HEAD,
+        headRefName: 'feature/stale-approval',
+        baseRefOid: BASE,
+        baseRefName: 'main',
+        mergeable: 'UNKNOWN',
+        mergeStateStatus: 'UNKNOWN',
+      };
+      if (query.includes('reviewThreads(') && query.includes('timelineItems(')) {
+        return {
+          data: {
+            repository: {
+              nameWithOwner: 'example/project',
+              pullRequest: {
+                ...prFields,
+                reviewThreads: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } },
+                timelineItems: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } },
+              },
+            },
+          },
+        };
+      }
       if (query.includes('reviewThreads(')) {
         return { data: { repository: { pullRequest: { reviewThreads: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } } } };
       }
       if (query.includes('timelineItems(')) {
         return { data: { repository: { pullRequest: { timelineItems: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } } } };
       }
-      const prNumber = Number(args.find((a) => a.startsWith('number='))!.slice('number='.length));
       return {
         data: {
           repository: {
             nameWithOwner: 'example/project',
-            pullRequest: {
-              number: prNumber,
-              author: { login: 'author-example' },
-              state: 'MERGED',
-              isDraft: false,
-              isCrossRepository: false,
-              headRefOid: HEAD,
-              headRefName: 'feature/stale-approval',
-              baseRefOid: BASE,
-              baseRefName: 'main',
-              mergeable: 'UNKNOWN',
-              mergeStateStatus: 'UNKNOWN',
-            },
+            pullRequest: prFields,
           },
         },
       };
@@ -415,43 +445,48 @@ test('collectMergedHistory evaluates checks, statuses, reviews, and threads as o
           },
         };
       }
-      if (query.includes('reviewThreads(')) {
+      const reviewThreads = {
+        nodes: [
+          { id: 'T_PRE', isResolved: true, path: 'src/a.ts', comments: { nodes: [{ createdAt: '2026-12-20T10:00:00Z' }] } },
+          { id: 'T_POST', isResolved: false, path: 'src/b.ts', comments: { nodes: [{ createdAt: '2026-12-21T10:00:00Z' }] } },
+        ],
+        pageInfo: { hasNextPage: false, endCursor: null },
+      };
+      const timelineItems = { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } };
+      const prFields = {
+        number: 50,
+        author: { login: 'author-example' },
+        state: 'MERGED',
+        isDraft: false,
+        isCrossRepository: false,
+        headRefOid: HEAD,
+        headRefName: 'feature/post-merge-rerun',
+        baseRefOid: BASE,
+        baseRefName: 'main',
+        mergeable: 'UNKNOWN',
+        mergeStateStatus: 'UNKNOWN',
+      };
+      if (query.includes('reviewThreads(') && query.includes('timelineItems(')) {
         return {
           data: {
             repository: {
-              pullRequest: {
-                reviewThreads: {
-                  nodes: [
-                    { id: 'T_PRE', isResolved: true, path: 'src/a.ts', comments: { nodes: [{ createdAt: '2026-12-20T10:00:00Z' }] } },
-                    { id: 'T_POST', isResolved: false, path: 'src/b.ts', comments: { nodes: [{ createdAt: '2026-12-21T10:00:00Z' }] } },
-                  ],
-                  pageInfo: { hasNextPage: false, endCursor: null },
-                },
-              },
+              nameWithOwner: 'example/project',
+              pullRequest: { ...prFields, reviewThreads, timelineItems },
             },
           },
         };
       }
+      if (query.includes('reviewThreads(')) {
+        return { data: { repository: { pullRequest: { reviewThreads } } } };
+      }
       if (query.includes('timelineItems(')) {
-        return { data: { repository: { pullRequest: { timelineItems: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } } } };
+        return { data: { repository: { pullRequest: { timelineItems } } } };
       }
       return {
         data: {
           repository: {
             nameWithOwner: 'example/project',
-            pullRequest: {
-              number: 50,
-              author: { login: 'author-example' },
-              state: 'MERGED',
-              isDraft: false,
-              isCrossRepository: false,
-              headRefOid: HEAD,
-              headRefName: 'feature/post-merge-rerun',
-              baseRefOid: BASE,
-              baseRefName: 'main',
-              mergeable: 'UNKNOWN',
-              mergeStateStatus: 'UNKNOWN',
-            },
+            pullRequest: prFields,
           },
         },
       };
@@ -542,6 +577,33 @@ test('collectMergedHistory fails closed on untimestamped queued check reruns and
           },
         };
       }
+      const prFields = {
+        number: 51,
+        author: { login: 'author-example' },
+        state: 'MERGED',
+        isDraft: false,
+        isCrossRepository: false,
+        headRefOid: HEAD,
+        headRefName: 'feature/check-reruns',
+        baseRefOid: BASE,
+        baseRefName: 'main',
+        mergeable: 'UNKNOWN',
+        mergeStateStatus: 'UNKNOWN',
+      };
+      if (query.includes('reviewThreads(') && query.includes('timelineItems(')) {
+        return {
+          data: {
+            repository: {
+              nameWithOwner: 'example/project',
+              pullRequest: {
+                ...prFields,
+                reviewThreads: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } },
+                timelineItems: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } },
+              },
+            },
+          },
+        };
+      }
       if (query.includes('reviewThreads(') || query.includes('timelineItems(')) {
         const key = query.includes('reviewThreads(') ? 'reviewThreads' : 'timelineItems';
         return { data: { repository: { pullRequest: { [key]: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } } } };
@@ -550,19 +612,7 @@ test('collectMergedHistory fails closed on untimestamped queued check reruns and
         data: {
           repository: {
             nameWithOwner: 'example/project',
-            pullRequest: {
-              number: 51,
-              author: { login: 'author-example' },
-              state: 'MERGED',
-              isDraft: false,
-              isCrossRepository: false,
-              headRefOid: HEAD,
-              headRefName: 'feature/check-reruns',
-              baseRefOid: BASE,
-              baseRefName: 'main',
-              mergeable: 'UNKNOWN',
-              mergeStateStatus: 'UNKNOWN',
-            },
+            pullRequest: prFields,
           },
         },
       };
@@ -673,6 +723,33 @@ test('collectMergedHistory fails closed on repo mismatch, duplicate PRs, bad dat
           },
         };
       }
+      const prFields = {
+        number: 1,
+        author: { login: 'author-example' },
+        state: 'OPEN',
+        isDraft: false,
+        isCrossRepository: false,
+        headRefOid: HEAD,
+        headRefName: 'feature/open',
+        baseRefOid: BASE,
+        baseRefName: 'main',
+        mergeable: 'MERGEABLE',
+        mergeStateStatus: 'CLEAN',
+      };
+      if (query.includes('reviewThreads(') && query.includes('timelineItems(')) {
+        return {
+          data: {
+            repository: {
+              nameWithOwner: 'example/project',
+              pullRequest: {
+                ...prFields,
+                reviewThreads: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } },
+                timelineItems: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } },
+              },
+            },
+          },
+        };
+      }
       if (query.includes('reviewThreads(')) {
         return { data: { repository: { pullRequest: { reviewThreads: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } } } };
       }
@@ -683,19 +760,7 @@ test('collectMergedHistory fails closed on repo mismatch, duplicate PRs, bad dat
         data: {
           repository: {
             nameWithOwner: 'example/project',
-            pullRequest: {
-              number: 1,
-              author: { login: 'author-example' },
-              state: 'OPEN',
-              isDraft: false,
-              isCrossRepository: false,
-              headRefOid: HEAD,
-              headRefName: 'feature/open',
-              baseRefOid: BASE,
-              baseRefName: 'main',
-              mergeable: 'MERGEABLE',
-              mergeStateStatus: 'CLEAN',
-            },
+            pullRequest: prFields,
           },
         },
       };

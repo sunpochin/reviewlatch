@@ -1,26 +1,37 @@
 /* 檔案用途：驗證分頁、來源與競態；所在層：adapter 測試；主要關聯：github.ts。 */
 import { expect, test } from 'bun:test';
 import { evaluate } from '../../src/gate.ts';
-import { collectMergedHistory, collectSnapshot, OperationError, type Runner } from '../../src/github.ts';
+import { collectMergedHistory, collectMergedHistoryAsync, collectSnapshot, OperationError, type AsyncRunner, type Runner } from '../../src/github.ts';
 import { auditHistory } from '../../src/history.ts';
 import { parsePolicy } from '../../src/policy.ts';
 import { InputError, object, UNKNOWN_COMMIT_SHA } from '../../src/model.ts';
-import { HEAD, fakeGitHub, policy, snapshot } from '../fixtures.ts';
+import { BASE, HEAD, fakeGitHub, policy, revision, snapshot } from '../fixtures.ts';
 
 test('collects a complete API snapshot', () => {
   const fake = fakeGitHub();
   expect(collectSnapshot(fake.run, 'example/project', 7, policy())).toEqual(snapshot());
-  expect(fake.calls.filter((a) => a[0] === 'graphql')).toHaveLength(4);
+  // 首頁合併 PR_FIELDS + reviewThreads + timelineItems，加上收尾 readRevision，共 2 次 GraphQL（原 4 次）與 6 次總呼叫（原 8 次）。
+  expect(fake.calls.filter((a) => a[0] === 'graphql')).toHaveLength(2);
+  expect(fake.calls).toHaveLength(6);
 });
 test('paginates threads including a blocker on the second page', () => {
   const fake = fakeGitHub(); let pages = 0;
   const run: Runner = (args) => {
-    if (args.some((a) => a.includes('reviewThreads('))) {
+    const query = args.find((a) => a.startsWith('query=')) ?? '';
+    if (query.includes('reviewThreads(')) {
       pages++;
-      return { data: { repository: { pullRequest: { reviewThreads: {
+      const threadConn = {
         nodes: pages === 1 ? [] : [{ id: 'later-thread', isResolved: false, path: 'test.ts' }],
         pageInfo: { hasNextPage: pages === 1, endCursor: 'cursor-one' },
-      } } } } };
+      };
+      if (query.includes('timelineItems(')) {
+        return { data: { repository: { nameWithOwner: 'example/project', pullRequest: {
+          ...revision(),
+          reviewThreads: threadConn,
+          timelineItems: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } },
+        } } } };
+      }
+      return { data: { repository: { pullRequest: { reviewThreads: threadConn } } } };
     }
     return fake.run(args);
   };
@@ -29,9 +40,21 @@ test('paginates threads including a blocker on the second page', () => {
 });
 test('rejects an incomplete or repeating cursor', () => {
   const fake = fakeGitHub();
-  const run: Runner = (args) => args.some((a) => a.includes('reviewThreads('))
-    ? { data: { repository: { pullRequest: { reviewThreads: { nodes: [], pageInfo: { hasNextPage: true, endCursor: 'repeat' } } } } } }
-    : fake.run(args);
+  const run: Runner = (args) => {
+    const query = args.find((a) => a.startsWith('query=')) ?? '';
+    if (query.includes('reviewThreads(')) {
+      const threadConn = { nodes: [], pageInfo: { hasNextPage: true, endCursor: 'repeat' } };
+      if (query.includes('timelineItems(')) {
+        return { data: { repository: { nameWithOwner: 'example/project', pullRequest: {
+          ...revision(),
+          reviewThreads: threadConn,
+          timelineItems: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } },
+        } } } };
+      }
+      return { data: { repository: { pullRequest: { reviewThreads: threadConn } } } };
+    }
+    return fake.run(args);
+  };
   expect(() => collectSnapshot(run, 'example/project', 7, policy())).toThrow();
 });
 test('does not collapse paginated check-run objects into array pages', () => {
@@ -203,24 +226,26 @@ test('duplicate node IDs across paginated reviewThreads fail closed', () => {
   const fake = fakeGitHub();
   let page = 0;
   const run: Runner = (args) => {
-    if (args.some((a) => a.includes('reviewThreads('))) {
+    const query = args.find((a) => a.startsWith('query=')) ?? '';
+    if (query.includes('reviewThreads(')) {
       page++;
-      return {
-        data: {
-          repository: {
-            pullRequest: {
-              reviewThreads: {
-                nodes: [{ id: 'dup-thread', isResolved: true, path: 'src/a.ts' }],
-                pageInfo: { hasNextPage: page === 1, endCursor: page === 1 ? 'cursor-1' : null },
-              },
-            },
-          },
-        },
+      const threadConn = {
+        nodes: [{ id: 'dup-thread', isResolved: true, path: 'src/a.ts' }],
+        pageInfo: { hasNextPage: page === 1, endCursor: page === 1 ? 'cursor-1' : null },
       };
+      if (query.includes('timelineItems(')) {
+        return { data: { repository: { nameWithOwner: 'example/project', pullRequest: {
+          ...revision(),
+          reviewThreads: threadConn,
+          timelineItems: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } },
+        } } } };
+      }
+      return { data: { repository: { pullRequest: { reviewThreads: threadConn } } } };
     }
     return fake.run(args);
   };
   expect(() => collectSnapshot(run, 'example/project', 7, policy())).toThrow(OperationError);
+  expect(page).toBe(2);
 });
 
 test('mismatched nameWithOwner throws repoMismatch with canonical name while malformed non-ASCII throws github', () => {
@@ -292,17 +317,26 @@ test('mismatched nameWithOwner throws repoMismatch with canonical name while mal
     }
   }
 
-  // 初始 readRevision 符合後，分頁 connection() 途中若回傳不同 canonical nameWithOwner 也須拋出 repoMismatch。
+  // 合併首頁符合後，分頁 continuation 途中若回傳不同 canonical nameWithOwner 也須拋出 repoMismatch。
   let connectionHit = false;
-  const fakeConn = fakeGitHub({ ...snapshot(), repository: 'org-old/app' });
+  const baseOld = { ...snapshot(), repository: 'org-old/app' };
+  const fakeConn = fakeGitHub(baseOld);
   const mismatchConn: Runner = (args) => {
-    const resp = fakeConn.run(args);
-    if (args.some((a) => a.includes('reviewThreads('))) {
-      connectionHit = true;
-      const data = object(object(resp).data);
-      object(data.repository).nameWithOwner = 'org-new/app';
+    const query = args.find((a) => a.startsWith('query=')) ?? '';
+    if (query.includes('reviewThreads(') && query.includes('timelineItems(')) {
+      return { data: { repository: { nameWithOwner: 'org-old/app', pullRequest: {
+        ...revision(baseOld),
+        reviewThreads: { nodes: [], pageInfo: { hasNextPage: true, endCursor: 'conn-cursor-1' } },
+        timelineItems: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } },
+      } } } };
     }
-    return resp;
+    if (query.includes('reviewThreads(')) {
+      connectionHit = true;
+      return { data: { repository: { nameWithOwner: 'org-new/app', pullRequest: {
+        reviewThreads: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } },
+      } } } };
+    }
+    return fakeConn.run(args);
   };
   try {
     collectSnapshot(mismatchConn, 'org-old/app', 7, policy());
@@ -354,7 +388,7 @@ test.each(['base', 'baseBranch', 'draft', 'state'] as const)(
 );
 
 test('timelineItems filters BASE_REF_CHANGED_EVENT, sorts timestamps accurately, and still fails closed on null nodes', () => {
-  // (a) 確認送出的 timelineItems GraphQL 查詢包含 itemTypes:[BASE_REF_CHANGED_EVENT]，
+  // (a) 確認合併首頁與續頁 timelineItems GraphQL 查詢皆包含 itemTypes:[BASE_REF_CHANGED_EVENT]，
   //     (b) 確認跨頁且亂序的 BaseRefChangedEvent 時間戳仍正確排序取出最新 lastBaseChange，
   //     (c) 確認過濾後的 timelineItems.nodes 若仍出現 null 節點，依然必須 fail closed 拋出 InputError('node')。
   const seenQueries: string[] = [];
@@ -367,35 +401,34 @@ test('timelineItems filters BASE_REF_CHANGED_EVENT, sorts timestamps accurately,
       seenQueries.push(query);
       seenCursors.push(args.find((a) => a.startsWith('cursor=')));
       page++;
-      return {
-        data: {
-          repository: {
-            pullRequest: {
-              timelineItems: {
-                nodes: page === 1
-                  ? [
-                      { __typename: 'BaseRefChangedEvent', createdAt: '2026-01-03T12:00:00Z' },
-                      { __typename: 'LabeledEvent', createdAt: '2026-01-05T00:00:00Z' },
-                    ]
-                  : [
-                      { __typename: 'BaseRefChangedEvent', createdAt: '2026-01-02T08:30:00Z' },
-                      { __typename: 'BaseRefChangedEvent', createdAt: '2026-01-04T09:15:30.250Z' },
-                    ],
-                pageInfo: { hasNextPage: page === 1, endCursor: page === 1 ? 'tl-cursor-1' : null },
-              },
-            },
-          },
-        },
+      const timelineConn = {
+        nodes: page === 1
+          ? [
+              { __typename: 'BaseRefChangedEvent', createdAt: '2026-01-03T12:00:00Z' },
+              { __typename: 'LabeledEvent', createdAt: '2026-01-05T00:00:00Z' },
+            ]
+          : [
+              { __typename: 'BaseRefChangedEvent', createdAt: '2026-01-02T08:30:00Z' },
+              { __typename: 'BaseRefChangedEvent', createdAt: '2026-01-04T09:15:30.250Z' },
+            ],
+        pageInfo: { hasNextPage: page === 1, endCursor: page === 1 ? 'tl-cursor-1' : null },
       };
+      if (query.includes('reviewThreads(')) {
+        return { data: { repository: { nameWithOwner: 'example/project', pullRequest: {
+          ...revision(),
+          reviewThreads: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } },
+          timelineItems: timelineConn,
+        } } } };
+      }
+      return { data: { repository: { pullRequest: { timelineItems: timelineConn } } } };
     }
     return baseFake.run(args);
   };
   const collected = collectSnapshot(runSorted, 'example/project', 7, policy());
   expect(seenQueries).toHaveLength(2);
   expect(seenCursors).toEqual([undefined, 'cursor=tl-cursor-1']);
-  for (const query of seenQueries) {
-    expect(query).toContain('timelineItems(first:100,after:$cursor,itemTypes:[BASE_REF_CHANGED_EVENT])');
-  }
+  expect(seenQueries[0]).toContain('timelineItems(first:100,itemTypes:[BASE_REF_CHANGED_EVENT])');
+  expect(seenQueries[1]).toContain('timelineItems(first:100,after:$cursor,itemTypes:[BASE_REF_CHANGED_EVENT])');
   expect(collected.lastBaseChange).toBe('2026-01-04T09:15:30.250Z');
 
   // 即使已加上 itemTypes 過濾，意外的 null 節點仍須拋出 InputError('node')。
@@ -407,7 +440,10 @@ test('timelineItems filters BASE_REF_CHANGED_EVENT, sorts timestamps accurately,
       return {
         data: {
           repository: {
+            nameWithOwner: 'example/project',
             pullRequest: {
+              ...revision(),
+              reviewThreads: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } },
               timelineItems: {
                 nodes: [null],
                 pageInfo: { hasNextPage: false, endCursor: null },
@@ -426,7 +462,270 @@ test('timelineItems filters BASE_REF_CHANGED_EVENT, sorts timestamps accurately,
     caught = error;
   }
   expect(nullQueries).toHaveLength(1);
-  expect(nullQueries[0]).toContain('timelineItems(first:100,after:$cursor,itemTypes:[BASE_REF_CHANGED_EVENT])');
+  expect(nullQueries[0]).toContain('timelineItems(first:100,itemTypes:[BASE_REF_CHANGED_EVENT])');
   expect(caught).toBeInstanceOf(InputError);
   expect((caught as InputError).field).toBe('node');
+});
+
+function mergedPrFixture(number: number, head = HEAD) {
+  return {
+    number,
+    author: { login: 'author-example' },
+    state: 'MERGED',
+    isDraft: false,
+    isCrossRepository: false,
+    headRefOid: head,
+    headRefName: `feature/pr-${number}`,
+    baseRefOid: BASE,
+    baseRefName: 'main',
+    mergeable: 'UNKNOWN',
+    mergeStateStatus: 'UNKNOWN',
+  };
+}
+
+test('collectMergedHistory reduces per-PR calls via bundled GraphQL (1 listing + 5 calls per PR)', () => {
+  const calls: string[][] = [];
+  const run: Runner = (args) => {
+    calls.push(args);
+    const endpoint = args[0]!;
+    if (endpoint === 'graphql') {
+      const query = args.find((a) => a.startsWith('query='))!;
+      if (query.includes('pullRequests(states:[MERGED]')) {
+        return {
+          data: {
+            repository: {
+              nameWithOwner: 'example/project',
+              pullRequests: {
+                nodes: [
+                  { id: 'PR_1', number: 1, mergedAt: '2026-12-20T12:00:00Z', updatedAt: '2026-12-20T12:00:05Z' },
+                  { id: 'PR_2', number: 2, mergedAt: '2026-12-21T12:00:00Z', updatedAt: '2026-12-21T12:00:05Z' },
+                ],
+                pageInfo: { hasNextPage: false, endCursor: null },
+              },
+            },
+          },
+        };
+      }
+      const prNumber = Number(args.find((a) => a.startsWith('number='))!.slice('number='.length));
+      if (query.includes('reviewThreads(') && query.includes('timelineItems(')) {
+        return {
+          data: {
+            repository: {
+              nameWithOwner: 'example/project',
+              pullRequest: {
+                ...mergedPrFixture(prNumber),
+                reviewThreads: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } },
+                timelineItems: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } },
+              },
+            },
+          },
+        };
+      }
+      return { data: { repository: { nameWithOwner: 'example/project', pullRequest: mergedPrFixture(prNumber) } } };
+    }
+    if (endpoint.includes('/reviews?')) return [[]];
+    if (endpoint.includes('/check-runs?')) return [{ check_runs: [] }];
+    if (endpoint.includes('/statuses?')) return [[]];
+    throw new Error(`Unexpected endpoint: ${endpoint}`);
+  };
+  const snaps = collectMergedHistory(run, 'example/project', { limit: 2 });
+  expect(snaps.map((s) => s.number)).toEqual([2, 1]);
+  // 1 次清單查詢 + 每張 PR 5 次（2 GraphQL + 3 REST，原 7 次）= 11 次總呼叫。
+  expect(calls).toHaveLength(11);
+  expect(calls.filter((c) => c[0] === 'graphql')).toHaveLength(5);
+});
+
+test('collectMergedHistoryAsync preserves deterministic order under out-of-order completion, bounds concurrency, and paginates', async () => {
+  const delays = new Map<number, number>([[30, 45], [20, 5], [10, 25], [40, 15]]);
+  const activePrs = new Set<number>();
+  let maxConcurrentPrs = 0;
+  let threadPagesFor30 = 0;
+  let timelinePagesFor30 = 0;
+  let listingPages = 0;
+  const runAsync: AsyncRunner = async (args) => {
+    const endpoint = args[0]!;
+    if (endpoint === 'graphql') {
+      const query = args.find((a) => a.startsWith('query='))!;
+      if (query.includes('pullRequests(states:[MERGED]')) {
+        listingPages++;
+        const cursor = args.find((a) => a.startsWith('cursor='))?.slice('cursor='.length);
+        if (!cursor) {
+          return {
+            data: {
+              repository: {
+                nameWithOwner: 'example/project',
+                pullRequests: {
+                  nodes: [
+                    { id: 'PR_20', number: 20, mergedAt: '2026-12-20T12:00:00Z', updatedAt: '2026-12-24T12:00:00Z' },
+                    { id: 'PR_40', number: 40, mergedAt: '2026-12-23T12:00:00Z', updatedAt: '2026-12-23T12:00:05Z' },
+                  ],
+                  pageInfo: { hasNextPage: true, endCursor: 'hist-p2' },
+                },
+              },
+            },
+          };
+        }
+        return {
+          data: {
+            repository: {
+              nameWithOwner: 'example/project',
+              pullRequests: {
+                nodes: [
+                  { id: 'PR_30', number: 30, mergedAt: '2026-12-22T12:00:00Z', updatedAt: '2026-12-22T12:00:05Z' },
+                  { id: 'PR_10', number: 10, mergedAt: '2026-12-19T12:00:00Z', updatedAt: '2026-12-19T12:00:05Z' },
+                ],
+                pageInfo: { hasNextPage: false, endCursor: null },
+              },
+            },
+          },
+        };
+      }
+      const prNumber = Number(args.find((a) => a.startsWith('number='))!.slice('number='.length));
+      if (query.includes('reviewThreads(') && query.includes('timelineItems(')) {
+        activePrs.add(prNumber);
+        maxConcurrentPrs = Math.max(maxConcurrentPrs, activePrs.size);
+        await new Promise((r) => setTimeout(r, delays.get(prNumber) ?? 1));
+        const hasMore30 = prNumber === 30;
+        if (hasMore30) { threadPagesFor30++; timelinePagesFor30++; }
+        return {
+          data: {
+            repository: {
+              nameWithOwner: 'example/project',
+              pullRequest: {
+                ...mergedPrFixture(prNumber),
+                reviewThreads: {
+                  nodes: hasMore30 ? [{ id: 't-30-1', isResolved: true, path: 'a.ts', comments: { nodes: [{ createdAt: '2026-12-21T00:00:00Z' }] } }] : [],
+                  pageInfo: { hasNextPage: hasMore30, endCursor: hasMore30 ? 't-c1' : null },
+                },
+                timelineItems: {
+                  nodes: hasMore30 ? [{ __typename: 'BaseRefChangedEvent', createdAt: '2026-12-20T00:00:00Z' }] : [],
+                  pageInfo: { hasNextPage: hasMore30, endCursor: hasMore30 ? 'tl-c1' : null },
+                },
+              },
+            },
+          },
+        };
+      }
+      if (query.includes('reviewThreads(')) {
+        threadPagesFor30++;
+        return {
+          data: {
+            repository: {
+              pullRequest: {
+                reviewThreads: {
+                  nodes: [{ id: 't-30-2', isResolved: false, path: 'b.ts', comments: { nodes: [{ createdAt: '2026-12-21T01:00:00Z' }] } }],
+                  pageInfo: { hasNextPage: false, endCursor: null },
+                },
+              },
+            },
+          },
+        };
+      }
+      if (query.includes('timelineItems(')) {
+        timelinePagesFor30++;
+        return {
+          data: {
+            repository: {
+              pullRequest: {
+                timelineItems: {
+                  nodes: [{ __typename: 'BaseRefChangedEvent', createdAt: '2026-12-21T06:00:00Z' }],
+                  pageInfo: { hasNextPage: false, endCursor: null },
+                },
+              },
+            },
+          },
+        };
+      }
+      activePrs.delete(prNumber);
+      return { data: { repository: { nameWithOwner: 'example/project', pullRequest: mergedPrFixture(prNumber) } } };
+    }
+    if (endpoint.includes('/reviews?')) return [[]];
+    if (endpoint.includes('/check-runs?')) return [{ check_runs: [] }];
+    if (endpoint.includes('/statuses?')) return [[]];
+    throw new Error(`Unexpected endpoint: ${endpoint}`);
+  };
+  const snaps = await collectMergedHistoryAsync(runAsync, 'example/project', { limit: 4, concurrency: 2 });
+  expect(snaps.map((s) => s.number)).toEqual([40, 30, 20, 10]);
+  expect(listingPages).toBe(2);
+  expect(maxConcurrentPrs).toBe(2);
+  expect(threadPagesFor30).toBe(2);
+  expect(timelinePagesFor30).toBe(2);
+  expect(snaps[1]!.threads.map((t) => t.id)).toEqual(['t-30-1', 't-30-2']);
+  expect(snaps[1]!.lastBaseChange).toBe('2026-12-21T06:00:00.000Z');
+});
+
+test('collectMergedHistoryAsync fails closed on invalid concurrency, duplicate IDs, bad cursor, repoMismatch, and revision drift', async () => {
+  for (const bad of [0, 9, 1.5, Number.NaN]) {
+    await expect(collectMergedHistoryAsync(async () => ({}), 'example/project', { concurrency: bad })).rejects.toThrow(InputError);
+  }
+  const empty = await collectMergedHistoryAsync(async () => ({
+    data: { repository: { nameWithOwner: 'example/project', pullRequests: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } },
+  }), 'example/project');
+  expect(empty).toEqual([]);
+
+  const makeSinglePrAsync = (mode: 'dupId' | 'badCursor' | 'repoMismatch' | 'drift'): AsyncRunner => {
+    let revCalls = 0;
+    return async (args) => {
+      const endpoint = args[0]!;
+      if (endpoint === 'graphql') {
+        const query = args.find((a) => a.startsWith('query='))!;
+        if (query.includes('pullRequests(states:[MERGED]')) {
+          return {
+            data: {
+              repository: {
+                nameWithOwner: 'example/project',
+                pullRequests: {
+                  nodes: [{ id: 'PR_9', number: 9, mergedAt: '2026-12-20T12:00:00Z', updatedAt: '2026-12-20T12:00:05Z' }],
+                  pageInfo: { hasNextPage: false, endCursor: null },
+                },
+              },
+            },
+          };
+        }
+        if (query.includes('reviewThreads(') && query.includes('timelineItems(')) {
+          revCalls++;
+          const threadConn = mode === 'dupId'
+            ? { nodes: [{ id: 'dup', isResolved: true, path: 'a.ts' }], pageInfo: { hasNextPage: true, endCursor: 'c1' } }
+            : mode === 'badCursor'
+              ? { nodes: [], pageInfo: { hasNextPage: true, endCursor: '   ' } }
+              : { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } };
+          return {
+            data: {
+              repository: {
+                nameWithOwner: mode === 'repoMismatch' ? 'moved/project' : 'example/project',
+                pullRequest: {
+                  ...mergedPrFixture(9),
+                  reviewThreads: threadConn,
+                  timelineItems: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } },
+                },
+              },
+            },
+          };
+        }
+        if (query.includes('reviewThreads(')) {
+          return {
+            data: {
+              repository: {
+                pullRequest: {
+                  reviewThreads: { nodes: [{ id: 'dup', isResolved: true, path: 'a.ts' }], pageInfo: { hasNextPage: false, endCursor: null } },
+                },
+              },
+            },
+          };
+        }
+        revCalls++;
+        const driftedHead = mode === 'drift' && revCalls === 2 ? 'c'.repeat(40) : HEAD;
+        return { data: { repository: { nameWithOwner: 'example/project', pullRequest: mergedPrFixture(9, driftedHead) } } };
+      }
+      if (endpoint.includes('/reviews?')) return [[]];
+      if (endpoint.includes('/check-runs?')) return [{ check_runs: [] }];
+      if (endpoint.includes('/statuses?')) return [[]];
+      throw new Error(`Unexpected endpoint: ${endpoint}`);
+    };
+  };
+
+  await expect(collectMergedHistoryAsync(makeSinglePrAsync('dupId'), 'example/project', { limit: 1 })).rejects.toThrow(OperationError);
+  await expect(collectMergedHistoryAsync(makeSinglePrAsync('badCursor'), 'example/project', { limit: 1 })).rejects.toThrow(OperationError);
+  await expect(collectMergedHistoryAsync(makeSinglePrAsync('repoMismatch'), 'example/project', { limit: 1 })).rejects.toMatchObject({ code: 'repoMismatch', detail: 'moved/project' });
+  await expect(collectMergedHistoryAsync(makeSinglePrAsync('drift'), 'example/project', { limit: 1 })).rejects.toMatchObject({ code: 'changed' });
 });

@@ -3,6 +3,7 @@
 檔案用途：可獨立安裝的純唯讀命令列入口；所在層：CLI；主要關聯：policy、github、history、messages。
 */
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { evaluate } from './gate.ts';
 import {
@@ -115,12 +116,41 @@ export function parseArgs(argv: string[]): Args | null {
   return result;
 }
 
+function assertNoRelativeDirSymlink(filePath: string, field: string): void {
+  // 僅檢驗相對路徑下的中間目錄段（略過 . 與 ..），阻擋 PR 內嵌目錄 symlink 導向非預期位置，同時相容 macOS /var、/tmp 絕對路徑。
+  if (isAbsolute(filePath)) return;
+  const parts = filePath.split(/[/\\]+/).filter((part) => part.length > 0);
+  let prefix = '';
+  for (let i = 0; i < parts.length - 1; i++) {
+    const seg = parts[i]!;
+    prefix = prefix ? join(prefix, seg) : seg;
+    if (seg === '.' || seg === '..') continue;
+    let st;
+    try { st = lstatSync(prefix); } catch { throw new InputError(field); }
+    if (st.isSymbolicLink() || !st.isDirectory()) throw new InputError(field);
+  }
+}
+
 function readRegularFileBounded(path: string, maxBytes: number, field: string): string {
-  // 拒絕符號連結與非一般檔案，並先檢查位元組上限，防止 symlink 讀取任意檔或超大 payload 耗盡記憶體。
-  let stat;
-  try { stat = lstatSync(path); } catch { throw new InputError(field); }
-  if (stat.isSymbolicLink() || !stat.isFile() || stat.size > maxBytes) throw new InputError(field);
-  try { return readFileSync(path, 'utf8'); } catch { throw new InputError(field); }
+  // 拒絕 NUL 位元組、相對路徑目錄 symlink、尾端符號連結與非一般檔案，並於讀取前後比對 inode 與實際位元組上限。
+  if (path.includes('\0')) throw new InputError(field);
+  assertNoRelativeDirSymlink(path, field);
+  let before;
+  try { before = lstatSync(path); } catch { throw new InputError(field); }
+  if (before.isSymbolicLink() || !before.isFile() || before.size > maxBytes) throw new InputError(field);
+  let raw: Buffer;
+  try { raw = readFileSync(path); } catch { throw new InputError(field); }
+  if (raw.byteLength > maxBytes) throw new InputError(field);
+  let after;
+  try { after = lstatSync(path); } catch { throw new InputError(field); }
+  if (
+    after.isSymbolicLink()
+    || !after.isFile()
+    || after.size > maxBytes
+    || after.ino !== before.ino
+    || after.dev !== before.dev
+  ) throw new InputError(field);
+  return raw.toString('utf8');
 }
 
 function jsonFile(path: string): unknown {

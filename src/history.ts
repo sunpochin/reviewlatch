@@ -11,6 +11,7 @@ import {
   isReviewLatchCheckName,
   object,
   parseSnapshot,
+  UNKNOWN_COMMIT_SHA,
   type Review,
   type Snapshot,
 } from './model.ts';
@@ -134,7 +135,7 @@ function evaluateReviewCoverage(
   let hasStaleApproval = false;
   for (const [login, entry] of latestFormal.entries()) {
     if (entry.review.state !== 'APPROVED') continue;
-    const freshCommit = entry.review.commit === snapshot.head;
+    const freshCommit = entry.review.commit !== UNKNOWN_COMMIT_SHA && snapshot.head !== UNKNOWN_COMMIT_SHA && entry.review.commit === snapshot.head;
     const afterBase = baseChangeInstant === null || (Number.isFinite(baseChangeInstant) && entry.instant > baseChangeInstant);
     if (freshCommit && afterBase) reviewers.push(login);
     else hasStaleApproval = true;

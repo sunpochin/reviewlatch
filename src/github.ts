@@ -274,7 +274,9 @@ function collectSnapshotInternal(
 ): Snapshot {
   const first = readRevision(run, repo, number);
   const head = sha(first.headRefOid, 'headRefOid');
-  if (head === UNKNOWN_COMMIT_SHA) throw new OperationError('github');
+  const base = sha(first.baseRefOid, 'baseRefOid');
+  if (head === UNKNOWN_COMMIT_SHA || base === UNKNOWN_COMMIT_SHA) throw new OperationError('github');
+  const headBranch = nonBlankString(first.headRefName, 'headRefName');
   const firstCrossRepo = boolean(first.isCrossRepository, 'isCrossRepository');
   const endpoint = `repos/${repository(repo)}`;
   const asOfInstant = options.asOfInstant;
@@ -344,9 +346,9 @@ function collectSnapshotInternal(
   // 已合併的歷史 PR 無法也不應以「當下仍開啟的下游 PR」回推合併當時的疊接狀態，略過此查詢可避免誤判並節省 API 配額。
   // fork 的同名分支不是本 repo 的分支，不能把 main 上所有 PR（甚至自己）誤認為下游。
   const children = (!options.includeDependents || firstCrossRepo) ? [] :
-    restPages(run, `${endpoint}/pulls?state=open&base=${encodeURIComponent(String(first.headRefName))}&per_page=100`).filter((c) => c.number !== number);
+    restPages(run, `${endpoint}/pulls?state=open&base=${encodeURIComponent(headBranch)}&per_page=100`).filter((c) => c.number !== number);
   for (const child of children) {
-    if (child.base !== undefined && object(child.base, 'dependent.base').ref !== first.headRefName) {
+    if (child.base !== undefined && object(child.base, 'dependent.base').ref !== headBranch) {
       throw new OperationError('github');
     }
   }

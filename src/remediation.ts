@@ -3,7 +3,7 @@
 主要關聯：model.ts、gate.ts、cli.ts、index.ts、tests/unit/remediation.test.ts。
 */
 import type { Decision, ReasonCode } from './gate.ts';
-import { repository, sha, UNKNOWN_COMMIT_SHA, type Snapshot } from './model.ts';
+import { isPlainObject, repository, sha, UNKNOWN_COMMIT_SHA, type Snapshot } from './model.ts';
 
 export type EvidenceStatus = 'complete' | 'incomplete' | 'stale' | 'unavailable';
 export type ErrorRemediationCode = 'github' | 'changed' | 'repoMismatch' | 'invalid' | 'error';
@@ -73,13 +73,23 @@ export function buildDecisionRemediation(
   const repo = safeRepo(snapshot.repository);
   const pr = safePrNumber(snapshot.number);
   const head = safeHead(snapshot.head);
-  const purpose = options.purpose === 'review' || options.purpose === 'threads' ? options.purpose : 'merge';
+  // 僅允許未指定 purpose 時預設為 merge；非法或非自有的 purpose 值一律降級為 review，避免誤產合併指令。
+  const ownOpts = isPlainObject(options) ? options : null;
+  const rawPurpose = ownOpts && Object.hasOwn(ownOpts, 'purpose') ? ownOpts.purpose : undefined;
+  const purpose = rawPurpose === undefined
+    ? 'merge'
+    : rawPurpose === 'merge' || rawPurpose === 'review' || rawPurpose === 'threads'
+      ? rawPurpose
+      : 'review';
   const cmdName = purpose === 'review' ? 'gate' : purpose === 'threads' ? 'threads' : 'status';
   // 不將未驗證的分支名稱或本機路徑寫入建議指令，避免命令注入或外洩私密路徑。
   const recheckCmd = `reviewlatch ${cmdName} ${pr} --repo ${repo} --config <CONFIG> --json`;
   const threadsCmd = `reviewlatch threads ${pr} --repo ${repo} --config <CONFIG> --json`;
+  const reasons = isPlainObject(decision) && Object.hasOwn(decision, 'reasons') && Array.isArray(decision.reasons)
+    ? decision.reasons
+    : [];
   const failingChecks = [...new Set(
-    decision.reasons
+    reasons
       .filter((r) => (r.code === 'checkMissing' || r.code === 'checkFailed') && r.detail)
       .map((r) => r.detail!),
   )].sort();
@@ -87,7 +97,9 @@ export function buildDecisionRemediation(
     snapshot.threads.filter((t) => !t.resolved).map((t) => t.id),
   )].sort();
 
-  if (decision.ready) {
+  // 必須同時為自有布林 true 且無任何阻擋原因才可視為 ready，防止 "false" 等 truthy 值或矛盾輸入誤發合併指令。
+  const isReady = isPlainObject(decision) && Object.hasOwn(decision, 'ready') && decision.ready === true && reasons.length === 0;
+  if (isReady) {
     if (purpose === 'threads') {
       // threads 僅確認沒有未解討論，不可宣稱審查新鮮度已通過。
       return {
@@ -123,7 +135,7 @@ export function buildDecisionRemediation(
     };
   }
 
-  const primary = pickPrimaryReason(decision.reasons);
+  const primary = pickPrimaryReason(reasons);
   if (!primary) {
     return {
       code: 'error',

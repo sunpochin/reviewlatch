@@ -111,7 +111,8 @@ export function parseIsoInstant(value: string, options: { allowSubMsNonZero?: bo
   const instant = Date.parse(value);
   return Number.isFinite(instant) ? instant : null;
 }
-// 拒絕重複 JSON key，防止後寫鍵靜默覆寫 releaseBranches、severity 或 has_unresolved_findings。
+const MAX_JSON_DEPTH = 64;
+// 拒絕重複 JSON key、own __proto__ 與過深巢狀結構，防止後寫鍵覆寫或堆疊溢位。
 export function parseStrictJson(raw: string, field = 'JSON'): unknown {
   if (typeof raw !== 'string') throw new InputError(field);
   let i = 0;
@@ -119,7 +120,8 @@ export function parseStrictJson(raw: string, field = 'JSON'): unknown {
   const skipWs = () => {
     while (i < len && (raw.charCodeAt(i) === 32 || raw.charCodeAt(i) === 9 || raw.charCodeAt(i) === 10 || raw.charCodeAt(i) === 13)) i++;
   };
-  const checkValue = (): void => {
+  const checkValue = (depth: number): void => {
+    if (depth > MAX_JSON_DEPTH) throw new InputError(field);
     skipWs();
     if (i >= len) throw new InputError(field);
     const ch = raw[i]!;
@@ -137,7 +139,7 @@ export function parseStrictJson(raw: string, field = 'JSON'): unknown {
         skipWs();
         if (raw[i] !== ':') throw new InputError(field);
         i++;
-        checkValue();
+        checkValue(depth + 1);
         skipWs();
         if (raw[i] === '}') { i++; return; }
         if (raw[i] !== ',') throw new InputError(field);
@@ -148,7 +150,7 @@ export function parseStrictJson(raw: string, field = 'JSON'): unknown {
       skipWs();
       if (raw[i] === ']') { i++; return; }
       while (true) {
-        checkValue();
+        checkValue(depth + 1);
         skipWs();
         if (raw[i] === ']') { i++; return; }
         if (raw[i] !== ',') throw new InputError(field);
@@ -177,7 +179,7 @@ export function parseStrictJson(raw: string, field = 'JSON'): unknown {
     throw new InputError(field);
   };
   // 先驗證原始結構不含重複鍵與 own __proto__，再交由標準 JSON.parse 產出值（相容合法數值與跳脫字元）。
-  checkValue();
+  checkValue(0);
   skipWs();
   if (i !== len) throw new InputError(field);
   try { return JSON.parse(raw); } catch { throw new InputError(field); }
@@ -204,10 +206,15 @@ export function parseSnapshot(value: unknown): Snapshot {
   if (hasInvisibleChars(author)) throw new InputError('author');
   const dependents = array(v.dependents, 'dependents').map((item) => integer(item, 'dependent'));
   if (dependents.includes(number)) throw new InputError('dependents');
+  const head = sha(v.head, 'head');
+  const base = sha(v.base, 'base');
+  // 全零 SHA 僅保留給遺失的 review.commit_id 佔位，絕不可作為 PR head/base 以免與舊審查誤判相符。
+  if (head === UNKNOWN_COMMIT_SHA) throw new InputError('head');
+  if (base === UNKNOWN_COMMIT_SHA) throw new InputError('base');
   return {
     schemaVersion: 1, repository: repository(v.repository), number,
     author, state: state as Snapshot['state'], draft: boolean(v.draft, 'draft'),
-    head: sha(v.head, 'head'), base: sha(v.base, 'base'),
+    head, base,
     headBranch: nonBlankString(v.headBranch, 'headBranch'), baseBranch: nonBlankString(v.baseBranch, 'baseBranch'),
     mergeable: nonBlankString(v.mergeable, 'mergeable'), mergeState: nonBlankString(v.mergeState, 'mergeState'),
     lastBaseChange: v.lastBaseChange === null ? null : time(v.lastBaseChange, 'lastBaseChange'),

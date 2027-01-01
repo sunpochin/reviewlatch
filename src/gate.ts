@@ -2,9 +2,9 @@
 檔案用途：依結構化 GitHub 審查版本、討論與 CI 決定是否放行；所在層：不做 I/O 的核心。
 主要關聯：model.ts、policy.ts、readiness.ts、tests/unit/gate.test.ts；來源脈絡見 NOTICE.md。
 */
-import { ASCII_LOGIN_RE, hasInvisibleChars, parseIsoInstant } from './model.ts';
+import { ASCII_LOGIN_RE, hasInvisibleChars, isPlainObject, parseIsoInstant, parseSnapshot, UNKNOWN_COMMIT_SHA } from './model.ts';
 import type { Review, Snapshot } from './model.ts';
-import type { Policy } from './policy.ts';
+import { parsePolicy, type Policy } from './policy.ts';
 import { inspectPrState, inspectThreads } from './readiness.ts';
 
 export type ReasonCode = 'closed' | 'draft' | 'base' | 'release' | 'mergeable' | 'mergeState' |
@@ -55,22 +55,29 @@ export function latestTrustedReviews(snapshot: Snapshot, policy: Policy): Map<st
 }
 
 export function currentReviewers(snapshot: Snapshot, policy: Policy): string[] {
+  if (snapshot.head === UNKNOWN_COMMIT_SHA) return [];
   const baseChangeInstant = snapshot.lastBaseChange ? reviewTimeInstant(snapshot.lastBaseChange) : null;
   return [...latestTrustedReviews(snapshot, policy).entries()].filter(([, entry]) => {
     const r = entry.review;
-    if (r.state !== 'APPROVED' || r.commit !== snapshot.head) return false;
+    if (r.state !== 'APPROVED' || r.commit === UNKNOWN_COMMIT_SHA || r.commit !== snapshot.head) return false;
     if (baseChangeInstant !== null && (!Number.isFinite(baseChangeInstant) || entry.instant <= baseChangeInstant)) return false;
     return true;
   }).map(([login]) => login).sort();
 }
 
-export function evaluate(snapshot: Snapshot, policy: Policy, options: { releaseAuthorized?: boolean; purpose?: 'merge' | 'review' } = {}): Decision {
+export function evaluate(snapshotInput: Snapshot, policyInput: Policy, options: { releaseAuthorized?: boolean; purpose?: 'merge' | 'review' } = {}): Decision {
+  // 公開函式邊界與 CLI 一致先驗證 schema，避免直接呼叫端繞過 requiredChecks 非空、型別或全零 SHA 守衛。
+  const snapshot = parseSnapshot(snapshotInput);
+  const policy = parsePolicy(policyInput);
+  const ownOpts = isPlainObject(options) ? options : {};
+  const releaseAuthorized = Object.hasOwn(ownOpts, 'releaseAuthorized') && ownOpts.releaseAuthorized === true;
+  const purpose = Object.hasOwn(ownOpts, 'purpose') && ownOpts.purpose === 'review' ? 'review' : 'merge';
   const reasons: Reason[] = [];
   const add = (code: ReasonCode, detail?: string) => reasons.push(detail ? { code, detail } : { code });
-  const merging = options.purpose !== 'review';
-  const stateReasons = inspectPrState(snapshot, { baseBranches: policy.baseBranches, purpose: options.purpose });
+  const merging = purpose !== 'review';
+  const stateReasons = inspectPrState(snapshot, { baseBranches: policy.baseBranches, purpose });
   reasons.push(...stateReasons.filter((r) => r.code !== 'mergeable' && r.code !== 'mergeState'));
-  if (merging && policy.releaseBranches.includes(snapshot.baseBranch) && options.releaseAuthorized !== true) add('release', snapshot.baseBranch);
+  if (merging && policy.releaseBranches.includes(snapshot.baseBranch) && !releaseAuthorized) add('release', snapshot.baseBranch);
   // review status 若等待自己的 required check 變綠會形成死結；合併命令才檢查完整 CI／GitHub 狀態。
   reasons.push(...stateReasons.filter((r) => r.code === 'mergeable' || r.code === 'mergeState'));
   for (const required of merging ? policy.requiredChecks : []) {

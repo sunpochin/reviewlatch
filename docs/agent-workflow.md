@@ -27,6 +27,14 @@ Production delivery is a separate decision. Never infer it from task completion.
 
 `--release` records your explicit declaration that permission already exists; it cannot decide whether a user authorized production.
 
+## Waiting, rate-limit, and snapshot hygiene
+
+When a PR spans multiple CI runs, review cycles, or GitHub API cooldowns, idle sleep costs nothing while every wakeup resends the active conversation context:
+
+1. **Align waits to real milestones.** Schedule waits for expected CI completion or quota/rate-limit reset instead of short 5-minute polling loops.
+2. **Reuse one snapshot per wakeup.** Run a single read-only `reviewlatch status <PR> --repo <OWNER/REPO> --config <CONFIG> --json` call and reuse its structured `remediation` fields (`code`, `retryable`, `evidenceStatus`, `safeNextAction`, `suggestedCommand`, `failingChecks`, `unresolvedThreadIds`) instead of chaining repeated raw `gh` JSON or log dumps. When `remediation.retryable` is `true` (for example, `threadsIncomplete`, `checkMissing`, `checkFailed`, `mergeable`, `mergeState`, `github`, or `changed`), wait for the underlying milestone before rerunning `status`; fetch targeted check logs only when diagnosis is needed.
+3. **Hand off before waiting at high context.** When active context is high (for example, `≥ 150k` tokens) and `≥ 2` wakeups are expected, compact or hand off in your host layer before scheduling the wait. See the vendor-neutral break-even rule in [agent-verification-skills#35](https://github.com/sunpochin/agent-verification-skills/issues/35) — ReviewLatch stays strictly read-only and does not manage host sessions or polling loops.
+
 ## Portable thin hook templates (5–10 lines)
 
 Keep host integrations thin, portable, and read-only — invoke the CLI directly with no IDE plugins or session RPCs.
